@@ -3,10 +3,11 @@ package resp
 import (
 	"bufio"
 	"errors"
-	"net"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/stubbedev/laraveld/internal/resp/resptest"
 )
 
 func decode(t *testing.T, wire string) any {
@@ -71,45 +72,12 @@ func TestReadReplyArrayWithErrorStaysInSync(t *testing.T) {
 	}
 }
 
-// fakeServer accepts one connection on 127.0.0.1, reads len(replies) commands
-// and then writes replies, raw, in order.
-func fakeServer(t *testing.T, replies ...string) string {
-	t.Helper()
-
-	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(func() { _ = listener.Close() })
-
-	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		defer func() { _ = conn.Close() }()
-
-		reader := bufio.NewReader(conn)
-		for range replies {
-			_, err = readReply(reader)
-			if err != nil {
-				return
-			}
-		}
-
-		_, _ = conn.Write([]byte(strings.Join(replies, "")))
-	}()
-
-	return listener.Addr().String()
-}
-
 func TestDoPipelinesInOrder(t *testing.T) {
 	t.Parallel()
 
-	addr := fakeServer(t, "+OK\r\n", "-ERR wrong type\r\n", ":3\r\n")
+	srv := resptest.Start(t)
 
-	conn, err := Dial(t.Context(), Target{Addr: addr, Username: "", Password: "", DB: 0})
+	conn, err := Dial(t.Context(), Target{Addr: srv.Addr(), Username: "", Password: "", DB: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,11 +97,15 @@ func TestDoPipelinesInOrder(t *testing.T) {
 	}
 
 	var replyErr *ReplyError
-	if !errors.As(replies[1].Err, &replyErr) || replyErr.Message != "ERR wrong type" {
-		t.Errorf("reply 2 = %+v, want the error reply", replies[1])
+	if !errors.As(replies[1].Err, &replyErr) || !strings.HasPrefix(replyErr.Message, "WRONGTYPE") {
+		t.Errorf("reply 2 = %+v, want the WRONGTYPE error reply", replies[1])
 	}
 
-	if replies[2].Err != nil || replies[2].Value != int64(3) {
-		t.Errorf("reply 3 = %+v, want 3", replies[2])
+	if replies[2].Err != nil || replies[2].Value != int64(1) {
+		t.Errorf("reply 3 = %+v, want 1", replies[2])
+	}
+
+	if got := srv.RoundTrips(); got != 1 {
+		t.Errorf("round trips = %d, want 1", got)
 	}
 }

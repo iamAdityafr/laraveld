@@ -1,0 +1,330 @@
+package queue
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stubbedev/laraveld/internal/laravel"
+	"github.com/stubbedev/laraveld/internal/laravel/dbconn"
+	"github.com/stubbedev/laraveld/internal/resp/resptest"
+	"github.com/stubbedev/laraveld/internal/testfs"
+)
+
+const (
+	testNow           = 1_800_000_000
+	shortRetryAfter   = 90
+	longRetryAfter    = 7200
+	testRedisPrefix   = "app_"
+	testQueue         = "default"
+	testHashTagged    = "{emails}"
+	testEmptyQueue    = "empty"
+	testOtherQueue    = "other"
+	testRedisConn     = "redis"
+	testDatabaseConn  = "database"
+	jobsQueueIndex    = "jobs_queue_index"
+	createJobsTable   = `CREATE TABLE "jobs" ("id" integer primary key autoincrement not null, "queue" varchar not null, "payload" text not null, "attempts" integer not null, "reserved_at" integer, "available_at" integer not null, "created_at" integer not null)`
+	createJobsIndex   = `CREATE INDEX "` + jobsQueueIndex + `" on "jobs" ("queue")`
+	insertJob         = `INSERT INTO "jobs" ("queue", "payload", "attempts", "reserved_at", "available_at", "created_at") VALUES (?, '{}', 0, ?, ?, ?)`
+	sqliteScanPrefix  = "SCAN "
+	sqliteUsingIndex  = "USING INDEX " + jobsQueueIndex
+	phpConfigOpenTag  = "<?php return "
+	phpConfigCloseTag = ";"
+)
+
+var now = time.Unix(testNow, 0)
+
+func at(offset int) float64 { return float64(testNow + offset) }
+
+func newProject(t *testing.T, queueConfig, databaseConfig string) *laravel.Project {
+	t.Helper()
+
+	dir := t.TempDir()
+	testfs.Mkdir(t, filepath.Join(dir, "config"))
+	testfs.Write(t, filepath.Join(dir, "config", "queue.php"), phpConfigOpenTag+queueConfig+phpConfigCloseTag)
+	testfs.Write(t, filepath.Join(dir, "config", "database.php"), phpConfigOpenTag+databaseConfig+phpConfigCloseTag)
+
+	return laravel.New(dir, laravel.Options{EnvName: "", PHPBin: "", Cache: nil})
+}
+
+func redisProject(t *testing.T, srv *resptest.Server, retryAfter string) *laravel.Project {
+	t.Helper()
+
+	return newProject(t,
+		`['connections' => ['redis' => ['driver' => 'redis', 'connection' => 'default', 'retry_after' => `+retryAfter+`]]]`,
+		`['redis' => ['options' => ['prefix' => '`+testRedisPrefix+`'], 'default' => ['host' => '127.0.0.1', 'port' => '`+srv.Port()+`']]]`,
+	)
+}
+
+func newTestProbe(t *testing.T, p *laravel.Project, connection string) Probe {
+	t.Helper()
+
+	probe, err := NewProbe(t.Context(), p, connection)
+	if err != nil {
+		t.Fatalf("NewProbe(%s): %v", connection, err)
+	}
+
+	t.Cleanup(func() { _ = probe.Close() })
+
+	return probe
+}
+
+func wantDepths(t *testing.T, probe Probe, queues []string, want []Depth) {
+	t.Helper()
+
+	got, err := probe.Depths(t.Context(), queues, now)
+	if err != nil {
+		t.Fatalf("Depths(%v): %v", queues, err)
+	}
+
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Depths(%v) =\n%+v\nwant\n%+v", queues, got, want)
+	}
+}
+
+func redisList(queue string) string { return testRedisPrefix + redisQueueKeyPrefix + queue }
+
+func TestRedisDepthsSortsEveryKindOfEntry(t *testing.T) {
+	t.Parallel()
+
+	srv := resptest.Start(t)
+	list := redisList(testQueue)
+	srv.RPush(list, "ready-1", "ready-2")
+	srv.ZAdd(list+redisDelayedSuffix, at(-5), "due")
+	srv.ZAdd(list+redisDelayedSuffix, at(0), "due-now")
+	srv.ZAdd(list+redisDelayedSuffix, at(60), "future")
+	srv.ZAdd(list+redisReservedSuffix, at(30), "in-flight")
+	srv.ZAdd(list+redisReservedSuffix, at(0), "expired-now")
+	srv.ZAdd(list+redisReservedSuffix, at(-1), "expired")
+	srv.RPush(redisList(testHashTagged), "tagged")
+	srv.RPush(testQueue, "unprefixed-is-not-ours")
+
+	probe := newTestProbe(t, redisProject(t, srv, "90"), testRedisConn)
+
+	wantDepths(t, probe, []string{testEmptyQueue, testQueue, testHashTagged}, []Depth{
+		{Queue: testEmptyQueue, Pending: 0, Reserved: 0, Delayed: 0},
+		{Queue: testQueue, Pending: 6, Reserved: 1, Delayed: 1},
+		{Queue: testHashTagged, Pending: 1, Reserved: 0, Delayed: 0},
+	})
+
+	if got := srv.RoundTrips(); got != 1 {
+		t.Errorf("round trips for three queues = %d, want 1", got)
+	}
+}
+
+func TestRedisStaleReservationIsNeitherPendingNorReserved(t *testing.T) {
+	t.Parallel()
+
+	srv := resptest.Start(t)
+	reserved := redisList(testQueue) + redisReservedSuffix
+	srv.ZAdd(reserved, at(-60+longRetryAfter), "reserved-a-minute-ago")
+	srv.ZAdd(reserved, at(-5400+longRetryAfter), "reserved-90-minutes-ago")
+	srv.ZAdd(reserved, at(-longRetryAfter+longRetryAfter), "reserved-retry-after-ago")
+
+	probe := newTestProbe(t, redisProject(t, srv, "7200"), testRedisConn)
+
+	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 1, Delayed: 0}})
+}
+
+func TestRedisProbeKeepsItsConnectionAndReconnectsOnce(t *testing.T) {
+	t.Parallel()
+
+	srv := resptest.Start(t)
+	srv.RPush(redisList(testQueue), "a")
+
+	probe := newTestProbe(t, redisProject(t, srv, "90"), testRedisConn)
+
+	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 0, Delayed: 0}})
+	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 0, Delayed: 0}})
+
+	srv.DropConnections()
+	srv.RPush(redisList(testQueue), "b")
+
+	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 2, Reserved: 0, Delayed: 0}})
+
+	if got := srv.RoundTrips(); got != 3 {
+		t.Errorf("round trips = %d, want 3", got)
+	}
+}
+
+func TestNewProbeRejectsUnsupportedDriver(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t, `['connections' => ['sqs' => ['driver' => 'sqs']]]`, `[]`)
+
+	_, err := NewProbe(t.Context(), p, "sqs")
+	if !errors.Is(err, errUnsupportedDriver) {
+		t.Fatalf("NewProbe(sqs) = %v, want errUnsupportedDriver", err)
+	}
+
+	for _, name := range []string{`"sqs"`, driverRedis, driverDatabase} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("error %q does not name %s", err, name)
+		}
+	}
+}
+
+type job struct {
+	queue       string
+	reservedAt  any
+	availableAt int
+}
+
+func sqliteJobs(t *testing.T, jobs ...job) (string, *sql.DB) {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "database.sqlite")
+
+	db, err := sql.Open(string(dbconn.SQLite), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = db.Close() })
+
+	for _, stmt := range []string{createJobsTable, createJobsIndex} {
+		_, err = db.ExecContext(t.Context(), stmt)
+		if err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	for _, j := range jobs {
+		_, err = db.ExecContext(t.Context(), insertJob, j.queue, j.reservedAt, testNow+j.availableAt, testNow)
+		if err != nil {
+			t.Fatalf("insert %+v: %v", j, err)
+		}
+	}
+
+	return path, db
+}
+
+func databaseProject(t *testing.T, path, retryAfter string) *laravel.Project {
+	t.Helper()
+
+	return newProject(t,
+		`['connections' => ['database' => ['driver' => 'database', 'connection' => 'sqlite', 'table' => 'jobs', 'retry_after' => `+retryAfter+`]]]`,
+		`['default' => 'mysql', 'connections' => ['sqlite' => ['driver' => 'sqlite', 'database' => '`+path+`']]]`,
+	)
+}
+
+func TestDatabaseDepthsSortsEveryKindOfRow(t *testing.T) {
+	t.Parallel()
+
+	path, _ := sqliteJobs(t,
+		job{queue: testQueue, reservedAt: nil, availableAt: -10},
+		job{queue: testQueue, reservedAt: nil, availableAt: 0},
+		job{queue: testQueue, reservedAt: nil, availableAt: 60},
+		job{queue: testQueue, reservedAt: testNow - 30, availableAt: -40},
+		job{queue: testQueue, reservedAt: testNow - shortRetryAfter, availableAt: -100},
+		job{queue: testOtherQueue, reservedAt: nil, availableAt: -10},
+		job{queue: testHashTagged, reservedAt: nil, availableAt: 3600},
+	)
+
+	probe := newTestProbe(t, databaseProject(t, path, "90"), testDatabaseConn)
+
+	wantDepths(t, probe, []string{testEmptyQueue, testQueue, testHashTagged}, []Depth{
+		{Queue: testEmptyQueue, Pending: 0, Reserved: 0, Delayed: 0},
+		{Queue: testQueue, Pending: 3, Reserved: 1, Delayed: 1},
+		{Queue: testHashTagged, Pending: 0, Reserved: 0, Delayed: 1},
+	})
+}
+
+func TestDatabaseStaleReservationIsNeitherPendingNorReserved(t *testing.T) {
+	t.Parallel()
+
+	path, _ := sqliteJobs(t,
+		job{queue: testQueue, reservedAt: testNow - 60, availableAt: -60},
+		job{queue: testQueue, reservedAt: testNow - 5400, availableAt: -5400},
+		job{queue: testQueue, reservedAt: testNow - longRetryAfter, availableAt: -longRetryAfter},
+	)
+
+	probe := newTestProbe(t, databaseProject(t, path, "7200"), testDatabaseConn)
+
+	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 1, Delayed: 0}})
+}
+
+type countingDB struct {
+	*sql.DB
+
+	queries []string
+}
+
+func (c *countingDB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	c.queries = append(c.queries, query)
+
+	return c.DB.QueryContext(ctx, query, args...) //nolint:wrapcheck // a transparent test wrapper
+}
+
+func TestDatabaseDepthsIsOneStatementForAllQueues(t *testing.T) {
+	t.Parallel()
+
+	_, db := sqliteJobs(t, job{queue: testOtherQueue, reservedAt: nil, availableAt: 0})
+	counting := &countingDB{DB: db, queries: nil}
+	probe := &databaseProbe{
+		db:     counting,
+		driver: dbconn.SQLite,
+		table:  DefaultJobsTable,
+		cut:    cutoffs{retryAfter: defaultRetryAfter, staleAfter: staleAfter},
+	}
+
+	queues := []string{testQueue, testOtherQueue, testEmptyQueue, testHashTagged}
+
+	_, err := probe.Depths(t.Context(), queues, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(counting.queries) != 1 {
+		t.Errorf("statements for %d queues = %d, want 1: %q", len(queues), len(counting.queries), counting.queries)
+	}
+}
+
+func TestDatabaseDepthQueryUsesJobsQueueIndex(t *testing.T) {
+	t.Parallel()
+
+	_, db := sqliteJobs(t)
+	queues := []any{testQueue, testOtherQueue, testEmptyQueue}
+	args := append([]any{testNow, testNow, testNow, testNow}, queues...)
+
+	rows, err := db.QueryContext(t.Context(),
+		"EXPLAIN QUERY PLAN "+depthQuery(dbconn.SQLite, DefaultJobsTable, len(queues)), args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	var plan []string
+
+	for rows.Next() {
+		var (
+			id, parent, unused int
+			detail             string
+		)
+
+		err = rows.Scan(&id, &parent, &unused, &detail)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		plan = append(plan, detail)
+	}
+
+	if rows.Err() != nil {
+		t.Fatal(rows.Err())
+	}
+
+	usesIndex := slices.ContainsFunc(plan, func(d string) bool { return strings.Contains(d, sqliteUsingIndex) })
+	scans := slices.ContainsFunc(plan, func(d string) bool { return strings.HasPrefix(d, sqliteScanPrefix) })
+
+	if !usesIndex || scans {
+		t.Errorf("plan %q does not search %s", plan, jobsQueueIndex)
+	}
+}

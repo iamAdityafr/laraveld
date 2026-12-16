@@ -249,15 +249,13 @@ func telescopeRequestProfiles(
 func telescopeBatchQueries(
 	ctx context.Context, dbConn *sql.DB, driver dbconn.Driver, batches []string,
 ) (map[string][]rawQuery, error) {
-	placeholders := strings.TrimRight(strings.Repeat("?,", len(batches)), ",")
-
 	qargs := make([]any, len(batches))
 	for i, batch := range batches {
 		qargs[i] = batch
 	}
 
 	qRows, err := queryRows(ctx, dbConn, driver.Rebind(
-		"SELECT batch_id, content FROM telescope_entries WHERE type = 'query' AND batch_id IN ("+placeholders+")",
+		"SELECT batch_id, content FROM telescope_entries WHERE type = 'query' AND batch_id IN ("+dbconn.Placeholders(len(batches))+")",
 	), qargs...)
 	if err != nil {
 		return nil, err

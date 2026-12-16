@@ -13,11 +13,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/laravel/dbconn"
+	"github.com/stubbedev/laraveld/internal/queue"
 	"github.com/stubbedev/laraveld/internal/resp"
 )
 
@@ -53,8 +55,19 @@ const (
 	stateCacheSampleKeys = 50
 	// stateCacheTableLimit caps the rows read from a database cache table.
 	stateCacheTableLimit = 500
-	// stateQueueSampleSize caps the pending and failed jobs a queue shows.
+	// stateQueueSampleSize caps the waiting and failed jobs a queue shows.
 	stateQueueSampleSize = 10
+	// stateDefaultQueue is Laravel's stock name for a connection's queue and
+	// a queue's redis connection alike.
+	stateDefaultQueue = "default"
+	// stateKeyQueues is the result key listing the inspected queues.
+	stateKeyQueues = "queues"
+	// stateKeyDepthsError is the result key for a failed backlog count.
+	stateKeyDepthsError = "depths_error"
+	// stateKeySample is the result key for the first waiting jobs.
+	stateKeySample = "sample"
+	// stateKeySampleError is the result key for a failed job sample.
+	stateKeySampleError = "sample_error"
 	// fileCacheExpiryLen is the length of the expiry timestamp that prefixes
 	// every FileStore entry.
 	fileCacheExpiryLen = 10
@@ -252,18 +265,17 @@ func stateQueue(ctx context.Context, proj *laravel.Project, args map[string]any)
 		driver = conn
 	}
 
-	name := argString(args, keyQueue)
-	if name == "" {
-		name = cmp.Or(laravel.ScalarString(qcfg[keyQueue]), "default")
-	}
+	names := queueNames(argString(args, keyQueue), qcfg)
 
-	out := map[string]any{keyConnection: conn, keyDriver: driver, keyQueue: name}
+	out := map[string]any{keyConnection: conn, keyDriver: driver}
 
 	switch driver {
 	case driverDatabase:
-		queuePendingDatabase(ctx, proj, qcfg, name, out)
+		queueDepths(ctx, proj, conn, names, out)
+		queueSampleDatabase(ctx, proj, qcfg, names, out)
 	case driverRedis:
-		queuePendingRedis(ctx, proj, qcfg, name, out)
+		queueDepths(ctx, proj, conn, names, out)
+		queueSampleRedis(ctx, proj, qcfg, names, out)
 	case driverSync:
 		out[keyNote] = "sync driver runs jobs inline; nothing is queued"
 	default:
@@ -282,18 +294,57 @@ func stateQueue(ctx context.Context, proj *laravel.Project, args map[string]any)
 	return jsonResult(ctx, out), nil
 }
 
-// queuePendingDatabase adds the pending jobs of a database queue to out.
-func queuePendingDatabase(
+// queueNames splits the comma-separated queue argument, defaulting to the
+// connection's own queue.
+func queueNames(arg string, qcfg map[string]any) []string {
+	var names []string
+
+	for name := range strings.SplitSeq(arg, ",") {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			names = append(names, trimmed)
+		}
+	}
+
+	if len(names) == 0 {
+		return []string{cmp.Or(laravel.ScalarString(qcfg[keyQueue]), stateDefaultQueue)}
+	}
+
+	return names
+}
+
+// queueDepths adds the pending, reserved and delayed counts of each queue to
+// out.
+func queueDepths(ctx context.Context, proj *laravel.Project, conn string, names []string, out map[string]any) {
+	probe, err := queue.NewProbe(ctx, proj, conn)
+	if err != nil {
+		out[stateKeyDepthsError] = err.Error()
+
+		return
+	}
+	defer func() { _ = probe.Close() }()
+
+	depths, err := probe.Depths(ctx, names, time.Now())
+	if err != nil {
+		out[stateKeyDepthsError] = err.Error()
+
+		return
+	}
+
+	out[stateKeyQueues] = depths
+}
+
+// queueSampleDatabase adds the first jobs of a database queue's table to out.
+func queueSampleDatabase(
 	ctx context.Context,
 	proj *laravel.Project,
 	qcfg map[string]any,
-	name string,
+	names []string,
 	out map[string]any,
 ) {
-	table := cmp.Or(laravel.ScalarString(qcfg[keyTable]), "jobs")
-	filter := &tableFilter{col: keyQueue, val: name}
+	table := cmp.Or(laravel.ScalarString(qcfg[keyTable]), queue.DefaultJobsTable)
+	filter := &tableFilter{col: keyQueue, vals: names}
 
-	res, total, err := readTable(
+	res, _, err := readTable(
 		ctx,
 		proj,
 		laravel.ScalarString(qcfg[keyConnection]),
@@ -302,47 +353,66 @@ func queuePendingDatabase(
 		stateQueueSampleSize,
 	)
 	if err != nil {
-		out["pending_error"] = err.Error()
+		out[stateKeySampleError] = err.Error()
 
 		return
 	}
 
-	out["pending"], out["pending_sample"] = total, decodePayloads(rowsToMaps(res), stateQueueSampleSize)
+	out[stateKeySample] = decodePayloads(rowsToMaps(res), stateQueueSampleSize)
 }
 
-// queuePendingRedis adds the pending jobs of a redis queue to out.
-func queuePendingRedis(
+// queueSampleRedis adds the head of each redis queue's ready list to out, read
+// in one pipelined round trip.
+func queueSampleRedis(
 	ctx context.Context,
 	proj *laravel.Project,
 	qcfg map[string]any,
-	name string,
+	names []string,
 	out map[string]any,
 ) {
-	rconn := cmp.Or(laravel.ScalarString(qcfg[keyConnection]), "default")
-	target := dbconn.RedisTarget(proj, rconn)
-	listKey := proj.ConfigString("database.redis.options.prefix", "") + "queues:" + name
-	out["list_key"] = listKey
+	target := dbconn.RedisTarget(proj, cmp.Or(laravel.ScalarString(qcfg[keyConnection]), stateDefaultQueue))
+	keys := queue.NewRedisKeys(proj)
+	last := strconv.Itoa(stateQueueSampleSize - 1)
+
+	cmds := make([][]string, len(names))
+	for i, name := range names {
+		cmds[i] = []string{"LRANGE", keys.List(name), "0", last}
+	}
 
 	client, err := resp.Dial(ctx, target)
 	if err != nil {
-		out["pending_error"] = err.Error()
+		out[stateKeySampleError] = err.Error()
 
 		return
 	}
 	defer func() { _ = client.Close() }()
 
-	out["pending"], _ = client.Int("LLEN", listKey)
+	replies, err := client.Do(cmds...)
+	if err != nil {
+		out[stateKeySampleError] = err.Error()
 
-	items, err := client.LRange(listKey, stateQueueSampleSize)
-	if err == nil {
-		out["pending_sample"] = decodeStrings(items)
+		return
 	}
+
+	sample := make([]map[string]any, 0, stateQueueSampleSize)
+
+	for i, reply := range replies {
+		items, _ := reply.Value.([]any)
+		for _, item := range items {
+			sample = append(sample, map[string]any{keyQueue: names[i], "payload": decodeMaybe(fmt.Sprint(item))})
+		}
+	}
+
+	out[stateKeySample] = sample[:min(len(sample), stateQueueSampleSize)]
 }
 
 // ── shared table reads / decoding ────────────────────────────────────────────
 
-// tableFilter narrows readTable to the rows whose column equals a value.
-type tableFilter struct{ col, val string }
+// tableFilter narrows readTable to the rows whose column holds one of vals.
+type tableFilter struct {
+	col  string
+	vals []string
+}
 
 // readTable returns up to limit rows of table, narrowed by filter when non-nil,
 // along with how many rows match in total. Table and column names are
@@ -354,10 +424,6 @@ func readTable(
 	filter *tableFilter,
 	limit int,
 ) (*queryResult, int, error) {
-	if !identRe.MatchString(table) {
-		return nil, 0, fmt.Errorf("%w table name %q", errStateUnsafeName, table)
-	}
-
 	if filter != nil && !identRe.MatchString(filter.col) {
 		return nil, 0, fmt.Errorf("%w column name %q", errStateUnsafeName, filter.col)
 	}
@@ -371,12 +437,21 @@ func readTable(
 
 	defer func() { _ = sqlDB.Close() }()
 
+	table = sqlDB.Prefix + table
+	if !identRe.MatchString(table) {
+		return nil, 0, fmt.Errorf("%w table name %q", errStateUnsafeName, table)
+	}
+
 	var (
 		where string
 		args  []any
 	)
 	if filter != nil {
-		where, args = " WHERE "+driver.QuoteIdent(filter.col)+" = ?", []any{filter.val}
+		where = " WHERE " + driver.QuoteIdent(filter.col) + " IN (" + dbconn.Placeholders(len(filter.vals)) + ")"
+
+		for _, val := range filter.vals {
+			args = append(args, val)
+		}
 	}
 
 	var total int
@@ -444,15 +519,6 @@ func decodePayloads(rows []map[string]any, limit int) []map[string]any {
 	}
 
 	return rows
-}
-
-func decodeStrings(items []string) []any {
-	out := make([]any, len(items))
-	for i, s := range items {
-		out[i] = decodeMaybe(s)
-	}
-
-	return out
 }
 
 // decodeMaybe parses raw as JSON when it looks like JSON, else returns it as is.

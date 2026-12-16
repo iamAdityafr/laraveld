@@ -307,6 +307,12 @@ func (d Driver) QuoteIdent(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 }
 
+// Placeholders is a list of n `?` placeholders for an IN clause, for Rebind
+// to convert. n must be at least one, as `IN ()` is not valid SQL.
+func Placeholders(n int) string {
+	return strings.Repeat("?, ", n-1) + "?"
+}
+
 // Rebind converts `?` placeholders to the driver's parameter style: mysql and
 // sqlite use `?`, pgsql uses `$1`, `$2`, ….
 func (d Driver) Rebind(query string) string {

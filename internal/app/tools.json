@@ -71,7 +71,7 @@
  },
  {
   "name": "state",
-  "description": "Inspect live backend state. kind=cache reads a cache entry (value + TTL) or, without a key, store stats/sample keys. kind=queue reports pending jobs and recent failed jobs with decoded payloads. Resolves the store/connection from config (cache/queue/database) and supports database, redis (built-in client, no key needed for a server), and file backends. Honors env=testing to target the test database.",
+  "description": "Inspect live backend state. kind=cache reads a cache entry (value + TTL) or, without a key, store stats/sample keys. kind=queue reports, per queue, `pending` (a worker could take it now: ready, delayed and due, or reserved by a worker whose retry_after ran out), `reserved` (being processed now) and `delayed` (scheduled, not due yet), a sample of waiting jobs, and recent failed jobs, with decoded payloads; live counts for the redis and database drivers. Resolves the store/connection from config (cache/queue/database) and supports database, redis (built-in client, no key needed for a server), and file backends. Honors env=testing to target the test database.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -97,7 +97,7 @@
     },
     "queue": {
      "type": "string",
-     "description": "queue: queue name. Default: the connection's default queue."
+     "description": "queue: queue name, or several comma-separated (e.g. 'default,mail'). Default: the connection's default queue."
     },
     "env": {
      "type": "string",
