@@ -45,7 +45,7 @@
         doCheck = true;
 
         meta = {
-          description = "MCP server for local Laravel development (DB, logs, routes, config, models, Telescope)";
+          description = "Laravel dev CLI (serve with reload, autoscaled queues, websockets) and MCP server";
           homepage = "https://github.com/stubbedev/laraveld";
           license = lib.licenses.mit;
           mainProgram = "laraveld";

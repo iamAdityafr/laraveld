@@ -1,7 +1,18 @@
 {
   "name": "@stubbedev/laraveld",
   "version": "0.0.18",
-  "description": "MCP server for local Laravel development (Go, distributed as a prebuilt binary)",
+  "description": "Laravel dev CLI (serve with reload, autoscaled queues, websockets) and MCP server, distributed as a prebuilt Go binary",
+  "keywords": [
+    "laravel",
+    "cli",
+    "dev-server",
+    "octane",
+    "queue",
+    "reverb",
+    "websockets",
+    "mcp",
+    "developer-tools"
+  ],
   "license": "MIT",
   "type": "module",
   "bin": {

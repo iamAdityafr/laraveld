@@ -1,9 +1,9 @@
 {
     "name": "stubbedev/laraveld",
-    "description": "MCP server for local Laravel development (Go, distributed as a prebuilt binary)",
+    "description": "Laravel dev CLI (serve with reload, autoscaled queues, websockets) and MCP server, distributed as a prebuilt Go binary",
     "type": "composer-plugin",
     "license": "MIT",
-    "keywords": ["laravel", "mcp", "developer-tools", "debugging", "telescope"],
+    "keywords": ["laravel", "cli", "dev-server", "octane", "queue", "reverb", "websockets", "mcp", "developer-tools", "telescope"],
     "homepage": "https://github.com/stubbedev/laraveld",
     "support": {
         "issues": "https://github.com/stubbedev/laraveld/issues",

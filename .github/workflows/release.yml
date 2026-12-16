@@ -42,7 +42,7 @@ jobs:
           go build -trimpath \
             -ldflags="-s -w -X github.com/stubbedev/laraveld/version.Version=${VERSION}" \
             -o "dist/$STAGE/laraveld" .
-          cp README.md LICENSE "dist/$STAGE/" 2>/dev/null || true
+          cp README.md LICENSE "dist/$STAGE/"
           # Flat, unversioned binary consumed by the npm wrapper (scripts/download.mjs).
           cp "dist/$STAGE/laraveld" "dist/laraveld_${{ matrix.goos }}_${{ matrix.goarch }}"
           cd dist
@@ -185,7 +185,7 @@ jobs:
           mkdir -p tap/Formula
           cat > tap/Formula/laraveld.rb <<EOF
           class Laraveld < Formula
-            desc "MCP server for local Laravel development (DB, logs, routes, Telescope)"
+            desc "Laravel dev CLI (serve with reload, autoscaled queues, websockets) and MCP server"
             homepage "https://github.com/stubbedev/laraveld"
             version "${VERSION}"
             license "MIT"

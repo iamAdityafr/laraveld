@@ -1,104 +1,40 @@
 # laraveld
 
-A fast, low-footprint [MCP](https://modelcontextprotocol.io) server for local
-Laravel development, written in Go. It consolidates and replaces
-[laravel/boost](https://github.com/laravel/boost) and
-[laravel-telescope-mcp](https://github.com/lucianotonet/laravel-telescope-mcp)
-into one binary — no PHP package to install in your app.
-
-- **stdio and HTTP** transports.
-- **MCP roots** (incl. the `X-Mcp-Root` HTTP header) so a single instance can
-  serve many repos/worktrees.
-- **Go-native** where possible: reads `.env`, `composer.lock`, `config/*.php`
-  (parsed via a PHP AST — no PHP execution), log files, and talks to the database
-  directly (mysql / mariadb / pgsql / sqlite). Falls back to `php`/`php artisan`
-  only where the live app is unavoidable: `routes`, `artisan`, `tinker`,
-  named-route `absolute_url`, and `config`/`db_connections` when a config uses
-  array spreads or other dynamic code. `php` must be on `PATH` (or set
-  `LARAVELD_PHP`) for those. `doctor` additionally shells to `composer audit`
-  when `composer` is present (skips cleanly otherwise). Everything else —
-  including `telescope_prune` (a direct `DELETE`) — is pure Go.
-- **Works without Telescope** — Telescope-backed tools degrade with a clear
-  message; everything else keeps working.
+A dev CLI for Laravel apps: `serve` with reload on change, autoscaled `queue`
+workers that idle at zero, the `ws` websocket server, and `up` to run all of it
+in one command. The same binary is an [MCP](https://modelcontextprotocol.io)
+server (`laraveld mcp`) that lets an agent inspect the app and the running stack.
 
 ## Install
 
-npm (auto-updating — `@latest` always fetches the newest release binary):
+Every channel installs one binary, `laraveld`, which is both the CLI and the
+MCP server.
+
+npm (auto-updating: `@latest` always fetches the newest release binary):
 
 ```sh
-npx -y @stubbedev/laraveld@latest
+npx -y @stubbedev/laraveld@latest up
+npm install -g @stubbedev/laraveld    # then: laraveld up
 ```
 
-Or pin it in an MCP client config:
-
-```json
-{
-  "mcpServers": {
-    "laraveld": {
-      "command": "npx",
-      "args": ["-y", "@stubbedev/laraveld@latest"]
-    }
-  }
-}
-```
-
-The npm package is a thin launcher that downloads the prebuilt Go binary for
-your platform (linux x64/arm64, macOS arm64) on install — or on first run if the
-install-time download is skipped. Set `LARAVELD_SKIP_DOWNLOAD=1` to skip it.
-
-Composer (no Node at runtime — handy when the host already has PHP):
+Composer (no Node at runtime, handy when the host already has PHP):
 
 ```sh
 composer require --dev stubbedev/laraveld
+vendor/stubbedev/laraveld/bin/laraveld up
 ```
-
-This package is a Composer plugin. On install/update it downloads the prebuilt
-Go binary for your platform (linux x64/arm64, macOS arm64) and registers it in the
-project's `.mcp.json`:
-
-```json
-{
-  "mcpServers": {
-    "laraveld": {
-      "command": "vendor/stubbedev/laraveld/bin/laraveld",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-The MCP client then execs the native binary directly — PHP is only the
-installer, never in the request path. Composer prompts once to trust the plugin
-(or pre-approve it):
-
-```sh
-composer config allow-plugins.stubbedev/laraveld true
-```
-
-The download matches the installed version, so pinning a tag pins the binary;
-the relative path keeps the committed `.mcp.json` working for every teammate who
-runs `composer install`. Set `LARAVELD_SKIP_DOWNLOAD=1` to skip the fetch and
-the `.mcp.json` write.
-
-npm and Composer download each release's binary once per user, verify it against
-the release's `checksums.txt`, and keep it in
-`$XDG_CACHE_HOME/laraveld/<version>/` (by default `~/.cache` on Linux,
-`~/Library/Caches` on macOS), and hardlink it into every install, or copy it
-where the install is on another filesystem. Further projects and git worktrees
-on the same version install without downloading anything. Delete old version
-directories to reclaim their space; installs keep their own link.
 
 Homebrew:
 
 ```sh
-brew tap stubbedev/tap
 brew install stubbedev/tap/laraveld
 ```
 
 Nix (binary cache at `xilos.dev`):
 
 ```sh
-nix run github:stubbedev/laraveld
+nix run github:stubbedev/laraveld -- up
+nix profile install github:stubbedev/laraveld
 ```
 
 Go:
@@ -107,65 +43,335 @@ Go:
 go install github.com/stubbedev/laraveld@latest
 ```
 
-## Usage
+Release archives: every [GitHub release](https://github.com/stubbedev/laraveld/releases)
+has `laraveld-<version>-<os>-<arch>.tar.gz` for linux amd64/arm64 and darwin
+arm64, with a `checksums.txt`.
 
-```
-laraveld <command> [flags]
-```
+The npm package is a thin launcher that downloads the prebuilt binary for your
+platform on install, or on first run if the install-time download was skipped.
+The Composer package is a plugin that downloads it on `composer install` and
+`update`, and registers `laraveld mcp` in the project's `.mcp.json` (see
+[MCP](#mcp)); Composer prompts once to trust the plugin, or pre-approve it with
+`composer config allow-plugins.stubbedev/laraveld true`. Both download each
+release's binary once per user, verify it against the release's
+`checksums.txt`, keep it in `$XDG_CACHE_HOME/laraveld/<version>/` (by default
+`~/.cache` on Linux, `~/Library/Caches` on macOS) and hardlink it into every
+install, or copy it where the install is on another filesystem. Delete old
+version directories to reclaim their space. `LARAVELD_SKIP_DOWNLOAD=1` skips the
+download (and, for Composer, the `.mcp.json` write).
 
-`laraveld --help` lists the commands; `laraveld <command> --help` describes one.
-
-| Command | Does |
-|---|---|
-| `mcp` | Serve the MCP tools on stdio, or over HTTP with `--http`. |
-| `status` | Show what runs for the app and in which state; `--wait` blocks until every part runs and accepts connections. |
-| `logs` | Show the output of the app's running parts; `-f` follows it. |
-| `restart` | Restart parts of the running stack and wait until they run again. |
-| `stop` | Stop every command running parts of the app, as SIGTERM would. |
-| `version` | Print the version (also `--version`). |
-
-Global flags:
-
-| Flag | Meaning |
-|---|---|
-| `-C`, `--dir <dir>` | The Laravel app to act on. Default: the nearest ancestor of the working directory with an `artisan` file. |
-| `--env <name>` | Overlay `.env.<name>` (and `phpunit.xml` for `testing`) on the app's `.env`. |
-| `--json` | Machine output: one JSON document per result, JSON Lines for events, `{"error": {"code": "...", "message": "..."}}` on stderr for errors. |
-| `--plain` | Plain text without colour; the default when stdout is not a terminal. |
-| `-q`, `--quiet` | No status lines on stderr. |
-
-Results go to stdout; status lines and errors go to stderr, prefixed
-`laraveld: `. Colour is used only on a terminal with `NO_COLOR` unset.
-
-Exit codes:
-
-| Code | Meaning |
-|---|---|
-| 0 | Done; for a server: stopped by SIGINT/SIGTERM after a clean shutdown. |
-| 1 | The operation failed. |
-| 2 | Usage error (unknown command or flag, missing command on a terminal). |
-| 4 | Not found (no Laravel app, nothing running for `status`, `logs`, `restart` or `stop`, an unknown part). |
-| 5 | Timed out. |
-| 130 | Interrupted before a clean shutdown finished. |
-
-### MCP server
-
-stdio (run from the Laravel app directory, or let the client pass its
-workspace root):
+## Quick start
 
 ```sh
-laraveld mcp
+cd ~/code/shop
+laraveld up
 ```
 
-HTTP (multi-repo; pass the project per request via header):
+`up` runs the web server, a queue worker group per configured group, the
+websocket server when the app has one, the Vite dev server, and the extra
+processes of `laraveld.json`, each prefixed with its name. Edit a file and the
+part that needs it reloads or restarts. Ctrl-C stops everything.
+
+From another shell:
 
 ```sh
-laraveld mcp --http                     # 127.0.0.1:8765/mcp
-laraveld mcp --http=0.0.0.0:9000 --http-path=/laravel
-# then call the endpoint with header:  X-Mcp-Root: /path/to/laravel-app
+laraveld status            # what runs, on which port, restarts and why
+laraveld logs serve -f     # follow one part's output
+laraveld restart queue:default
+laraveld stop
 ```
 
-Example MCP client config (stdio):
+Nothing has to be configured: every command detects what the app uses from
+`composer.lock`, `.env`, `config/*.php` (read statically, without booting PHP)
+and the lockfiles. [`laraveld.json`](#laraveldjson) covers what detection
+cannot know.
+
+Every command acts on the Laravel app at or above the working directory (the
+nearest directory with an `artisan` file), or the one `-C <dir>` names. `--env
+<name>` overlays `.env.<name>` (and `phpunit.xml` for `testing`) on `.env`.
+[`docs/cli.md`](docs/cli.md) is the full reference of every command and flag,
+generated from the code by `laraveld help --markdown`.
+
+## Commands
+
+### serve
+
+Runs the app's web server as its own process group and reacts to changes the
+way the server needs.
+
+| Server | Picked by `--server auto` when | Port from | Code change | `.env` or `composer.lock` change |
+|---|---|---|---|---|
+| `command` | `serve.run` (or only `serve.reload`) is set in `laraveld.json` | `$PORT` | restart | restart |
+| `octane` | `laravel/octane` is in `composer.lock` | `OCTANE_PORT` | Swoole, RoadRunner: `octane:reload`; FrankenPHP: restart | restart |
+| `frankenphp` | the app has a `Caddyfile`, or `frankenphp` is on `PATH` | `SERVER_PORT` | nothing | restart |
+| `artisan` | otherwise (`php artisan serve`) | `SERVER_PORT` | nothing | nothing (it restarts itself) |
+
+Octane's server is `config('octane.server')`, else `OCTANE_SERVER`, else
+Octane's default, RoadRunner. The port is `--port`, else `$PORT`, else the
+server's `.env` key above, else 8000; the host is `--host`, default
+`127.0.0.1`. The port is checked before the server starts, and a port in use
+fails with exit 1 instead of the server's own error. `--on-change
+auto|restart|reload|none` (or `serve.on_change`) overrides the reaction to a
+code change. With `serve.reload` and no `serve.run`, `serve` runs no server and
+only runs that command on change, for a server it does not own such as php-fpm.
+
+```sh
+laraveld serve
+laraveld serve --port 8080 --workers 4
+laraveld serve -- --log-level=debug        # extra arguments go to the server
+```
+
+**Octane on FrankenPHP restarts instead of reloading.** An in-process worker
+reload can hang behind a long streamed response, so a code change restarts the
+whole server by default, which takes longer but never hangs. To reload instead,
+run `laraveld serve --on-change reload`, or set `"serve": {"on_change": "reload"}`
+in `laraveld.json`.
+
+### queue
+
+Runs `queue:work` workers per queue group, as many as the backlog needs and
+none while idle: one worker per `jobs_per_worker` pending jobs, between `min`
+and `max`, scaled down only after `cooldown` polls below the current size. The
+backlog is read from the queue's store directly; the `redis` and `database`
+drivers are supported.
+
+Without group names it runs every group of `laraveld.json`, or one group
+`default` on the connection's default queue. `--queue`, `--min`, `--max` and
+`--jobs-per-worker` define one ad-hoc group instead. A code change drains every
+worker: each finishes its current job and a fresh one takes over. SIGTERM sends
+SIGTERM to every worker, waits `--grace` (30s) and kills what is left.
+
+```sh
+laraveld queue
+laraveld queue default mail
+laraveld queue --queue high,default --max 3
+```
+
+**Redis wakes idle groups at once.** With the `redis` driver, `queue` subscribes
+to the keyspace notifications of the queue keys, so a push starts the first
+worker within a fraction of a second instead of at the next poll; idle groups
+then read their backlog only every 30 seconds, as a safety net. For that it
+reads `notify-keyspace-events` with `CONFIG GET` and, when `K`, `l` or `z` is
+missing, adds them with `CONFIG SET` (keeping the flags already set). This
+changes the running server's configuration until it restarts; it is not written
+to `redis.conf` and not reverted when `queue` exits. Where `CONFIG` is refused
+(managed Redis, ACLs), `queue` prints one line naming the setting to enable and
+polls instead. `--no-wake`, or `"queue": {"wake": false}`, turns it off and
+leaves the server's configuration alone. The `database` driver always polls.
+
+**FrankenPHP as worker binary needs `GODEBUG=asyncpreemptoff=1`.** With
+`queue.worker` (or `php`, or `LARAVELD_PHP`) set to a `frankenphp` command such
+as `["frankenphp", "php-cli", "artisan"]`, Go's preemption signals keep waking
+the thread parked in PHP, and an idle worker burns a whole core. `queue` adds
+`asyncpreemptoff=1` to `GODEBUG` for every worker whose command is `frankenphp`,
+unless `GODEBUG` already sets `asyncpreemptoff`. If you start FrankenPHP workers
+yourself and see one at 100% CPU while idle, set
+`GODEBUG=asyncpreemptoff=1` on them.
+
+### ws
+
+Runs the app's websocket server and restarts it on every code, `.env` or
+dependency change, and after a crash with a growing delay; connected clients
+reconnect by themselves. The server is `ws.run` from `laraveld.json`, with
+`{host}` and `{port}` replaced and the port in `$PORT`, else Laravel Reverb
+(`php artisan reverb:start`) when `laravel/reverb` is installed. The host is
+`--host`, else `REVERB_SERVER_HOST`, else `127.0.0.1`; the port is `--port`,
+else `$PORT`, else `REVERB_SERVER_PORT`, else 8080. Both set where the server
+listens, not `REVERB_PORT`, which clients connect to.
+
+```sh
+laraveld ws
+laraveld ws --port 6001 --debug
+```
+
+### run
+
+Keeps any command running in the app's root: restarts it when the app's files
+change, and after a crash with a growing delay; after repeated crashes it waits
+for the next change (or, with `--no-watch`, exits 1).
+
+```sh
+laraveld run -- php artisan schedule:work
+laraveld run -- php artisan horizon
+laraveld run --watch app --watch config -- php artisan app:consume-events
+```
+
+### up
+
+Runs every part of the stack at once, each as its own command would:
+
+- `serve`;
+- `queue:<group>` per queue group, unless the queue connection is `sync`;
+- `ws` when the app has a websocket server;
+- each entry of `processes` in `laraveld.json`;
+- `vite`: the `package.json` `dev` script with the package manager of the
+  lockfile (npm, pnpm, yarn or bun), unless `processes.vite` replaces it.
+
+Every port is resolved before anything starts, and two parts on one port is an
+error. A part that gives up stays down until its next change while the others
+keep running. One file watcher serves every part.
+
+```sh
+laraveld up
+laraveld up --except vite
+laraveld up --only serve,queue
+```
+
+Each part runs in one command per app: either `up` or the part's own command. A
+second command for a running part exits 1.
+
+### status, logs, restart, stop
+
+These talk to whatever `up`, `serve`, `queue`, `ws` or `run` runs for the app,
+from any shell. Each command keeps its state file, control socket and a lock per
+part in `$XDG_STATE_HOME/laraveld/<app>-<hash>/` (default `~/.local/state`).
+
+- `status` shows every part: its state (`starting`, `running`, `backoff`,
+  `gave_up`, `stopped`), pid or workers, port, restarts and the reason of the
+  last one. It exits 0 when every part runs, 1 when one does not and 4 when
+  nothing runs. `--wait` first waits until every part runs and every listening
+  part accepts connections, and exits 5 after `--timeout` (1m).
+- `logs [name]` shows the newest output of one part, or of every part prefixed
+  with its name; each part keeps its newest 2 MiB. `-f` follows, `-n` sets the
+  number of lines.
+- `restart [name...]` restarts parts (every part without names) and waits until
+  they run again: a process is stopped and started, a queue group drains its
+  workers, a server `serve` does not run itself is reloaded.
+- `stop` asks every command running parts of the app to shut down as SIGTERM
+  would, and waits until each has exited.
+
+```sh
+laraveld status
+laraveld logs queue:default -n 20
+laraveld restart serve
+laraveld -C ../shop stop
+```
+
+### config
+
+Prints the configuration every command runs with as JSON: `laraveld.json` and
+its overlays merged over the defaults, the server `serve` and `ws` would pick
+and what decided it, the resolved ports, and the files read. Nothing is
+started. `--check` only validates the files and exits 0, or 2 with the file and
+JSON pointer of the first error; `--schema` prints the JSON schema.
+
+```sh
+laraveld config
+laraveld config --env testing
+laraveld config --check
+```
+
+## Scripting
+
+Results go to stdout; status lines, lifecycle events and errors go to stderr,
+prefixed `laraveld: `. Colour is used only on a terminal and with `NO_COLOR`
+unset; `--plain` turns it off, and is the default when stdout is not a terminal.
+`-q` drops the status lines.
+
+With `--json`, a result is one JSON document on stdout, a long-running command
+prints one JSON object per lifecycle event on stdout (its children's output
+goes to stderr), and an error is `{"error": {"code": "...", "message": "..."}}`
+on stderr.
+
+| Exit | `--json` error code | Meaning |
+|---|---|---|
+| 0 | | Done; a long-running command stopped by SIGINT or SIGTERM after a clean shutdown. |
+| 1 | `failed`, `conflict` | The operation failed; for `conflict`, another command holds the part or the port. |
+| 2 | `usage`, `invalid_config` | Unknown command or flag, a missing command on a terminal, or an invalid `laraveld.json`. |
+| 4 | `not_found` | No Laravel app, nothing running for `status`, `logs`, `restart` or `stop`, an unknown part or queue group. |
+| 5 | `timeout` | Did not finish in time, such as `status --wait`. |
+| 130 | `interrupted` | Interrupted, or a second SIGINT or SIGTERM killed what was left. |
+
+```sh
+# The URL serve listens on.
+laraveld status --json | jq -r '.commands[].parts[] | select(.name == "serve") | .url'
+
+# Start the stack, wait until it accepts connections, run the browser tests.
+laraveld up & laraveld status --wait && npx playwright test
+
+# Validate laraveld.json in CI.
+laraveld config --check
+```
+
+## Under a process manager
+
+Every command runs in the foreground, stops its whole process group cleanly on
+SIGTERM and exits 0, and gives every child `LARAVELD=1` in its environment.
+`serve` and `ws` take their port from `$PORT` when `--port` is not given, and
+hand it to a `serve.run` or `ws.run` command in `$PORT` too. Give `queue` a stop timeout above its `--grace`
+(30s by default), since a worker may be mid-job.
+
+A Procfile (foreman, honcho, overmind), one line per part instead of `up`:
+
+```procfile
+web: laraveld serve
+queue: laraveld queue
+ws: laraveld ws
+vite: npm run dev
+```
+
+A systemd user unit, `~/.config/systemd/user/shop.service`:
+
+```ini
+[Unit]
+Description=shop: laraveld up
+
+[Service]
+WorkingDirectory=%h/code/shop
+ExecStart=%h/.local/bin/laraveld up --plain
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+An on-demand supervisor that starts the app when a request arrives and stops
+it when idle (such as [treeman](https://github.com/stubbedev/treeman/issues/299))
+needs nothing more: give it `laraveld serve` as the command, the port in
+`$PORT`, and stop it with SIGTERM; `laraveld status --wait` tells it when the
+server accepts connections.
+
+## MCP
+
+`laraveld mcp` is a fast, low-footprint MCP server for local Laravel
+development. It consolidates and replaces
+[laravel/boost](https://github.com/laravel/boost) and
+[laravel-telescope-mcp](https://github.com/lucianotonet/laravel-telescope-mcp),
+with no PHP package to install in your app.
+
+- **stdio and HTTP** transports.
+- **MCP roots** (and the `X-Mcp-Root` HTTP header) so one instance can serve
+  many repos and worktrees.
+- **Go-native** where possible: reads `.env`, `composer.lock`, `config/*.php`
+  (parsed via a PHP AST, no PHP execution), log files, and talks to the database
+  directly (mysql, mariadb, pgsql, sqlite). Falls back to `php` / `php artisan`
+  only where the live app is unavoidable: `routes`, `artisan`, `tinker`,
+  named-route `absolute_url`, and `config` / `db_connections` when a config uses
+  array spreads or other dynamic code. `php` must be on `PATH` (or set
+  `LARAVELD_PHP`) for those. `doctor` additionally runs `composer audit` when
+  `composer` is present. Everything else, including `telescope_prune` (a direct
+  `DELETE`), is pure Go.
+- **Works without Telescope**: Telescope-backed tools degrade with a clear
+  message; everything else keeps working.
+
+### Client configuration
+
+npm:
+
+```json
+{
+  "mcpServers": {
+    "laraveld": {
+      "command": "npx",
+      "args": ["-y", "@stubbedev/laraveld@latest", "mcp"]
+    }
+  }
+}
+```
+
+Installed binary (Homebrew, Nix, Go, release archive):
 
 ```json
 {
@@ -178,76 +384,62 @@ Example MCP client config (stdio):
 }
 ```
 
-Configurations that start `laraveld` without a command keep working: with
-stdin not a terminal, as an MCP client starts it, `laraveld` serves MCP on
-stdio, and a top-level `--http`/`--http-path` is a spelling of `mcp --http`. In
-a terminal, `laraveld` without a command prints the help and exits 2.
+Composer writes this entry into the project's `.mcp.json` itself, with a path
+relative to the project so the committed file works for every teammate who runs
+`composer install`:
 
-## Configuration
+```json
+{
+  "mcpServers": {
+    "laraveld": {
+      "command": "vendor/stubbedev/laraveld/bin/laraveld",
+      "args": ["mcp"]
+    }
+  }
+}
+```
 
-| Env var | Default | Purpose |
-|---|---|---|
-| `LARAVELD_PHP` | `php` | PHP binary used for artisan shell-outs. |
-| `LARAVELD_HTTP_ADDR` | — | Enable HTTP on this address (or use `--http`). |
-| `LARAVELD_HTTP` | — | Truthy (`1`/`true`) enables HTTP on the default `127.0.0.1:8765`. |
-| `LARAVELD_HTTP_PATH` | `/mcp` | HTTP endpoint path (`--http-path`). |
-| `LARAVELD_TOKEN` | — | If set, HTTP clients must send it as `Authorization: Bearer <token>` (or `X-Mcp-Token`). Ignored for stdio. |
-| `LARAVELD_DOCS_URL` | `https://boost.laravel.com` | Docs search backend. |
+Configurations that start `laraveld` without a command keep working: with stdin
+not a terminal, as an MCP client starts it, `laraveld` serves MCP on stdio, and
+a top-level `--http` / `--http-path` is a spelling of `mcp --http`.
 
-## Tools
+HTTP (several repos; the client names the project per request):
+
+```sh
+laraveld mcp --http                     # 127.0.0.1:8765/mcp
+laraveld mcp --http=0.0.0.0:9000 --http-path=/laravel
+# then call the endpoint with the header  X-Mcp-Root: /path/to/laravel-app
+```
+
+### Tools
 
 All tools are exposed up front. Works on any Laravel app:
 
-- `app_info` — PHP/Laravel versions, env, installed composer packages.
-- `doctor` — health check: missing `.env`/`APP_KEY`, stale config/route/event caches (which silently ignore source & `.env` edits), DB connectivity, vulnerable composer packages (`composer audit`), jobs pending while no `laraveld` worker group runs. Set `audit=false` to skip the network call.
-- `profile` — per-request profiling: total time, query breakdown, slowest queries, and **N+1 detection** (statements that ran 2+ times after normalizing bound values). Reads from **Telescope** (`telescope_entries`, grouped by request — no extra package needed), or the **Clockwork** (`storage/clockwork`) / **Debugbar** (`storage/debugbar`) storage files when present. Auto-detects the source; no app boot.
-- `state` — live backend state. `kind=cache` reads a cache entry (value + TTL) or, without a `key`, store stats/sample keys; `kind=queue` reports pending + recent failed jobs with decoded payloads. Backends: database, **redis** (built-in client — no dependency), file. Honors `env=testing`.
-- `db_connections` — every configured connection (from `config/database.php`, passwords masked).
-- `db_schema` — list tables, or describe one table's columns/indexes/FKs (honors table prefix).
-- `db_query` — **read-only** SQL (SELECT/SHOW/EXPLAIN/DESCRIBE/WITH/PRAGMA only).
-  - The three `db_*` tools accept `env=testing` (or any env name) to target the **test database**: it overlays `.env.testing` and, for `testing`, `phpunit.xml` `<env>` entries over `.env` — matching how Laravel resolves config under tests.
-- `models` — discover Eloquent models across `app/`, `app/Modules/`, `Modules/`, `src/` (AST parse, no PHP run): table, fillable, casts, relationships.
-- `logs` — application + frontend logs. `source=app` (default) tails the newest `laravel*.log` (resolved via `config/logging.php`, honoring a custom `LOG_CHANNEL`/path and daily rotation), filterable by `level`; `source=error` returns the last error-level entry; `source=browser` tails `storage/logs/browser.log`; `source=dev` tails the output of the parts `laraveld` runs (every part, each line prefixed `name | `, or one with `name`).
-- `dev_status` — what `laraveld up`, `serve`, `queue`, `ws` or `run` runs for the app: each part's state (`starting`, `running`, `backoff`, `gave_up`, `stopped`), pid, port and URL, restarts with the last reason, and for queue groups the workers and pending/reserved/delayed jobs. With nothing running: `{"running": false}` and the command that starts it.
-- `dev_restart` — restart parts by name (every part without `names`) and wait until they run again: a process restarts, a queue group drains its workers, a server `serve` does not run itself is reloaded.
-- `routes` — `php artisan route:list`, filterable.
-- `config` — read any `config/*.php` value by dotted key (native AST parse, env-resolved, **secrets redacted**); falls back to PHP when a config uses array spreads / dynamic code so nothing is omitted; omit the key to list config files.
-- `absolute_url` — build a URL from `APP_URL` (path or named route).
-- `artisan` — run allowlisted **read-only** artisan commands (`about`, `db:show`, `migrate:status`, `queue:failed`, `schedule:list`, `event:list`, …).
-- `docs_search` — search version-matched Laravel-ecosystem docs.
-- `tinker` — execute arbitrary PHP in the app context (available when `laravel/tinker` is installed).
+- `app_info`: PHP and Laravel versions, env, installed composer packages.
+- `doctor`: health check: missing `.env` / `APP_KEY`, stale config, route and event caches (which silently ignore source and `.env` edits), DB connectivity, vulnerable composer packages (`composer audit`), jobs pending while no `laraveld` worker group runs. Set `audit=false` to skip the network call.
+- `profile`: per-request profiling: total time, query breakdown, slowest queries, and **N+1 detection** (statements that ran 2+ times after normalizing bound values). Reads from **Telescope** (`telescope_entries`, grouped by request), or the **Clockwork** (`storage/clockwork`) / **Debugbar** (`storage/debugbar`) storage files when present. Auto-detects the source; no app boot.
+- `state`: live backend state. `kind=cache` reads a cache entry (value and TTL) or, without a `key`, store stats and sample keys; `kind=queue` reports pending and recent failed jobs with decoded payloads. Backends: database, **redis** (built-in client, no dependency), file. Honors `env=testing`.
+- `db_connections`: every configured connection (from `config/database.php`, passwords masked).
+- `db_schema`: list tables, or describe one table's columns, indexes and foreign keys (honors the table prefix).
+- `db_query`: **read-only** SQL (SELECT, SHOW, EXPLAIN, DESCRIBE, WITH, PRAGMA only).
+  - The three `db_*` tools accept `env=testing` (or any env name) to target the **test database**: it overlays `.env.testing` and, for `testing`, `phpunit.xml` `<env>` entries over `.env`, matching how Laravel resolves config under tests.
+- `models`: discover Eloquent models across `app/`, `app/Modules/`, `Modules/`, `src/` (AST parse, no PHP run): table, fillable, casts, relationships.
+- `logs`: application and frontend logs. `source=app` (default) tails the newest `laravel*.log` (resolved via `config/logging.php`, honoring a custom `LOG_CHANNEL` or path and daily rotation), filterable by `level`; `source=error` returns the last error-level entry; `source=browser` tails `storage/logs/browser.log`; `source=dev` tails the output of the parts `laraveld` runs (every part, each line prefixed `name | `, or one with `name`).
+- `dev_status`: what `laraveld up`, `serve`, `queue`, `ws` or `run` runs for the app: each part's state (`starting`, `running`, `backoff`, `gave_up`, `stopped`), pid, port and URL, restarts with the last reason, and for queue groups the workers and pending, reserved and delayed jobs. With nothing running: `{"running": false}` and the command that starts it.
+- `dev_restart`: restart parts by name (every part without `names`) and wait until they run again: a process restarts, a queue group drains its workers, a server `serve` does not run itself is reloaded.
+- `routes`: `php artisan route:list`, filterable.
+- `config`: read any `config/*.php` value by dotted key (native AST parse, env-resolved, **secrets redacted**); falls back to PHP when a config uses array spreads or dynamic code so nothing is omitted; omit the key to list config files.
+- `absolute_url`: build a URL from `APP_URL` (path or named route).
+- `artisan`: run allowlisted **read-only** artisan commands (`about`, `db:show`, `migrate:status`, `queue:failed`, `schedule:list`, `event:list`, and more).
+- `docs_search`: search version-matched Laravel-ecosystem docs.
+- `tinker`: execute arbitrary PHP in the app context (available when `laravel/tinker` is installed).
 
 Requires Laravel Telescope (degrades gracefully when absent):
 
-- `telescope` — query telemetry by type (`requests`, `queries`, `exceptions`,
-  `jobs`, `mail`, `cache`, …), with filters `slow`, `since_hours`, `tag`,
+- `telescope`: query telemetry by type (`requests`, `queries`, `exceptions`,
+  `jobs`, `mail`, `cache`, and more), with filters `slow`, `since_hours`, `tag`,
   `request_id`, and `id` (single entry).
-- `telescope_prune` — delete old Telescope entries (`hours`, default 24).
-
-## Development
-
-```sh
-just check    # every gate in order: vet, lint, test, build, sync nix/package.nix vendorHash
-just vet      # go vet ./...
-just lint     # golangci-lint run (config in .golangci.yml)
-just test     # go test ./...
-just build    # compile-check every package
-just fmt      # apply the gofumpt, gci and golines formatters
-```
-
-Linting runs every golangci-lint linter (`default: all`; only deprecated ones
-are off, in favour of their replacements). An intentional exception is a
-`//nolint:<linter> // <reason>` on the exact line, which `nolintlint` checks.
-
-Every dev tool (Go pinned to the version go.mod declares, gopls,
-golangci-lint, delve, just, git, gh) comes from the flake: `nix develop`, or
-`direnv allow` (the tracked `.envrc` runs `use flake`). The shell sets `GOTOOLCHAIN=local`
-and `CGO_ENABLED=0`. The package itself lives in `nix/package.nix`; after a
-dependency change, `just sync-flake` refreshes its `vendorHash`.
-
-CI runs build/test/lint and the nix check (`ci.yml`), plus CodeQL, Grype,
-govulncheck and dependency review (`security.yml`). Dependabot keeps Go
-modules and pinned actions current.
+- `telescope_prune`: delete old Telescope entries (`hours`, default 24).
 
 ### PHP syntax support
 
@@ -258,9 +450,131 @@ asymmetric visibility or the 8.5 pipe operator, still work: a config that
 can't be read statically is resolved through PHP instead, and an affected model
 is listed with `partial: true`.
 
+## Reference
+
+### laraveld.json
+
+Optional, in the app root; every key has a default. Durations are strings in
+Go's syntax (`"5s"`, `"1m30s"`). A command is an array of strings, or a string
+split into words with single quotes, double quotes and backslash escapes
+honoured; no shell is involved either way.
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/stubbedev/laraveld/master/schemas/laraveld.schema.json",
+  "queue": {
+    "groups": {
+      "default": { "queues": ["high", "default"], "max": 4 },
+      "mail": { "queues": ["mail"], "poll": "10s", "timeout": "2m" }
+    }
+  },
+  "processes": {
+    "scheduler": { "run": "php artisan schedule:work" },
+    "horizon": { "run": ["php", "artisan", "horizon"], "watch": true }
+  }
+}
+```
+
+`laraveld.<env>.json` (with `--env <env>`) and then `laraveld.local.json` are
+merged over it when present: objects merge key by key, arrays and scalars
+replace. Keep `laraveld.local.json` out of version control for personal
+settings. `laraveld config` prints the result; `laraveld config --check`
+validates the files.
+
+Every key, its type, default and meaning is in the
+[`laraveld.json` reference](docs/cli.md#laraveldjson), generated from the
+schema the files are validated against,
+[`schemas/laraveld.schema.json`](schemas/laraveld.schema.json).
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | | The port of `serve` and `ws` when `--port` is not given. |
+| `LARAVELD_PHP` | `php` | The PHP command artisan runs under, as a command string; overrides `php` in `laraveld.json`. |
+| `LARAVELD_HTTP_ADDR` | | Serve MCP over HTTP on this address (or use `--http`). |
+| `LARAVELD_HTTP` | | Truthy (`1`, `true`, `yes`) serves MCP over HTTP on the default `127.0.0.1:8765`. |
+| `LARAVELD_HTTP_PATH` | `/mcp` | The MCP HTTP endpoint path (`--http-path`). |
+| `LARAVELD_TOKEN` | | If set, MCP HTTP clients must send it as `Authorization: Bearer <token>` (or `X-Mcp-Token`). Ignored for stdio. |
+| `LARAVELD_DOCS_URL` | `https://boost.laravel.com` | The `docs_search` backend. |
+| `LARAVELD_SKIP_DOWNLOAD` | | `1` skips the binary download of the npm and Composer packages. |
+| `XDG_STATE_HOME` | `~/.local/state` | Base of the per-app state directories. |
+| `XDG_CACHE_HOME` | `~/.cache`, `~/Library/Caches` | Base of the npm and Composer binary cache. |
+| `NO_COLOR` | | Set to turn colour off. |
+
+Every process a command starts gets `LARAVELD=1`.
+
+### Watch limits
+
+Every command watches the app's files natively (inotify on Linux, kqueue on
+macOS); `vendor`, `node_modules`, `storage` and the other excluded paths cost
+nothing. In a very large app the OS limit can run out, and the command fails
+with an error that names the limit:
+
+```text
+watch: add watch on <dir>: out of inotify watches: raise fs.inotify.max_user_watches (sudo sysctl fs.inotify.max_user_watches=524288): no space left on device
+watch: add watch on <dir>: out of file descriptors: raise the open file limit (ulimit -n), and on Linux fs.inotify.max_user_instances: too many open files
+watch: read events for <root>: event queue overflowed: raise fs.inotify.max_queued_events: fsnotify: queue or buffer overflow
+```
+
+- **Linux**: inotify needs one watch per directory. Raise the limit for the
+  session with `sudo sysctl fs.inotify.max_user_watches=524288`, and
+  permanently with `fs.inotify.max_user_watches=524288` in
+  `/etc/sysctl.d/90-inotify.conf`.
+- **macOS**: kqueue needs one open file per watched file. The Go runtime
+  raises the soft open-file limit to the hard limit at start; if that is still too low,
+  raise it (`ulimit -n`, or `launchctl limit maxfiles`) or narrow
+  `watch.include` in `laraveld.json`.
+
+### Minimum versions
+
+The server commands assume these versions. They follow the flags each command
+passes and what the issues that introduced them recorded; they were not
+verified by running each version, and the ones marked "not recorded" were not
+checked at all:
+
+| Component | Minimum | Why |
+|---|---|---|
+| laravel/octane on Swoole or RoadRunner | 1.0 | `octane:start --workers` and `octane:reload --server` |
+| laravel/octane on FrankenPHP | 2.0 | Octane's FrankenPHP server |
+| FrankenPHP (`frankenphp` server) | 1.0 | `frankenphp php-server --listen --root` |
+| Swoole, RoadRunner | not recorded | started by Octane, not by laraveld |
+| laravel/reverb | not recorded | `reverb:start --host --port --debug` |
+
+## Development
+
+```sh
+just check        # every gate in order: vet, lint, sync-schema, sync-docs, test, build, sync-flake
+just vet          # go vet ./...
+just lint         # golangci-lint run (config in .golangci.yml)
+just test         # go test ./...
+just build        # compile-check every package
+just fmt          # apply the gofumpt, gci and golines formatters
+just sync-schema  # regenerate schemas/laraveld.schema.json from the devconfig types
+just sync-docs    # regenerate docs/cli.md with `laraveld help --markdown`
+```
+
+`schemas/laraveld.schema.json` and `docs/cli.md` are generated; a test fails
+when either is stale.
+
+Linting runs every golangci-lint linter (`default: all`; only deprecated ones
+are off, in favour of their replacements). An intentional exception is a
+`//nolint:<linter> // <reason>` on the exact line, which `nolintlint` checks.
+
+Every dev tool (Go pinned to the version go.mod declares, gopls,
+golangci-lint, delve, just, git, gh) comes from the flake: `nix develop`, or
+`direnv allow` (the tracked `.envrc` runs `use flake`). The shell sets
+`GOTOOLCHAIN=local` and `CGO_ENABLED=0`. The package itself lives in
+`nix/package.nix`; after a dependency change, `just sync-flake` refreshes its
+`vendorHash`.
+
+CI runs build, vet and test on Linux and macOS, lint and the nix check
+(`ci.yml`), plus CodeQL, Grype, govulncheck and dependency review
+(`security.yml`). Dependabot keeps Go modules and pinned actions current.
+
 Releases are cut with `just release-patch|minor|major` (tags `vX.Y.Z`), which
-trigger multi-arch binary builds, the nix cache push, the GitHub release, and
-the Homebrew tap bump.
+trigger multi-arch binary builds, the nix cache push, the GitHub release, the
+npm publish and the Homebrew tap bump.
 
 ## License
 

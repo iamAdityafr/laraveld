@@ -54,6 +54,7 @@ func newRootCmd(env *Env) *cobra.Command {
 	root.AddCommand(newUpCmd(env))
 	root.AddCommand(newVersionCmd(env))
 	root.AddCommand(newWSCmd(env))
+	root.SetHelpCommand(newHelpCmd(env))
 
 	return root
 }
