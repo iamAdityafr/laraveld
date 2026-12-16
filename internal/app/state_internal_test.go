@@ -43,7 +43,7 @@ func TestStateQueueCountsDueDelayedRedisJobAsPending(t *testing.T) {
 		t.Fatalf("decode %s: %v", res.Content[0].Text, err)
 	}
 
-	want := queue.Depth{Queue: stateDefaultQueue, Pending: 1, Reserved: 0, Delayed: 0}
+	want := queue.Depth{Queue: stateDefaultQueue, Pending: 1, Reserved: 0, Delayed: 0, NextDue: time.Time{}}
 	if len(out.Queues) != 1 || out.Queues[0] != want {
 		t.Errorf("queues = %+v, want [%+v]\n%s", out.Queues, want, res.Content[0].Text)
 	}

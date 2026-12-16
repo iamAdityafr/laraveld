@@ -168,3 +168,72 @@ func TestCancelledCallLeavesTheConnUsable(t *testing.T) {
 		t.Fatalf("PING after a cancelled call = %v, %v; want PONG", got, err)
 	}
 }
+
+func TestConfigGetAndSetThroughCmd(t *testing.T) {
+	t.Parallel()
+
+	srv := resptest.Start(t)
+	conn := dialTest(t, srv)
+
+	_, err := conn.Cmd(t.Context(), "CONFIG", "SET", resptest.NotifyKeyspaceEvents, "Kl")
+	if err != nil {
+		t.Fatalf("CONFIG SET: %v", err)
+	}
+
+	got, err := conn.Cmd(t.Context(), "CONFIG", "GET", resptest.NotifyKeyspaceEvents)
+	if err != nil || !reflect.DeepEqual(got, []any{resptest.NotifyKeyspaceEvents, "Kl"}) {
+		t.Fatalf("CONFIG GET = %v, %v; want the name and Kl", got, err)
+	}
+}
+
+func TestPSubscribeReceivesMatchingMessages(t *testing.T) {
+	t.Parallel()
+
+	const pattern = "__keyspace@0__:queues:*"
+
+	srv := resptest.Start(t)
+	srv.SetConfig(resptest.NotifyKeyspaceEvents, "Kl")
+
+	sub, err := PSubscribe(t.Context(), testTarget(srv), pattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = sub.Close() })
+
+	srv.RPush("cache:x", "ignored")
+	srv.RPush("queues:default", "job")
+
+	got, err := sub.Receive(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := Message{Pattern: pattern, Channel: "__keyspace@0__:queues:default", Payload: "rpush"}
+	if got != want {
+		t.Fatalf("Receive = %+v, want %+v", got, want)
+	}
+}
+
+func TestReceiveEndsWithItsContext(t *testing.T) {
+	t.Parallel()
+
+	srv := resptest.Start(t)
+
+	sub, err := PSubscribe(t.Context(), testTarget(srv), "*")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = sub.Close() })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	timer := time.AfterFunc(dialContextLife, cancel)
+
+	defer timer.Stop()
+
+	_, err = sub.Receive(ctx)
+	if err == nil || ctx.Err() == nil {
+		t.Fatalf("Receive = %v before its context was cancelled, want an error after", err)
+	}
+}

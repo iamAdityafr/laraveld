@@ -1,15 +1,20 @@
 // Package resptest is an in-process Redis for tests: a RESP2 server on a
-// loopback port that keeps strings, lists and sorted sets in memory and
-// answers the commands the project's Redis client sends.
+// loopback port that keeps strings, lists and sorted sets in memory, answers
+// the commands the project's Redis client sends, and publishes keyspace
+// notifications for its one database, numbered 0, to pattern subscribers as
+// notify-keyspace-events asks.
 package resptest
 
 import (
 	"bufio"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +30,9 @@ type Server struct {
 	lists      map[string][]string
 	zsets      map[string]map[string]float64
 	conns      map[net.Conn]struct{}
+	subs       map[net.Conn][]string
+	config     map[string]string
+	refuseSet  bool
 	roundTrips int
 }
 
@@ -37,7 +45,21 @@ const (
 	replySyntax    = "-ERR syntax error\r\n"
 	cmdMulti       = "MULTI"
 	cmdExec        = "EXEC"
-	exclusivePre   = "("
+	cmdPSubscribe  = "PSUBSCRIBE"
+	// NotifyKeyspaceEvents is the server setting that selects the keyspace
+	// notifications published; it starts empty, as in Redis.
+	NotifyKeyspaceEvents = "notify-keyspace-events"
+	keyspaceChannel      = "__keyspace@0__:"
+	flagKeyspace         = 'K'
+	flagAllClasses       = 'A'
+	classGeneric         = 'g'
+	classString          = '$'
+	classList            = 'l'
+	classZSet            = 'z'
+	replyNoPerm          = "-NOPERM this user has no permissions to run the 'config|set' command\r\n"
+	optWithScores        = "WITHSCORES"
+	optLimit             = "LIMIT"
+	exclusivePre         = "("
 )
 
 var (
@@ -56,6 +78,9 @@ var handlers = map[string]handler{
 	"LRANGE": (*Server).lrange,
 	"ZCARD":  (*Server).zcard,
 	"ZCOUNT": (*Server).zcount,
+	"CONFIG": (*Server).configCmd,
+
+	"ZRANGEBYSCORE": (*Server).zrangebyscore,
 }
 
 var arity = map[string]int{
@@ -78,6 +103,8 @@ func Start(t testing.TB) *Server {
 		lists:    map[string][]string{},
 		zsets:    map[string]map[string]float64{},
 		conns:    map[net.Conn]struct{}{},
+		subs:     map[net.Conn][]string{},
+		config:   map[string]string{NotifyKeyspaceEvents: ""},
 	}
 
 	t.Cleanup(func() {
@@ -121,6 +148,32 @@ func (s *Server) DropConnections() {
 	}
 
 	clear(s.conns)
+	clear(s.subs)
+}
+
+// Config returns a server setting, as CONFIG GET would.
+func (s *Server) Config(name string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.config[name]
+}
+
+// SetConfig changes a server setting, as an operator would.
+func (s *Server) SetConfig(name, value string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.config[name] = value
+}
+
+// RefuseConfigSet makes every later CONFIG SET fail with a permission error,
+// as a managed Redis or an ACL would.
+func (s *Server) RefuseConfigSet() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.refuseSet = true
 }
 
 // Set stores a string value.
@@ -129,6 +182,7 @@ func (s *Server) Set(key, value string) {
 	defer s.mu.Unlock()
 
 	s.strs[key] = value
+	s.notify(classString, "set", key)
 }
 
 // RPush appends values to a list.
@@ -137,6 +191,7 @@ func (s *Server) RPush(key string, values ...string) {
 	defer s.mu.Unlock()
 
 	s.lists[key] = append(s.lists[key], values...)
+	s.notify(classList, "rpush", key)
 }
 
 // Del removes key, whatever it holds.
@@ -144,9 +199,14 @@ func (s *Server) Del(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.kindOf(key) == kindNone {
+		return
+	}
+
 	delete(s.strs, key)
 	delete(s.lists, key)
 	delete(s.zsets, key)
+	s.notify(classGeneric, "del", key)
 }
 
 // ZAdd adds member to a sorted set with score.
@@ -159,6 +219,31 @@ func (s *Server) ZAdd(key string, score float64, member string) {
 	}
 
 	s.zsets[key][member] = score
+	s.notify(classZSet, "zadd", key)
+}
+
+func (s *Server) notify(class rune, event, key string) {
+	flags := s.config[NotifyKeyspaceEvents]
+	if !strings.ContainsRune(flags, flagKeyspace) {
+		return
+	}
+
+	if !strings.ContainsRune(flags, class) && !strings.ContainsRune(flags, flagAllClasses) {
+		return
+	}
+
+	channel := keyspaceChannel + key
+
+	for conn, patterns := range s.subs {
+		for _, pattern := range patterns {
+			matched, err := path.Match(pattern, channel)
+			if err != nil || !matched {
+				continue
+			}
+
+			_, _ = io.WriteString(conn, array(bulk("pmessage"), bulk(pattern), bulk(channel), bulk(event)))
+		}
+	}
 }
 
 func (s *Server) accept() {
@@ -177,7 +262,13 @@ func (s *Server) accept() {
 }
 
 func (s *Server) serve(conn net.Conn) {
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		s.mu.Lock()
+		delete(s.subs, conn)
+		s.mu.Unlock()
+
+		_ = conn.Close()
+	}()
 
 	reader := bufio.NewReader(conn)
 	writer := bufio.NewWriter(conn)
@@ -201,6 +292,10 @@ func (s *Server) serve(conn net.Conn) {
 		case name == cmdExec:
 			_, _ = writer.WriteString(s.exec(queued))
 			inMulti, queued = false, nil
+		case name == cmdPSubscribe:
+			s.psubscribe(conn, writer, args[1:])
+
+			continue
 		case inMulti:
 			queued = append(queued, args)
 			_, _ = writer.WriteString(replyQueued)
@@ -221,6 +316,18 @@ func (s *Server) serve(conn net.Conn) {
 			return
 		}
 	}
+}
+
+func (s *Server) psubscribe(conn net.Conn, writer *bufio.Writer, patterns []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, pattern := range patterns {
+		s.subs[conn] = append(s.subs[conn], pattern)
+		_, _ = writer.WriteString(array(bulk("psubscribe"), bulk(pattern), integer(len(s.subs[conn]))))
+	}
+
+	_ = writer.Flush()
 }
 
 func (s *Server) exec(cmds [][]string) string {
@@ -401,6 +508,117 @@ func (s *Server) zcount(args []string) string {
 	return integer(count)
 }
 
+func (s *Server) configCmd(args []string) string {
+	if len(args) == 0 {
+		return "-ERR wrong number of arguments for 'config' command\r\n"
+	}
+
+	switch sub, params := strings.ToUpper(args[0]), args[1:]; {
+	case sub == "GET" && len(params) == 1:
+		value, ok := s.config[params[0]]
+		if !ok {
+			return array()
+		}
+
+		return array(bulk(params[0]), bulk(value))
+	case sub == "SET" && len(params) == 2:
+		if s.refuseSet {
+			return replyNoPerm
+		}
+
+		s.config[params[0]] = params[1]
+
+		return replyOK
+	default:
+		return replySyntax
+	}
+}
+
+type scored struct {
+	member string
+	score  float64
+}
+
+func (s *Server) zrangebyscore(args []string) string {
+	if len(args) < 3 {
+		return "-ERR wrong number of arguments for 'zrangebyscore' command\r\n"
+	}
+
+	if s.wrongType(args[0], kindZSet) {
+		return replyWrongType
+	}
+
+	low, errLow := parseBound(args[1])
+	high, errHigh := parseBound(args[2])
+
+	if err := errors.Join(errLow, errHigh); err != nil {
+		return "-ERR " + err.Error() + "\r\n"
+	}
+
+	withScores, offset, count, ok := rangeOptions(args[3:])
+	if !ok {
+		return replySyntax
+	}
+
+	var hits []scored
+
+	for member, score := range s.zsets[args[0]] {
+		if low.below(score) && high.above(score) {
+			hits = append(hits, scored{member: member, score: score})
+		}
+	}
+
+	slices.SortFunc(hits, func(a, b scored) int {
+		return cmp.Or(cmp.Compare(a.score, b.score), strings.Compare(a.member, b.member))
+	})
+
+	hits = hits[min(offset, len(hits)):]
+	if count >= 0 {
+		hits = hits[:min(count, len(hits))]
+	}
+
+	var items []string
+
+	for _, hit := range hits {
+		items = append(items, bulk(hit.member))
+		if withScores {
+			items = append(items, bulk(strconv.FormatFloat(hit.score, 'g', 17, 64)))
+		}
+	}
+
+	return array(items...)
+}
+
+func rangeOptions(opts []string) (withScores bool, offset, count int, ok bool) {
+	count = -1
+
+	for len(opts) > 0 {
+		switch strings.ToUpper(opts[0]) {
+		case optWithScores:
+			withScores, opts = true, opts[1:]
+		case optLimit:
+			if len(opts) < 3 {
+				return false, 0, 0, false
+			}
+
+			var errOffset, errCount error
+
+			offset, errOffset = strconv.Atoi(opts[1])
+			count, errCount = strconv.Atoi(opts[2])
+
+			if errOffset != nil || errCount != nil || offset < 0 {
+				return false, 0, 0, false
+			}
+
+			opts = opts[3:]
+		default:
+			return false, 0, 0, false
+		}
+	}
+
+	return withScores, offset, count, true
+}
+
 type bound struct {
 	value     float64
 	exclusive bool
@@ -438,6 +656,10 @@ func (b bound) above(score float64) bool {
 	}
 
 	return score <= b.value
+}
+
+func array(items ...string) string {
+	return "*" + strconv.Itoa(len(items)) + "\r\n" + strings.Join(items, "")
 }
 
 func integer(n int) string { return ":" + strconv.Itoa(n) + "\r\n" }

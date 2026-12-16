@@ -206,7 +206,7 @@ func (h *harness) emit(event Event) { h.events = append(h.events, event) }
 func (h *harness) observe(pending, reserved int64) {
 	h.t.Helper()
 
-	depths := []Depth{{Queue: testQueue, Pending: pending, Reserved: reserved, Delayed: 0}}
+	depths := []Depth{{Queue: testQueue, Pending: pending, Reserved: reserved, Delayed: 0, NextDue: time.Time{}}}
 
 	err := h.scaler.Observe(Reading{Depths: depths, Err: nil})
 	if err != nil {

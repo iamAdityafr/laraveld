@@ -87,6 +87,12 @@ func (e Event) String() string {
 	return out.String()
 }
 
+// Idle reports whether the group has no worker and no job to run: only a
+// push or a delayed job falling due gives it work.
+func (s *Status) Idle() bool {
+	return s.Workers == 0 && s.Pending == 0 && s.Running == 0
+}
+
 func (s *Status) write(out *strings.Builder) {
 	out.WriteString(strconv.Itoa(s.Workers))
 	out.WriteString(" worker")

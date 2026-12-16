@@ -5,6 +5,7 @@ package queue
 import (
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
 )
@@ -82,14 +83,14 @@ func TestWorkerArgv(t *testing.T) {
 	t.Parallel()
 
 	depths := []Depth{
-		{Queue: "high", Pending: 0, Reserved: 2, Delayed: 0},
-		{Queue: "default", Pending: 4, Reserved: 0, Delayed: 0},
-		{Queue: "low", Pending: 1, Reserved: 0, Delayed: 3},
+		{Queue: "high", Pending: 0, Reserved: 2, Delayed: 0, NextDue: time.Time{}},
+		{Queue: "default", Pending: 4, Reserved: 0, Delayed: 0, NextDue: time.Time{}},
+		{Queue: "low", Pending: 1, Reserved: 0, Delayed: 3, NextDue: time.Time{}},
 	}
 	idle := []Depth{
-		{Queue: "high", Pending: 0, Reserved: 0, Delayed: 0},
-		{Queue: "default", Pending: 0, Reserved: 0, Delayed: 0},
-		{Queue: "low", Pending: 0, Reserved: 0, Delayed: 9},
+		{Queue: "high", Pending: 0, Reserved: 0, Delayed: 0, NextDue: time.Time{}},
+		{Queue: "default", Pending: 0, Reserved: 0, Delayed: 0, NextDue: time.Time{}},
+		{Queue: "low", Pending: 0, Reserved: 0, Delayed: 9, NextDue: time.Time{}},
 	}
 
 	cases := []struct {

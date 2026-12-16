@@ -64,6 +64,12 @@ func startRun(t *testing.T, args ...string) *liveRun {
 func startRunWith(t *testing.T, environ map[string]string, args ...string) *liveRun {
 	t.Helper()
 
+	return startLive(t, environ, func(ctx context.Context, process host) int { return run(ctx, args, process) })
+}
+
+func startLive(t *testing.T, environ map[string]string, main func(context.Context, host) int) *liveRun {
+	t.Helper()
+
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("pipe: %v", err)
@@ -88,7 +94,7 @@ func startRunWith(t *testing.T, environ map[string]string, args ...string) *live
 	live := &liveRun{t: t, cancel: cancel, exit: make(chan int, 1), lines: bufio.NewReader(reader), stderr: stderr}
 
 	go func() {
-		live.exit <- run(ctx, args, process)
+		live.exit <- main(ctx, process)
 	}()
 
 	t.Cleanup(func() {

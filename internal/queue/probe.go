@@ -23,6 +23,9 @@ type Depth struct {
 	Reserved int64 `json:"reserved"`
 	// Delayed is scheduled for later and not due yet.
 	Delayed int64 `json:"delayed"`
+	// NextDue is when the first delayed job becomes due; zero when nothing
+	// is delayed or the driver cannot tell cheaply, as with the database.
+	NextDue time.Time `json:"next_due,omitzero"`
 }
 
 // Probe reads queue depths from one queue connection. It is not safe for
@@ -78,14 +81,25 @@ type driverSpec struct {
 	// workerQueues picks the queues a new worker listens on from a group's
 	// queues and their depths.
 	workerQueues func(queues []string, depths []Depth) []string
+	openWake     func(p *laravel.Project, conn Connection, queues []string, deps WakeDeps) *Wake
 }
 
 func specOf(driver Driver) (driverSpec, bool) {
 	switch driver {
 	case DriverRedis:
-		return driverSpec{open: openRedisProbe, defaultMaxTime: 0, workerQueues: allQueues}, true
+		return driverSpec{
+			open:           openRedisProbe,
+			defaultMaxTime: 0,
+			workerQueues:   allQueues,
+			openWake:       openRedisWake,
+		}, true
 	case DriverDatabase:
-		return driverSpec{open: openDatabaseProbe, defaultMaxTime: databaseMaxTime, workerQueues: pendingQueues}, true
+		return driverSpec{
+			open:           openDatabaseProbe,
+			defaultMaxTime: databaseMaxTime,
+			workerQueues:   pendingQueues,
+			openWake:       nil,
+		}, true
 	}
 
 	return driverSpec{}, false

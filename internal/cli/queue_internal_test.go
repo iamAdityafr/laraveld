@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +24,10 @@ const (
 	testJobs        = 25
 	testMaxWorkers  = 3
 	testRedisList   = "queues:" + adHocGroup
+	testRedisDelay  = testRedisList + ":delayed"
+	testLongPoll    = time.Minute
+	testDelay       = 2 * time.Second
+	testEpoch       = 1_800_000_000
 	testWorkerEcho  = `echo "$LARAVELD $*"; exec sleep 300`
 	testWorkerName  = "worker"
 	testRedisConfig = "redis"
@@ -30,9 +37,16 @@ type queueEvent struct {
 	Event   queue.EventKind `json:"event"`
 	Workers *int            `json:"workers"`
 	Pending int64           `json:"pending"`
+	Delayed int64           `json:"delayed"`
 }
 
 func queueApp(t *testing.T, redisPort string) string {
+	t.Helper()
+
+	return queueAppPolling(t, redisPort, testQueuePoll)
+}
+
+func queueAppPolling(t *testing.T, redisPort string, poll time.Duration) string {
 	t.Helper()
 
 	root, _ := laravelApp(t)
@@ -51,7 +65,7 @@ func queueApp(t *testing.T, redisPort string) string {
 
 	testfs.Write(t, filepath.Join(root, devconfig.FileName), `{"queue": {"worker": `+string(worker)+`, "groups": {
 		"`+adHocGroup+`": {"max": `+strconv.Itoa(testMaxWorkers)+`, "jobs_per_worker": 10, "poll": "`+
-		testQueuePoll.String()+`", "cooldown": 2},
+		poll.String()+`", "cooldown": 2},
 		"mail": {"queues": ["mail"]}}}}`)
 
 	return root
@@ -152,8 +166,12 @@ func TestQueueReportsAProbeErrorOnce(t *testing.T) {
 		t.Fatalf("exit = %d, want %d; stderr: %s", exit, exitOK, live.stderr)
 	}
 
-	if got := strings.Count(live.stderr.String(), statusPrefix+queueName+": "); got != 1 {
+	if got := strings.Count(live.stderr.String(), statusPrefix+queueName+": read redis queue depths"); got != 1 {
 		t.Fatalf("stderr reports the probe error %d times, want once: %s", got, live.stderr)
+	}
+
+	if got := strings.Count(live.stderr.String(), statusPrefix+queueName+": watch redis for pushes"); got > 1 {
+		t.Fatalf("stderr reports the lost subscription %d times, want at most once: %s", got, live.stderr)
 	}
 }
 
@@ -221,4 +239,222 @@ func TestSelectGroups(t *testing.T) {
 	if err != nil || !slices.Equal(names(got), []string{"mail"}) {
 		t.Fatalf("mail twice: %v, %v; want mail once", names(got), err)
 	}
+}
+
+type fakeTimer struct {
+	at   time.Time
+	fire chan time.Time
+}
+
+type fakeClock struct {
+	mu     sync.Mutex
+	now    time.Time
+	timers []*fakeTimer
+}
+
+func newFakeClock(now time.Time) *fakeClock {
+	return &fakeClock{mu: sync.Mutex{}, now: now, timers: nil}
+}
+
+func (c *fakeClock) queueClock() queueClock {
+	return queueClock{now: c.Now, timer: c.timer}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.now
+}
+
+func (c *fakeClock) timer(d time.Duration) (<-chan time.Time, func() bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	timer := &fakeTimer{at: c.now.Add(d), fire: make(chan time.Time, 1)}
+	if !timer.at.After(c.now) {
+		timer.fire <- c.now
+
+		return timer.fire, func() bool { return false }
+	}
+
+	c.timers = append(c.timers, timer)
+
+	return timer.fire, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+
+		armed := len(c.timers)
+		c.timers = slices.DeleteFunc(c.timers, func(other *fakeTimer) bool { return other == timer })
+
+		return len(c.timers) < armed
+	}
+}
+
+func (c *fakeClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.now = c.now.Add(d)
+	c.timers = slices.DeleteFunc(c.timers, func(timer *fakeTimer) bool {
+		if timer.at.After(c.now) {
+			return false
+		}
+
+		timer.fire <- c.now
+
+		return true
+	})
+}
+
+func (c *fakeClock) earliest() (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if len(c.timers) == 0 {
+		return time.Time{}, false
+	}
+
+	return slices.MinFunc(c.timers, func(a, b *fakeTimer) int { return a.at.Compare(b.at) }).at, true
+}
+
+func (c *fakeClock) waitEarliest(t *testing.T, want time.Time) {
+	t.Helper()
+
+	deadline := time.Now().Add(runTimeout)
+
+	for {
+		got, armed := c.earliest()
+		if armed && got.Equal(want) {
+			return
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("earliest timer at %v (armed: %t), want %v", got, armed, want)
+		}
+
+		time.Sleep(pollEvery)
+	}
+}
+
+func TestQueueStartsAWorkerWhenAJobIsPushed(t *testing.T) {
+	t.Parallel()
+
+	srv := resptest.Start(t)
+	root := queueAppPolling(t, srv.Port(), testLongPoll)
+	live := startRun(t, "-C", root, "--json", queueName, adHocGroup, "--"+noWatchFlag, testGrace)
+
+	live.untilStatus(func(e queueEvent) bool { return *e.Workers == 0 })
+
+	pushed := time.Now()
+
+	srv.RPush(testRedisList, "{}")
+
+	up := live.untilStatus(func(e queueEvent) bool { return *e.Workers == 1 })
+	if elapsed := time.Since(pushed); up[queue.EventWorkerStarted] != 1 || elapsed >= testLongPoll {
+		t.Fatalf("events up to 1 worker: %v after %v; want one worker started before the %v poll",
+			up, elapsed, testLongPoll)
+	}
+
+	if exit := live.stop(); exit != exitOK {
+		t.Fatalf("exit = %d, want %d; stderr: %s", exit, exitOK, live.stderr)
+	}
+}
+
+func TestQueuePollsWhenRedisRefusesKeyspaceNotifications(t *testing.T) {
+	t.Parallel()
+
+	srv := resptest.Start(t)
+	srv.RefuseConfigSet()
+
+	live := startRun(t, "-C", queueApp(t, srv.Port()), "--json", queueName, adHocGroup, "--"+noWatchFlag, testGrace)
+
+	live.untilStatus(func(e queueEvent) bool { return *e.Workers == 0 })
+
+	deadline := time.Now().Add(runTimeout)
+	for !strings.Contains(live.stderr.String(), resptest.NotifyKeyspaceEvents) {
+		if time.Now().After(deadline) {
+			t.Fatalf("stderr %q does not name %s", live.stderr, resptest.NotifyKeyspaceEvents)
+		}
+
+		time.Sleep(pollEvery)
+	}
+
+	srv.RPush(testRedisList, "{}")
+
+	up := live.untilStatus(func(e queueEvent) bool { return *e.Workers == 1 })
+	if up[queue.EventWorkerStarted] != 1 {
+		t.Fatalf("events up to 1 worker: %v", up)
+	}
+
+	if exit := live.stop(); exit != exitOK {
+		t.Fatalf("exit = %d, want %d; stderr: %s", exit, exitOK, live.stderr)
+	}
+
+	if got := strings.Count(live.stderr.String(), resptest.NotifyKeyspaceEvents); got != 1 {
+		t.Fatalf("stderr names %s %d times, want once: %s", resptest.NotifyKeyspaceEvents, got, live.stderr)
+	}
+}
+
+func TestQueueStartsAWorkerWhenADelayedJobFallsDue(t *testing.T) {
+	t.Parallel()
+
+	srv := resptest.Start(t)
+	root := queueAppPolling(t, srv.Port(), time.Second)
+	clock := newFakeClock(time.Unix(testEpoch, 0).UTC())
+	due := clock.Now().Add(testDelay)
+
+	srv.ZAdd(testRedisDelay, float64(due.Unix()), "{}")
+
+	live := startLive(t, map[string]string{"PATH": os.Getenv("PATH")}, func(ctx context.Context, process host) int {
+		env := newEnv(process)
+		env.dir, env.json = root, true
+
+		err := runQueueOn(ctx, env, clock.queueClock())
+		if err != nil {
+			t.Errorf("queue part: %v", err)
+
+			return exitFailure
+		}
+
+		return exitOK
+	})
+
+	idle := live.untilStatus(func(e queueEvent) bool { return e.Delayed == 1 })
+	if idle[queue.EventWorkerStarted] != 0 {
+		t.Fatalf("events before the job is due: %v, want no worker started", idle)
+	}
+
+	clock.waitEarliest(t, due)
+	clock.advance(testDelay)
+
+	up := live.untilStatus(func(e queueEvent) bool { return *e.Workers == 1 })
+	if up[queue.EventWorkerStarted] != 1 {
+		t.Fatalf("events once the job is due: %v, want one worker started", up)
+	}
+
+	if exit := live.stop(); exit != exitOK {
+		t.Fatalf("exit = %d, want %d; stderr: %s", exit, exitOK, live.stderr)
+	}
+}
+
+func runQueueOn(ctx context.Context, env *Env, clock queueClock) error {
+	app, err := env.loadApp()
+	if err != nil {
+		return err
+	}
+
+	groups, err := selectGroups([]string{adHocGroup}, app.cfg.Queue)
+	if err != nil {
+		return err
+	}
+
+	plan, err := planQueue(env, app, queueRequest{connection: "", groups: groups, grace: time.Second, wake: true})
+	if err != nil {
+		return err
+	}
+
+	plan.clock = clock
+
+	return plan.run(ctx, env.Output(), nil)
 }

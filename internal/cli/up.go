@@ -158,7 +158,12 @@ func planPart(env *Env, app loadedApp, part stack.Part) (plannedPart, error) {
 			return plannedPart{}, err
 		}
 
-		plan, err := planQueue(env, app, queueRequest{connection: "", groups: groups, grace: queueGrace})
+		plan, err := planQueue(env, app, queueRequest{
+			connection: "",
+			groups:     groups,
+			grace:      queueGrace,
+			wake:       app.cfg.Queue.Wake,
+		})
 		if err != nil {
 			return plannedPart{}, err
 		}

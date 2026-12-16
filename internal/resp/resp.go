@@ -141,7 +141,12 @@ func (c *Conn) Cmd(ctx context.Context, args ...string) (any, error) {
 // The round trip ends at ctx's deadline, or ioTimeout from now without one,
 // and as soon as ctx is cancelled.
 func (c *Conn) Do(ctx context.Context, cmds ...[]string) ([]Reply, error) {
-	release, err := c.bind(ctx)
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(ioTimeout)
+	}
+
+	release, err := c.bind(ctx, deadline)
 	if err != nil {
 		return nil, err
 	}
@@ -173,17 +178,13 @@ func (c *Conn) Do(ctx context.Context, cmds ...[]string) ([]Reply, error) {
 	return replies, nil
 }
 
-// bind sets the socket deadline for one call from ctx and interrupts blocked
-// I/O when ctx is cancelled. The returned func undoes the interruption hook.
-func (c *Conn) bind(ctx context.Context) (func() bool, error) {
+// bind sets the socket deadline for one call, where the zero time means
+// none, and interrupts blocked I/O when ctx is cancelled. The returned func
+// undoes the interruption hook.
+func (c *Conn) bind(ctx context.Context, deadline time.Time) (func() bool, error) {
 	err := ctx.Err()
 	if err != nil {
 		return nil, fmt.Errorf("redis call: %w", err)
-	}
-
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(ioTimeout)
 	}
 
 	err = c.conn.SetDeadline(deadline)

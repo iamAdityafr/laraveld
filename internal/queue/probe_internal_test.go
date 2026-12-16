@@ -113,13 +113,34 @@ func TestRedisDepthsSortsEveryKindOfEntry(t *testing.T) {
 	probe := newTestProbe(t, redisProject(t, srv, "90"), testRedisConn)
 
 	wantDepths(t, probe, []string{testEmptyQueue, testQueue, testHashTagged}, []Depth{
-		{Queue: testEmptyQueue, Pending: 0, Reserved: 0, Delayed: 0},
-		{Queue: testQueue, Pending: 6, Reserved: 1, Delayed: 1},
-		{Queue: testHashTagged, Pending: 1, Reserved: 0, Delayed: 0},
+		{Queue: testEmptyQueue, Pending: 0, Reserved: 0, Delayed: 0, NextDue: time.Time{}},
+		{Queue: testQueue, Pending: 6, Reserved: 1, Delayed: 1, NextDue: now.Add(time.Minute).UTC()},
+		{Queue: testHashTagged, Pending: 1, Reserved: 0, Delayed: 0, NextDue: time.Time{}},
 	})
 
 	if got := srv.RoundTrips(); got != 1 {
 		t.Errorf("round trips for three queues = %d, want 1", got)
+	}
+}
+
+func TestRedisNextDueIsTheEarliestJobNotDueYet(t *testing.T) {
+	t.Parallel()
+
+	srv := resptest.Start(t)
+	delayed := redisList(testQueue) + redisDelayedSuffix
+	srv.ZAdd(delayed, at(-30), "overdue")
+	srv.ZAdd(delayed, at(600), "later")
+	srv.ZAdd(delayed, at(2), "in-two-seconds")
+
+	probe := newTestProbe(t, redisProject(t, srv, "90"), testRedisConn)
+
+	wantDepths(t, probe, []string{testQueue, testEmptyQueue}, []Depth{
+		{Queue: testQueue, Pending: 1, Reserved: 0, Delayed: 2, NextDue: now.Add(2 * time.Second).UTC()},
+		{Queue: testEmptyQueue, Pending: 0, Reserved: 0, Delayed: 0, NextDue: time.Time{}},
+	})
+
+	if got := srv.RoundTrips(); got != 1 {
+		t.Errorf("round trips = %d, want 1", got)
 	}
 }
 
@@ -134,7 +155,7 @@ func TestRedisStaleReservationIsNeitherPendingNorReserved(t *testing.T) {
 
 	probe := newTestProbe(t, redisProject(t, srv, "7200"), testRedisConn)
 
-	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 1, Delayed: 0}})
+	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 1, Delayed: 0, NextDue: time.Time{}}})
 }
 
 func TestRedisProbeKeepsItsConnectionAndReconnectsOnce(t *testing.T) {
@@ -145,13 +166,13 @@ func TestRedisProbeKeepsItsConnectionAndReconnectsOnce(t *testing.T) {
 
 	probe := newTestProbe(t, redisProject(t, srv, "90"), testRedisConn)
 
-	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 0, Delayed: 0}})
-	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 0, Delayed: 0}})
+	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 0, Delayed: 0, NextDue: time.Time{}}})
+	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 0, Delayed: 0, NextDue: time.Time{}}})
 
 	srv.DropConnections()
 	srv.RPush(redisList(testQueue), "b")
 
-	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 2, Reserved: 0, Delayed: 0}})
+	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 2, Reserved: 0, Delayed: 0, NextDue: time.Time{}}})
 
 	if got := srv.RoundTrips(); got != 3 {
 		t.Errorf("round trips = %d, want 3", got)
@@ -235,9 +256,9 @@ func TestDatabaseDepthsSortsEveryKindOfRow(t *testing.T) {
 	probe := newTestProbe(t, databaseProject(t, path, "90"), testDatabaseConn)
 
 	wantDepths(t, probe, []string{testEmptyQueue, testQueue, testHashTagged}, []Depth{
-		{Queue: testEmptyQueue, Pending: 0, Reserved: 0, Delayed: 0},
-		{Queue: testQueue, Pending: 3, Reserved: 1, Delayed: 1},
-		{Queue: testHashTagged, Pending: 0, Reserved: 0, Delayed: 1},
+		{Queue: testEmptyQueue, Pending: 0, Reserved: 0, Delayed: 0, NextDue: time.Time{}},
+		{Queue: testQueue, Pending: 3, Reserved: 1, Delayed: 1, NextDue: time.Time{}},
+		{Queue: testHashTagged, Pending: 0, Reserved: 0, Delayed: 1, NextDue: time.Time{}},
 	})
 }
 
@@ -252,7 +273,7 @@ func TestDatabaseStaleReservationIsNeitherPendingNorReserved(t *testing.T) {
 
 	probe := newTestProbe(t, databaseProject(t, path, "7200"), testDatabaseConn)
 
-	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 1, Delayed: 0}})
+	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 1, Delayed: 0, NextDue: time.Time{}}})
 }
 
 type countingDB struct {
