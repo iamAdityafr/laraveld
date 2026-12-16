@@ -26,7 +26,6 @@ const (
 
 var (
 	errInvalidGroup = errors.New("invalid queue group")
-	errOutOfRange   = errors.New("out of range")
 	errQueueName    = errors.New("must be non-empty and free of commas")
 )
 
@@ -47,9 +46,10 @@ type Group struct {
 	maxTime       Seconds
 }
 
-// NewGroup checks cfg and resolves its defaults against conn: the
-// connection's own queue when cfg names none, and the driver's --max-time
-// when cfg sets none.
+// NewGroup checks cfg with devconfig.Group.Validate and against what
+// queue:work takes, and resolves its defaults against conn: the connection's
+// own queue when cfg names none, and the driver's --max-time when cfg sets
+// none.
 func NewGroup(name string, cfg devconfig.Group, conn Connection) (Group, error) {
 	group := Group{
 		name:          name,
@@ -70,7 +70,7 @@ func NewGroup(name string, cfg devconfig.Group, conn Connection) (Group, error) 
 		group.queues = []string{conn.queue}
 	}
 
-	var errs []error
+	errs := []error{cfg.Validate()}
 
 	seconds := func(key string, d devconfig.Duration) Seconds {
 		s, err := wholeSeconds(time.Duration(d))
@@ -105,38 +105,6 @@ func (g Group) check() []error {
 		if queue == "" || strings.Contains(queue, queueSeparator) {
 			errs = append(errs, fmt.Errorf("queue name %q: %w", queue, errQueueName))
 		}
-	}
-
-	outOfRange := func(key string, value any, want string) {
-		errs = append(errs, fmt.Errorf("%s %v: %w, want %s", key, value, errOutOfRange, want))
-	}
-
-	if g.max < 1 {
-		outOfRange("max", g.max, "at least 1")
-	}
-
-	if g.min < 0 || g.min > g.max {
-		outOfRange("min", g.min, "0 to max")
-	}
-
-	if g.jobsPerWorker < 1 {
-		outOfRange("jobs_per_worker", g.jobsPerWorker, "at least 1")
-	}
-
-	if g.poll <= 0 {
-		outOfRange("poll", g.poll, "more than 0s")
-	}
-
-	if g.cooldown < 1 {
-		outOfRange("cooldown", g.cooldown, "at least 1")
-	}
-
-	if g.memory < 1 {
-		outOfRange("memory", g.memory, "at least 1")
-	}
-
-	if g.tries < 0 {
-		outOfRange("tries", g.tries, "0 (unlimited) or more")
 	}
 
 	return errs

@@ -95,6 +95,7 @@ func (e *Env) Root() (string, error) {
 type loadedApp struct {
 	root    string
 	cfg     devconfig.Config
+	files   []string
 	php     devconfig.Command
 	project *laravel.Project
 	include []string
@@ -107,7 +108,7 @@ func (e *Env) loadApp() (loadedApp, error) {
 		return loadedApp{}, err
 	}
 
-	cfg, _, err := devconfig.Load(root, e.envName)
+	cfg, files, err := devconfig.Load(root, e.envName)
 	if err != nil {
 		return loadedApp{}, fmt.Errorf("load %s: %w", devconfig.FileName, err)
 	}
@@ -122,6 +123,7 @@ func (e *Env) loadApp() (loadedApp, error) {
 	return loadedApp{
 		root:    root,
 		cfg:     cfg,
+		files:   files,
 		php:     php,
 		project: project,
 		include: withEnvOverlay(cfg.Watch.Include, e.envName),

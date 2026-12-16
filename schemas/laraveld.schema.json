@@ -24,10 +24,7 @@
       "type": "object",
       "properties": {
         "include": {
-          "type": [
-            "null",
-            "array"
-          ],
+          "type": "array",
           "items": {
             "type": "string"
           },
@@ -45,10 +42,7 @@
           ]
         },
         "exclude": {
-          "type": [
-            "null",
-            "array"
-          ],
+          "type": "array",
           "items": {
             "type": "string"
           },
@@ -87,7 +81,8 @@
         "workers": {
           "type": "integer",
           "description": "Workers for octane and frankenphp.",
-          "default": 2
+          "default": 2,
+          "minimum": 1
         },
         "on_change": {
           "type": "string",
@@ -160,10 +155,7 @@
             "type": "object",
             "properties": {
               "queues": {
-                "type": [
-                  "null",
-                  "array"
-                ],
+                "type": "array",
                 "items": {
                   "type": "string"
                 },
@@ -172,17 +164,20 @@
               "min": {
                 "type": "integer",
                 "description": "Workers kept while idle.",
-                "default": 0
+                "default": 0,
+                "minimum": 0
               },
               "max": {
                 "type": "integer",
                 "description": "Upper bound on workers.",
-                "default": 1
+                "default": 1,
+                "minimum": 1
               },
               "jobs_per_worker": {
                 "type": "integer",
                 "description": "Pending jobs that justify one worker.",
-                "default": 10
+                "default": 10,
+                "minimum": 1
               },
               "poll": {
                 "type": "string",
@@ -193,23 +188,26 @@
               "cooldown": {
                 "type": "integer",
                 "description": "Consecutive polls below the current size before scaling down.",
-                "default": 3
+                "default": 3,
+                "minimum": 1
               },
               "memory": {
                 "type": "integer",
                 "description": "queue:work --memory, in megabytes.",
-                "default": 256
+                "default": 256,
+                "minimum": 1
               },
               "timeout": {
                 "type": "string",
                 "description": "queue:work --timeout.",
-                "default": "1m0s",
+                "default": "1m",
                 "format": "go-duration"
               },
               "tries": {
                 "type": "integer",
                 "description": "queue:work --tries.",
-                "default": 1
+                "default": 1,
+                "minimum": 0
               },
               "sleep": {
                 "type": "string",
@@ -218,10 +216,7 @@
                 "format": "go-duration"
               },
               "max_time": {
-                "type": [
-                  "null",
-                  "string"
-                ],
+                "type": "string",
                 "description": "queue:work --max-time; unset: none, or 60s for database queues.",
                 "format": "go-duration"
               }

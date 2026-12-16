@@ -3,6 +3,8 @@ package cli
 import (
 	"context"
 	"errors"
+
+	"github.com/stubbedev/laraveld/internal/devconfig"
 )
 
 const (
@@ -62,6 +64,7 @@ type outcome struct {
 func classify(err error) outcome {
 	var (
 		usage    *UsageError
+		config   *devconfig.Error
 		notFound *NotFoundError
 		timeout  *TimeoutError
 	)
@@ -69,6 +72,8 @@ func classify(err error) outcome {
 	switch {
 	case errors.As(err, &usage):
 		return outcome{code: "usage", exit: exitUsage}
+	case errors.As(err, &config):
+		return outcome{code: "invalid_config", exit: exitUsage}
 	case errors.As(err, &notFound):
 		return outcome{code: "not_found", exit: exitNotFound}
 	case errors.As(err, &timeout), errors.Is(err, context.DeadlineExceeded):

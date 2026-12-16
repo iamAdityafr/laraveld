@@ -34,7 +34,8 @@ var (
 
 // Error is a configuration file that is not valid laraveld.json.
 type Error struct {
-	// File is the path of the offending file.
+	// File is the path of the offending file; empty for a value not read
+	// from one.
 	File string
 	// Pointer is the JSON pointer of the offending value; empty for the
 	// whole document.
@@ -45,11 +46,9 @@ type Error struct {
 
 // Error says which file, where in it, and what is wrong.
 func (e *Error) Error() string {
-	if e.Pointer == "" {
-		return e.File + ": " + e.Err.Error()
-	}
+	location := slices.DeleteFunc([]string{e.File, e.Pointer}, func(part string) bool { return part == "" })
 
-	return e.File + ": " + e.Pointer + ": " + e.Err.Error()
+	return strings.Join(append(location, e.Err.Error()), ": ")
 }
 
 // Unwrap returns Err.
@@ -59,7 +58,8 @@ func (e *Error) Unwrap() error { return e.Err }
 // envName is set, then laraveld.local.json, merging each over the previous
 // one: objects merge key by key, arrays and scalars replace. It returns the
 // result over Defaults and the files it read. Missing files are skipped;
-// without any, Load returns Defaults.
+// without any, Load returns Defaults. Every queue group must be valid after
+// each file, so an error names the file that made it invalid.
 func Load(root, envName string) (Config, []string, error) {
 	names, err := fileNames(envName)
 	if err != nil {
@@ -75,6 +75,8 @@ func Load(root, envName string) (Config, []string, error) {
 		merged any
 		read   []string
 	)
+
+	cfg := Defaults()
 
 	for _, name := range names {
 		var doc any
@@ -92,14 +94,38 @@ func Load(root, envName string) (Config, []string, error) {
 
 		merged = merge(merged, doc)
 		read = append(read, path)
-	}
 
-	cfg, err := decode(merged)
-	if err != nil {
-		return Config{}, nil, fmt.Errorf("decode %s: %w", strings.Join(read, ", "), err)
+		cfg, err = decode(merged)
+		if err != nil {
+			return Config{}, nil, fmt.Errorf("decode %s: %w", strings.Join(read, ", "), err)
+		}
+
+		err = validateGroups(cfg.Queue.Groups, path)
+		if err != nil {
+			return Config{}, nil, err
+		}
 	}
 
 	return cfg, read, nil
+}
+
+func validateGroups(groups map[string]Group, file string) error {
+	for _, name := range slices.Sorted(maps.Keys(groups)) {
+		err := groups[name].Validate()
+
+		var groupErr *Error
+		if errors.As(err, &groupErr) {
+			pointer := groupsPointer + "/" + pointerEscaper.Replace(name) + groupErr.Pointer
+
+			return &Error{File: file, Pointer: pointer, Err: groupErr.Err}
+		}
+
+		if err != nil {
+			return fmt.Errorf("queue group %q: %w", name, err)
+		}
+	}
+
+	return nil
 }
 
 func fileNames(envName string) ([]string, error) {
@@ -133,7 +159,7 @@ func readFile(schema *compiledSchema, path string) (any, error) {
 		return nil, &Error{File: path, Pointer: "", Err: syntaxError(raw, err)}
 	}
 
-	err = validation{schema: schema, file: path, formats: stringFormats()}.check(schema.root, doc, "")
+	err = newValidation(schema, path).check(schema.root, doc, "")
 	if err != nil {
 		return nil, err
 	}
@@ -172,9 +198,6 @@ func merge(base, over any) any {
 
 func decode(merged any) (Config, error) {
 	cfg := Defaults()
-	if merged == nil {
-		return cfg, nil
-	}
 
 	raw, err := json.Marshal(merged)
 	if err != nil {
@@ -193,6 +216,10 @@ type validation struct {
 	schema  *compiledSchema
 	formats map[string]func(string) error
 	file    string
+}
+
+func newValidation(schema *compiledSchema, file string) validation {
+	return validation{schema: schema, formats: stringFormats(), file: file}
 }
 
 func (v validation) check(schema *jsonschema.Schema, value any, pointer string) error {

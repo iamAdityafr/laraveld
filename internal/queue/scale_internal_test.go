@@ -97,12 +97,14 @@ func TestNewGroupRejectsInvalidSettings(t *testing.T) {
 	cfg.Queues = []string{"a,b"}
 
 	_, err := NewGroup(testGroupName, cfg, testConnection(DriverRedis))
-	if !errors.Is(err, errInvalidGroup) || !errors.Is(err, errOutOfRange) || !errors.Is(err, errFractionalSeconds) ||
+
+	var cfgErr *devconfig.Error
+	if !errors.Is(err, errInvalidGroup) || !errors.As(err, &cfgErr) || !errors.Is(err, errFractionalSeconds) ||
 		!errors.Is(err, errQueueName) {
 		t.Fatalf("NewGroup = %v, want every problem reported", err)
 	}
 
-	for _, key := range []string{"min", "jobs_per_worker", "sleep", `"a,b"`, `"` + testGroupName + `"`} {
+	for _, key := range []string{"/jobs_per_worker", "sleep", `"a,b"`, `"` + testGroupName + `"`} {
 		if !strings.Contains(err.Error(), key) {
 			t.Errorf("error %q does not name %s", err, key)
 		}

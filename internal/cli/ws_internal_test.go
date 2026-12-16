@@ -83,6 +83,7 @@ func TestWSHostAndPortPrecedence(t *testing.T) {
 		app := loadedApp{
 			root:    "",
 			cfg:     devconfig.Defaults(),
+			files:   nil,
 			php:     devconfig.Command{"php"},
 			project: nil,
 			include: nil,

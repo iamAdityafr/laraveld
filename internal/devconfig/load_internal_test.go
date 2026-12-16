@@ -275,6 +275,60 @@ func TestLoadInvalidFileNamesFileAndPointer(t *testing.T) {
 			message: []string{"run"},
 		},
 		{
+			name:    "null list",
+			content: `{"watch": {"include": null}}`,
+			pointer: "/watch/include",
+			message: []string{`want "array"`},
+		},
+		{
+			name:    "null queue list",
+			content: `{"queue": {"groups": {"default": {"queues": null}}}}`,
+			pointer: "/queue/groups/default/queues",
+			message: []string{`want "array"`},
+		},
+		{
+			name:    "null max_time",
+			content: `{"queue": {"groups": {"default": {"max_time": null}}}}`,
+			pointer: "/queue/groups/default/max_time",
+			message: []string{`want "string"`},
+		},
+		{
+			name:    "serve workers below 1",
+			content: `{"serve": {"workers": 0}}`,
+			pointer: "/serve/workers",
+			message: []string{"minimum"},
+		},
+		{
+			name:    "group max below 1",
+			content: `{"queue": {"groups": {"default": {"max": 0}}}}`,
+			pointer: "/queue/groups/default/max",
+			message: []string{"minimum"},
+		},
+		{
+			name:    "negative tries",
+			content: `{"queue": {"groups": {"default": {"tries": -1}}}}`,
+			pointer: "/queue/groups/default/tries",
+			message: []string{"minimum"},
+		},
+		{
+			name:    "min above max",
+			content: `{"queue": {"groups": {"a~b": {"min": 3, "max": 2}}}}`,
+			pointer: "/queue/groups/a~0b/min",
+			message: []string{"3: " + errMinAboveMax.Error() + " 2"},
+		},
+		{
+			name:    "min above the default max",
+			content: `{"queue": {"groups": {"default": {"min": 2}}}}`,
+			pointer: "/queue/groups/default/min",
+			message: []string{errMinAboveMax.Error()},
+		},
+		{
+			name:    "zero poll",
+			content: `{"queue": {"groups": {"default": {"poll": "0s"}}}}`,
+			pointer: "/queue/groups/default/poll",
+			message: []string{errNotPositive.Error()},
+		},
+		{
 			name:    "not an object",
 			content: `[]`,
 			pointer: "",
@@ -328,6 +382,87 @@ func TestLoadNamesTheOverlayThatIsInvalid(t *testing.T) {
 	var cfgErr *Error
 	if !errors.As(err, &cfgErr) || cfgErr.File != local || cfgErr.Pointer != "/serve/wrokers" {
 		t.Errorf("got %v, want an error at %s /serve/wrokers", err, local)
+	}
+}
+
+func TestLoadNamesTheOverlayThatPutsMinAboveMax(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeConfig(t, root, FileName, `{"queue": {"groups": {"default": {"min": 2, "max": 3}}}}`)
+	env := writeConfig(t, root, envFileName("staging"), `{"queue": {"groups": {"default": {"max": 1}}}}`)
+
+	_, _, err := Load(root, "staging")
+
+	var cfgErr *Error
+	if !errors.As(err, &cfgErr) || cfgErr.File != env || cfgErr.Pointer != "/queue/groups/default/min" {
+		t.Errorf("got %v, want an error at %s /queue/groups/default/min", err, env)
+	}
+}
+
+func TestGroupValidate(t *testing.T) {
+	t.Parallel()
+
+	jobs := DefaultGroup()
+	jobs.JobsPerWorker = 0
+
+	minAboveMax := DefaultGroup()
+	minAboveMax.Min = 2
+
+	cases := map[string]struct {
+		group   Group
+		pointer string
+	}{
+		"default":              {group: DefaultGroup(), pointer: ""},
+		"jobs_per_worker of 0": {group: jobs, pointer: "/jobs_per_worker"},
+		"min above max":        {group: minAboveMax, pointer: groupMinPointer},
+	}
+
+	for name, c := range cases {
+		err := c.group.Validate()
+		if c.pointer == "" {
+			if err != nil {
+				t.Errorf("%s: Validate = %v, want nil", name, err)
+			}
+
+			continue
+		}
+
+		var cfgErr *Error
+		if !errors.As(err, &cfgErr) || cfgErr.Pointer != c.pointer || cfgErr.File != "" {
+			t.Errorf("%s: Validate = %v, want an error at %s", name, err, c.pointer)
+		}
+
+		if !strings.HasPrefix(err.Error(), c.pointer+": ") {
+			t.Errorf("%s: error %q does not start with its pointer", name, err)
+		}
+	}
+}
+
+func TestDurationShortestForm(t *testing.T) {
+	t.Parallel()
+
+	cases := map[time.Duration]string{
+		0:                                   "0s",
+		10 * time.Second:                    "10s",
+		time.Minute:                         "1m",
+		10 * time.Minute:                    "10m",
+		time.Hour:                           "1h",
+		time.Hour + 30*time.Minute:          "1h30m",
+		time.Hour + 30*time.Second:          "1h0m30s",
+		time.Minute + 1500*time.Millisecond: "1m1.5s",
+	}
+
+	for d, want := range cases {
+		got := Duration(d).String()
+		if got != want {
+			t.Errorf("Duration(%v).String() = %q, want %q", d, got, want)
+		}
+
+		parsed, err := time.ParseDuration(got)
+		if err != nil || parsed != d {
+			t.Errorf("%q parses to %v, %v; want %v", got, parsed, err, d)
+		}
 	}
 }
 

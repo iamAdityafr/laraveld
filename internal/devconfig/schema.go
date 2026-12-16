@@ -6,6 +6,8 @@ import (
 	"iter"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -25,6 +27,9 @@ const (
 	formatDuration    = "go-duration"
 	jsonTypeString    = "string"
 	jsonTypeArray     = "array"
+	jsonTypeNull      = "null"
+	jsonTag           = "json"
+	minimumTag        = "minimum"
 	commandMinItems   = 1
 	schemaTitle       = FileName
 	schemaDescription = "Optional per-project settings of laraveld; every key has a default."
@@ -32,6 +37,7 @@ const (
 
 type compiledSchema struct {
 	root     *jsonschema.Schema
+	group    *jsonschema.Schema
 	resolved map[*jsonschema.Schema]*jsonschema.Resolved
 	encoded  []byte
 }
@@ -50,17 +56,19 @@ func SchemaJSON() ([]byte, error) {
 }
 
 func compileSchema() (*compiledSchema, error) {
-	root, err := buildSchema()
+	root, group, err := buildSchema()
 	if err != nil {
 		return nil, err
 	}
 
 	resolved := map[*jsonschema.Schema]*jsonschema.Resolved{}
 
-	for node := range walkSchema(root) {
-		resolved[node], err = node.Resolve(nil)
-		if err != nil {
-			return nil, fmt.Errorf("resolve laraveld.json schema: %w", err)
+	for _, tree := range []*jsonschema.Schema{root, group} {
+		for node := range walkSchema(tree) {
+			resolved[node], err = node.Resolve(nil)
+			if err != nil {
+				return nil, fmt.Errorf("resolve laraveld.json schema: %w", err)
+			}
 		}
 	}
 
@@ -69,32 +77,22 @@ func compileSchema() (*compiledSchema, error) {
 		return nil, fmt.Errorf("encode laraveld.json schema: %w", err)
 	}
 
-	return &compiledSchema{root: root, resolved: resolved, encoded: append(encoded, '\n')}, nil
+	return &compiledSchema{root: root, group: group, resolved: resolved, encoded: append(encoded, '\n')}, nil
 }
 
-func buildSchema() (*jsonschema.Schema, error) {
+func buildSchema() (root, group *jsonschema.Schema, err error) {
 	types := leafSchemas()
 
-	group, err := jsonschema.For[Group](&jsonschema.ForOptions{IgnoreInvalidTypes: false, TypeSchemas: types})
+	group, err = generate[Group](types, DefaultGroup())
 	if err != nil {
-		return nil, fmt.Errorf("generate queue group schema: %w", err)
-	}
-
-	err = applyDefaults(group, DefaultGroup())
-	if err != nil {
-		return nil, err
+		return nil, nil, fmt.Errorf("generate queue group schema: %w", err)
 	}
 
 	types[reflect.TypeFor[Group]()] = group
 
-	root, err := jsonschema.For[Config](&jsonschema.ForOptions{IgnoreInvalidTypes: false, TypeSchemas: types})
+	root, err = generate[Config](types, Defaults())
 	if err != nil {
-		return nil, fmt.Errorf("generate laraveld.json schema: %w", err)
-	}
-
-	err = applyDefaults(root, Defaults())
-	if err != nil {
-		return nil, err
+		return nil, nil, fmt.Errorf("generate laraveld.json schema: %w", err)
 	}
 
 	root.Schema = schemaDraft
@@ -106,7 +104,73 @@ func buildSchema() (*jsonschema.Schema, error) {
 	root.Properties[schemaKey] = schemaProperty
 	root.PropertyOrder = slices.Insert(root.PropertyOrder, 0, schemaKey)
 
-	return root, nil
+	return root, group, nil
+}
+
+func generate[T any](types map[reflect.Type]*jsonschema.Schema, defaults T) (*jsonschema.Schema, error) {
+	schema, err := jsonschema.For[T](&jsonschema.ForOptions{IgnoreInvalidTypes: false, TypeSchemas: types})
+	if err != nil {
+		return nil, fmt.Errorf("infer: %w", err)
+	}
+
+	for node := range walkSchema(schema) {
+		forbidNull(node)
+	}
+
+	err = applyMinimums(schema, reflect.TypeFor[T]())
+	if err != nil {
+		return nil, err
+	}
+
+	err = applyDefaults(schema, defaults)
+	if err != nil {
+		return nil, err
+	}
+
+	return schema, nil
+}
+
+func forbidNull(schema *jsonschema.Schema) {
+	if !slices.Contains(schema.Types, jsonTypeNull) {
+		return
+	}
+
+	schema.Types = slices.DeleteFunc(schema.Types, func(t string) bool { return t == jsonTypeNull })
+	if len(schema.Types) == 1 {
+		schema.Type, schema.Types = schema.Types[0], nil
+	}
+}
+
+func applyMinimums(schema *jsonschema.Schema, t reflect.Type) error {
+	for _, field := range reflect.VisibleFields(t) {
+		name, _, _ := strings.Cut(field.Tag.Get(jsonTag), ",")
+
+		property, found := schema.Properties[name]
+		if !found {
+			continue
+		}
+
+		if field.Type.Kind() == reflect.Struct {
+			err := applyMinimums(property, field.Type)
+			if err != nil {
+				return err
+			}
+		}
+
+		tag, tagged := field.Tag.Lookup(minimumTag)
+		if !tagged {
+			continue
+		}
+
+		minimum, err := strconv.ParseFloat(tag, 64)
+		if err != nil {
+			return fmt.Errorf("%s.%s: %s tag: %w", t, field.Name, minimumTag, err)
+		}
+
+		property.Minimum = &minimum
+	}
+
+	return nil
 }
 
 func leafSchemas() map[reflect.Type]*jsonschema.Schema {
@@ -120,8 +184,8 @@ func leafSchemas() map[reflect.Type]*jsonschema.Schema {
 	command.MinItems = jsonschema.Ptr(commandMinItems)
 
 	return map[reflect.Type]*jsonschema.Schema{
-		reflect.TypeFor[Server]():   enumSchema(ServerAuto, ServerOctane, ServerArtisan, ServerFrankenPHP, ServerCommand),
-		reflect.TypeFor[OnChange](): enumSchema(OnChangeAuto, OnChangeRestart, OnChangeReload, OnChangeNone),
+		reflect.TypeFor[Server]():   enumSchema(Servers()),
+		reflect.TypeFor[OnChange](): enumSchema(OnChanges()),
 		reflect.TypeFor[Duration](): duration,
 		reflect.TypeFor[Command]():  command,
 	}
@@ -134,7 +198,7 @@ func stringSchema() *jsonschema.Schema {
 	return schema
 }
 
-func enumSchema[T ~string](values ...T) *jsonschema.Schema {
+func enumSchema[T ~string](values []T) *jsonschema.Schema {
 	schema := stringSchema()
 
 	schema.Enum = make([]any, len(values))
@@ -161,19 +225,28 @@ func stringFormats() map[string]func(string) error {
 }
 
 func applyDefaults(schema *jsonschema.Schema, defaults any) error {
-	raw, err := json.Marshal(defaults)
+	value, err := jsonValue(defaults)
 	if err != nil {
-		return fmt.Errorf("encode defaults %T: %w", defaults, err)
+		return fmt.Errorf("defaults: %w", err)
+	}
+
+	return annotateDefaults(schema, value)
+}
+
+func jsonValue(v any) (any, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("encode %T: %w", v, err)
 	}
 
 	var value any
 
 	err = json.Unmarshal(raw, &value)
 	if err != nil {
-		return fmt.Errorf("decode defaults %T: %w", defaults, err)
+		return nil, fmt.Errorf("decode %T: %w", v, err)
 	}
 
-	return annotateDefaults(schema, value)
+	return value, nil
 }
 
 func annotateDefaults(schema *jsonschema.Schema, defaults any) error {

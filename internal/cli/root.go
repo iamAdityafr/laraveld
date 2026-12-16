@@ -41,6 +41,7 @@ func newRootCmd(env *Env) *cobra.Command {
 	env.registerFlags(root.PersistentFlags())
 	serve.register(root.Flags())
 
+	root.AddCommand(newConfigCmd(env))
 	root.AddCommand(newMCPCmd(env))
 	root.AddCommand(newQueueCmd(env))
 	root.AddCommand(newRunCmd(env))
