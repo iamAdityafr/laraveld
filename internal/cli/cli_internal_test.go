@@ -54,6 +54,7 @@ func testHost(stdinTerminal bool, env map[string]string, serveMCP func(context.C
 			return out
 		},
 		serveMCP: serveMCP,
+		groups:   newGroupSet(),
 	}
 }
 
@@ -380,8 +381,8 @@ func TestJSONErrorShape(t *testing.T) {
 func TestUnknownCommandSuggestsClosest(t *testing.T) {
 	t.Parallel()
 
-	got, _ := runFake(t, "mpc")
-	want := statusPrefix + "Error: unknown command \"mpc\"\n" +
+	got, _ := runFake(t, "mcpp")
+	want := statusPrefix + "Error: unknown command \"mcpp\"\n" +
 		"  Did you mean this? mcp\n" +
 		"  Hint: run `laraveld --help` for usage\n"
 

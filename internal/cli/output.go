@@ -2,9 +2,13 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
+
+	"github.com/stubbedev/laraveld/internal/stack"
 )
 
 const statusPrefix = programName + ": "
@@ -21,11 +25,15 @@ const (
 // lifecycle events and errors on stderr, prefixed with the program name. With
 // --json, results and events are JSON on stdout and errors JSON on stderr.
 type Output struct {
-	stdout io.Writer
-	stderr io.Writer
-	mode   outputMode
-	quiet  bool
-	paint  painter
+	stdout      io.Writer
+	stderr      io.Writer
+	status      io.Writer
+	prefix      string
+	childStdout io.Writer
+	childStderr io.Writer
+	mode        outputMode
+	quiet       bool
+	paint       painter
 }
 
 // Result writes a command's result: v as one JSON document with --json,
@@ -40,13 +48,13 @@ func (o Output) Result(v any, text func(io.Writer)) error {
 	return nil
 }
 
-// Statusf writes one status line to stderr, unless --quiet.
+// Statusf writes one status line, unless --quiet.
 func (o Output) Statusf(format string, args ...any) {
 	if o.quiet {
 		return
 	}
 
-	_, _ = fmt.Fprintf(o.stderr, statusPrefix+format+"\n", args...)
+	_, _ = fmt.Fprintf(o.status, o.prefix+format+"\n", args...)
 }
 
 // Event reports one lifecycle event of a long-running command: a JSON line on
@@ -64,17 +72,53 @@ func (o Output) Event(event fmt.Stringer) error {
 // ChildStdout is where a long-running command passes its children's stdout
 // through: stdout, or stderr with --json, where stdout carries the events.
 func (o Output) ChildStdout() io.Writer {
-	if o.mode == modeJSON {
-		return o.stderr
-	}
-
-	return o.stdout
+	return o.childStdout
 }
 
 // ChildStderr is where a long-running command passes its children's stderr
 // through.
 func (o Output) ChildStderr() io.Writer {
-	return o.stderr
+	return o.childStderr
+}
+
+type stackOutput struct {
+	lifecycle Output
+	console   *stack.Console
+	lines     []*stack.Lines
+}
+
+func (o Output) forStack(names []string) *stackOutput {
+	console := stack.NewConsole(slices.Concat([]string{programName}, names), o.paint)
+
+	status := console.Lines(o.status, programName)
+
+	lifecycle := o
+	lifecycle.stdout = console.Whole(o.stdout)
+	lifecycle.status = status
+	lifecycle.prefix = ""
+
+	return &stackOutput{lifecycle: lifecycle, console: console, lines: []*stack.Lines{status}}
+}
+
+func (s *stackOutput) part(name string) Output {
+	stdout := s.console.Lines(s.lifecycle.childStdout, name)
+	stderr := s.console.Lines(s.lifecycle.childStderr, name)
+	s.lines = append(s.lines, stdout, stderr)
+
+	out := s.lifecycle
+	out.childStdout = stdout
+	out.childStderr = stderr
+
+	return out
+}
+
+func (s *stackOutput) close() error {
+	errs := make([]error, len(s.lines))
+	for i, lines := range s.lines {
+		errs[i] = lines.Close()
+	}
+
+	return errors.Join(errs...)
 }
 
 type errorBody struct {

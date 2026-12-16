@@ -370,3 +370,28 @@ func TestServeUsageErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestInvalidFlagValuesNameTheFlag(t *testing.T) {
+	t.Parallel()
+
+	app := newFakeApp(t, "swoole")
+	queueRoot := queueApp(t, "1")
+
+	cases := []struct {
+		args []string
+		flag string
+	}{
+		{args: []string{"-C", app.root, serveName, "--" + workersFlag, "0"}, flag: workersFlag},
+		{args: []string{"-C", queueRoot, queueName, "--" + maxFlag, "0"}, flag: maxFlag},
+		{args: []string{"-C", queueRoot, queueName, "--" + minFlag, "2", "--" + maxFlag, "1"}, flag: minFlag},
+		{args: []string{"-C", app.root, "--" + envFlag, "../x", serveName}, flag: envFlag},
+	}
+
+	for _, tc := range cases {
+		got := runWith(t, testHost(false, app.environ, new(fakeServer).serve), tc.args...)
+		if got.exit != exitUsage || !strings.Contains(got.stderr, "--"+tc.flag+": ") ||
+			strings.Contains(got.stderr, devconfig.FileName) {
+			t.Errorf("%v: exit = %d, stderr = %q; want %d naming --%s", tc.args, got.exit, got.stderr, exitUsage, tc.flag)
+		}
+	}
+}

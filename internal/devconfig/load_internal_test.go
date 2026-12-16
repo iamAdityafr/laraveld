@@ -182,8 +182,8 @@ func TestLoadRejectsEnvWithPathSeparator(t *testing.T) {
 	t.Parallel()
 
 	_, _, err := Load(t.TempDir(), "../x")
-	if !errors.Is(err, errInvalidEnv) {
-		t.Errorf("got %v, want %v", err, errInvalidEnv)
+	if !errors.Is(err, ErrInvalidEnv) {
+		t.Errorf("got %v, want %v", err, ErrInvalidEnv)
 	}
 }
 
@@ -415,7 +415,7 @@ func TestGroupValidate(t *testing.T) {
 	}{
 		"default":              {group: DefaultGroup(), pointer: ""},
 		"jobs_per_worker of 0": {group: jobs, pointer: "/jobs_per_worker"},
-		"min above max":        {group: minAboveMax, pointer: groupMinPointer},
+		"min above max":        {group: minAboveMax, pointer: PointerMin},
 	}
 
 	for name, c := range cases {
@@ -490,5 +490,31 @@ func TestQueueGroupUnknownReference(t *testing.T) {
 	got, err := q.Group("media")
 	if err != nil || !reflect.DeepEqual(got, DefaultGroup()) {
 		t.Errorf("Group(media) = %+v, %v", got, err)
+	}
+}
+
+func TestServeValidateNamesTheSetting(t *testing.T) {
+	t.Parallel()
+
+	serve := Defaults().Serve
+	if err := serve.Validate(); err != nil {
+		t.Fatalf("defaults: %v", err)
+	}
+
+	serve.Workers = 0
+
+	var invalid *Error
+	if err := serve.Validate(); !errors.As(err, &invalid) || invalid.Pointer != PointerWorkers || invalid.File != "" {
+		t.Fatalf("workers 0: %v, want an Error at %s", err, PointerWorkers)
+	}
+}
+
+func TestCheckEnvName(t *testing.T) {
+	t.Parallel()
+
+	for name, valid := range map[string]bool{"": true, "testing": true, "../x": false, "a/b": false} {
+		if err := CheckEnvName(name); (err == nil) != valid || (err != nil && !errors.Is(err, ErrInvalidEnv)) {
+			t.Errorf("%q: %v, want valid=%v", name, err, valid)
+		}
 	}
 }

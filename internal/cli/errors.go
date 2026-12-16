@@ -3,6 +3,9 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
+
+	"github.com/spf13/cobra"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
 )
@@ -56,6 +59,35 @@ type TimeoutError struct {
 func (e *TimeoutError) Error() string { return e.Err.Error() }
 func (e *TimeoutError) Unwrap() error { return e.Err }
 
+// ConflictError is something another process holds that the command needs:
+// the app's stack, a port.
+type ConflictError struct {
+	Advice
+
+	Err error
+}
+
+func (e *ConflictError) Error() string { return e.Err.Error() }
+func (e *ConflictError) Unwrap() error { return e.Err }
+
+func flagError(cmd *cobra.Command, err error, pointers map[string]string) error {
+	var invalidSetting *devconfig.Error
+	if !errors.As(err, &invalidSetting) || invalidSetting.File != "" {
+		return err
+	}
+
+	flag, ok := pointers[invalidSetting.Pointer]
+	if !ok {
+		return err
+	}
+
+	return usageError(cmd, fmt.Errorf("--%s: %w", flag, invalidSetting.Err))
+}
+
+func invalid(err error) *UsageError {
+	return &UsageError{Advice: Advice{}, Err: err}
+}
+
 type outcome struct {
 	code string
 	exit int
@@ -67,6 +99,7 @@ func classify(err error) outcome {
 		config   *devconfig.Error
 		notFound *NotFoundError
 		timeout  *TimeoutError
+		conflict *ConflictError
 	)
 
 	switch {
@@ -78,6 +111,8 @@ func classify(err error) outcome {
 		return outcome{code: "not_found", exit: exitNotFound}
 	case errors.As(err, &timeout), errors.Is(err, context.DeadlineExceeded):
 		return outcome{code: "timeout", exit: exitTimeout}
+	case errors.As(err, &conflict):
+		return outcome{code: "conflict", exit: exitFailure}
 	case errors.Is(err, context.Canceled):
 		return outcome{code: "interrupted", exit: exitInterrupted}
 	default:

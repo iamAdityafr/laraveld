@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -18,26 +17,32 @@ import (
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/procgroup"
 	"github.com/stubbedev/laraveld/internal/queue"
+	"github.com/stubbedev/laraveld/internal/stack"
 	"github.com/stubbedev/laraveld/internal/watch"
 )
 
 const (
-	queueName          = "queue"
-	adHocGroup         = "default"
-	queueGrace         = 30 * time.Second
-	queuesFlag         = "queue"
-	minFlag            = "min"
-	maxFlag            = "max"
-	jobsPerWorkerFlag  = "jobs-per-worker"
-	connectionFlag     = "connection"
-	artisanCommand     = "artisan"
-	queueDefaultConfig = "queue.default"
+	queueName         = stack.QueueName
+	adHocGroup        = stack.DefaultQueueGroup
+	queueGrace        = 30 * time.Second
+	queuesFlag        = "queue"
+	minFlag           = "min"
+	maxFlag           = "max"
+	jobsPerWorkerFlag = "jobs-per-worker"
+	connectionFlag    = "connection"
 )
 
 var (
 	errGroupsAndAdHoc = errors.New("group names and the ad-hoc group flags (--" + queuesFlag + ", --" + minFlag +
 		", --" + maxFlag + ", --" + jobsPerWorkerFlag + ") cannot be combined")
-	errNoConnection = errors.New("no queue connection: " + queueDefaultConfig + " is empty")
+	errNoConnection = errors.New("no queue connection: " + stack.QueueDefaultKey + " is empty")
+
+	adHocFlagPointers = map[string]string{
+		devconfig.PointerQueues:        queuesFlag,
+		devconfig.PointerMin:           minFlag,
+		devconfig.PointerMax:           maxFlag,
+		devconfig.PointerJobsPerWorker: jobsPerWorkerFlag,
+	}
 )
 
 type queueFlags struct {
@@ -55,14 +60,25 @@ type namedGroup struct {
 	cfg  devconfig.Group
 }
 
+type queueRequest struct {
+	connection string
+	groups     []namedGroup
+	grace      time.Duration
+}
+
 type queuePlan struct {
-	root    string
 	project *laravel.Project
 	groups  []queue.Group
 	workers queue.Workers
-	include []string
-	exclude []string
+	spec    procgroup.Spec
+	starts  *groupSet
 	grace   time.Duration
+}
+
+type groupEvent struct {
+	queue.Event
+
+	Name string `json:"name"`
 }
 
 func newQueueCmd(env *Env) *cobra.Command {
@@ -100,7 +116,7 @@ func (f *queueFlags) register(flags *pflag.FlagSet, defaults devconfig.Group) {
 	flags.IntVar(&f.jobsPerWorker, jobsPerWorkerFlag, defaults.JobsPerWorker,
 		"ad-hoc group: pending jobs that justify one worker")
 	flags.StringVar(&f.connection, connectionFlag, "",
-		"the queue connection; default: queue.connection of "+devconfig.FileName+", else the app's "+queueDefaultConfig)
+		"the queue connection; default: queue.connection of "+devconfig.FileName+", else the app's "+stack.QueueDefaultKey)
 	flags.BoolVar(&f.noWatch, noWatchFlag, false, "do not drain workers on code changes")
 	flags.DurationVar(&f.grace, graceFlag, queueGrace, "how long shutdown waits after SIGTERM before SIGKILL")
 }
@@ -110,95 +126,82 @@ func (f *queueFlags) run(cmd *cobra.Command, env *Env, args []string) error {
 		return usageError(cmd, errNegativeGrace)
 	}
 
-	plan, err := f.plan(cmd, env, args)
+	adHoc := slices.ContainsFunc([]string{queuesFlag, minFlag, maxFlag, jobsPerWorkerFlag}, cmd.Flags().Changed)
+	if adHoc && len(args) > 0 {
+		return usageError(cmd, errGroupsAndAdHoc)
+	}
+
+	app, err := env.loadApp()
 	if err != nil {
 		return err
 	}
 
-	return runQueue(cmd.Context(), env, plan)
-}
-
-func (f *queueFlags) plan(cmd *cobra.Command, env *Env, args []string) (queuePlan, error) {
-	adHoc := slices.ContainsFunc([]string{queuesFlag, minFlag, maxFlag, jobsPerWorkerFlag}, cmd.Flags().Changed)
-	if adHoc && len(args) > 0 {
-		return queuePlan{}, usageError(cmd, errGroupsAndAdHoc)
-	}
-
-	root, err := env.Root()
-	if err != nil {
-		return queuePlan{}, err
-	}
-
-	cfg, _, err := devconfig.Load(root, env.EnvName())
-	if err != nil {
-		return queuePlan{}, fmt.Errorf("load %s: %w", devconfig.FileName, err)
-	}
-
 	named := []namedGroup{{name: adHocGroup, cfg: f.adHoc(cmd.Flags())}}
 	if !adHoc {
-		named, err = selectGroups(args, cfg.Queue)
+		named, err = selectGroups(args, app.cfg.Queue)
 		if err != nil {
-			return queuePlan{}, err
+			return err
 		}
 	}
 
-	php, err := phpCommand(env.process.getenv, cfg.PHP)
-	if err != nil {
-		return queuePlan{}, err
+	plan, err := planQueue(env, app, queueRequest{connection: f.connection, groups: named, grace: f.grace})
+	if err != nil && adHoc {
+		return flagError(cmd, err, adHocFlagPointers)
 	}
 
-	project := laravel.New(root, laravel.Options{EnvName: env.EnvName(), PHPBin: "", Cache: nil})
+	if err != nil {
+		return err
+	}
 
-	connName := cmp.Or(f.connection, cfg.Queue.Connection, project.ConfigString(queueDefaultConfig, ""))
+	watching := app.watching()
+	if f.noWatch {
+		watching = watchSet{include: nil, exclude: nil}
+	}
+
+	return runPart(cmd.Context(), env, app.root, watching, plan.part())
+}
+
+func planQueue(env *Env, app loadedApp, req queueRequest) (queuePlan, error) {
+	connName := cmp.Or(req.connection, stack.QueueConnection(app.project, app.cfg.Queue))
 	if connName == "" {
 		return queuePlan{}, errNoConnection
 	}
 
-	conn, err := queue.LoadConnection(project, connName)
+	conn, err := queue.LoadConnection(app.project, connName)
 	if err != nil {
 		return queuePlan{}, err
 	}
 
-	groups := make([]queue.Group, len(named))
-	for i, group := range named {
+	groups := make([]queue.Group, len(req.groups))
+	for i, group := range req.groups {
 		groups[i], err = queue.NewGroup(group.name, group.cfg, conn)
-		if err != nil && adHoc {
-			return queuePlan{}, usageError(cmd, err)
-		}
-
 		if err != nil {
 			return queuePlan{}, fmt.Errorf("%s: %w", devconfig.FileName, err)
 		}
 	}
 
-	command := cfg.Queue.Worker
+	command := app.cfg.Queue.Worker
 	if command == nil {
-		command = slices.Concat(php, devconfig.Command{artisanCommand})
+		command = laravel.ArtisanCommand(app.php)
 	}
 
-	include := withEnvOverlay(cfg.Watch.Include, env.EnvName())
-	if f.noWatch {
-		include = nil
-	}
+	workers := queue.Workers{Command: command, Connection: conn, EnvName: env.EnvName()}
+	spec := childSpec(env, app.root, nil, nil)
+	spec.Env = workers.Env(spec.Env)
 
 	return queuePlan{
-		root:    root,
-		project: project,
+		project: app.project,
 		groups:  groups,
-		workers: queue.Workers{Command: command, Connection: conn, EnvName: env.EnvName()},
-		include: include,
-		exclude: cfg.Watch.Exclude,
-		grace:   f.grace,
+		workers: workers,
+		spec:    spec,
+		starts:  env.process.groups,
+		grace:   req.grace,
 	}, nil
 }
 
 func selectGroups(args []string, cfg devconfig.Queue) ([]namedGroup, error) {
-	if len(args) == 0 && len(cfg.Groups) == 0 {
-		return []namedGroup{{name: adHocGroup, cfg: devconfig.DefaultGroup()}}, nil
-	}
-
 	if len(args) == 0 {
-		args = slices.Sorted(maps.Keys(cfg.Groups))
+		args = stack.QueueGroups(cfg)
 	}
 
 	groups := make([]namedGroup, 0, len(args))
@@ -208,7 +211,7 @@ func selectGroups(args []string, cfg devconfig.Queue) ([]namedGroup, error) {
 			continue
 		}
 
-		group, err := cfg.Group(name)
+		group, err := queueGroup(cfg, name)
 		if errors.Is(err, devconfig.ErrUnknownGroup) {
 			return nil, &NotFoundError{Advice: Advice{}, Err: err}
 		}
@@ -221,6 +224,14 @@ func selectGroups(args []string, cfg devconfig.Queue) ([]namedGroup, error) {
 	}
 
 	return groups, nil
+}
+
+func queueGroup(cfg devconfig.Queue, name string) (devconfig.Group, error) {
+	if len(cfg.Groups) == 0 && name == stack.DefaultQueueGroup {
+		return devconfig.DefaultGroup(), nil
+	}
+
+	return cfg.Group(name)
 }
 
 func (f *queueFlags) adHoc(flags *pflag.FlagSet) devconfig.Group {
@@ -246,7 +257,7 @@ func (o *queueOutput) event(event queue.Event) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	o.err = cmp.Or(o.err, o.out.Event(event))
+	o.err = cmp.Or(o.err, o.out.Event(groupEvent{Event: event, Name: stack.QueuePartName(event.Group)}))
 }
 
 func (o *queueOutput) probeFailed(err error) {
@@ -283,8 +294,12 @@ type poller struct {
 	out      *queueOutput
 }
 
-func runQueue(ctx context.Context, env *Env, plan queuePlan) error {
-	probe, err := queue.NewProbe(ctx, plan.project, plan.workers.Connection)
+func (p queuePlan) part() plannedPart {
+	return plannedPart{listens: nil, run: p.run}
+}
+
+func (p queuePlan) run(ctx context.Context, output Output, changes <-chan watch.Batch) error {
+	probe, err := queue.NewProbe(ctx, p.project, p.workers.Connection)
 	if err != nil {
 		return err
 	}
@@ -292,25 +307,12 @@ func runQueue(ctx context.Context, env *Env, plan queuePlan) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	var changes <-chan watch.Batch
-	if plan.include != nil {
-		changes, err = watchChanges(ctx, plan.root, plan.include, plan.exclude)
-		if err != nil {
-			return errors.Join(err, probe.Close())
-		}
-	}
-
-	output := env.Output()
 	out := &queueOutput{mu: sync.Mutex{}, out: output, err: nil, lastErr: ""}
-	spec := procgroup.Spec{
-		Argv:   nil,
-		Dir:    plan.root,
-		Env:    plan.workers.Env(append(env.process.environ(), childMarker)),
-		Stdout: output.ChildStdout(),
-		Stderr: output.ChildStderr(),
-	}
-	shortest := slices.MinFunc(plan.groups, func(a, b queue.Group) int { return cmp.Compare(a.Poll(), b.Poll()) }).Poll()
-	runs := newGroupRuns(plan, queue.Deps{Start: starter(spec), Now: time.Now, Emit: out.event}, shortest)
+	spec := p.spec
+	spec.Stdout = output.ChildStdout()
+	spec.Stderr = output.ChildStderr()
+	shortest := slices.MinFunc(p.groups, func(a, b queue.Group) int { return cmp.Compare(a.Poll(), b.Poll()) }).Poll()
+	runs := p.groupRuns(queue.Deps{Start: p.starter(spec), Now: time.Now, Emit: out.event}, shortest)
 
 	errs := make([]error, len(runs))
 
@@ -318,7 +320,7 @@ func runQueue(ctx context.Context, env *Env, plan queuePlan) error {
 
 	for i, run := range runs {
 		wg.Go(func() {
-			errs[i] = errors.Join(run.scaler.Run(ctx, run.readings, run.drains), run.scaler.Shutdown(plan.grace))
+			errs[i] = errors.Join(run.scaler.Run(ctx, run.readings, run.drains), run.scaler.Shutdown(p.grace))
 			if errs[i] != nil {
 				cancel()
 			}
@@ -330,14 +332,19 @@ func runQueue(ctx context.Context, env *Env, plan queuePlan) error {
 	cancel()
 	wg.Wait()
 
-	return errors.Join(pollErr, errors.Join(errs...), out.err, probe.Close())
+	stopErrs := make([]error, len(p.groups))
+	for i, group := range p.groups {
+		stopErrs[i] = output.Event(stoppedEvent(stack.QueuePartName(group.Name())))
+	}
+
+	return errors.Join(pollErr, errors.Join(errs...), out.err, errors.Join(stopErrs...), probe.Close())
 }
 
-func starter(spec procgroup.Spec) func([]string) (queue.Process, error) {
+func (p queuePlan) starter(spec procgroup.Spec) func([]string) (queue.Process, error) {
 	return func(argv []string) (queue.Process, error) {
 		spec.Argv = argv
 
-		group, err := procgroup.Start(spec)
+		group, err := p.starts.start(spec)
 		if err != nil {
 			return nil, err
 		}
@@ -346,12 +353,12 @@ func starter(spec procgroup.Spec) func([]string) (queue.Process, error) {
 	}
 }
 
-func newGroupRuns(plan queuePlan, deps queue.Deps, shortest time.Duration) []groupRun {
-	runs := make([]groupRun, len(plan.groups))
-	for i, group := range plan.groups {
+func (p queuePlan) groupRuns(deps queue.Deps, shortest time.Duration) []groupRun {
+	runs := make([]groupRun, len(p.groups))
+	for i, group := range p.groups {
 		runs[i] = groupRun{
 			group:    group,
-			scaler:   queue.NewScaler(group, plan.workers, deps),
+			scaler:   queue.NewScaler(group, p.workers, deps),
 			readings: make(chan queue.Reading),
 			drains:   make(chan struct{}, 1),
 			every:    max(1, int(group.Poll()/shortest)),

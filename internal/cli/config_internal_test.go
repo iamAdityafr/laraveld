@@ -9,7 +9,9 @@ import (
 	"testing"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
+	"github.com/stubbedev/laraveld/internal/serve"
 	"github.com/stubbedev/laraveld/internal/testfs"
+	"github.com/stubbedev/laraveld/internal/ws"
 )
 
 const invalidConfig = `{"queue": {"groups": {"media": {"min": 3, "max": 2}}}}`
@@ -39,11 +41,13 @@ func TestConfigPrintsDetectionAndFilesRead(t *testing.T) {
 			Server       string `json:"server"`
 			DetectedFrom string `json:"detected_from"`
 			Workers      int    `json:"workers"`
+			Port         int    `json:"port"`
 		} `json:"serve"`
 		WS struct {
 			Server       string   `json:"server"`
 			DetectedFrom string   `json:"detected_from"`
 			Run          []string `json:"run"`
+			Port         int      `json:"port"`
 		} `json:"ws"`
 		Files []string `json:"files"`
 	}
@@ -53,15 +57,19 @@ func TestConfigPrintsDetectionAndFilesRead(t *testing.T) {
 		t.Fatalf("decode %s: %v", got.stdout, err)
 	}
 
-	serve := effective.Serve
-	if serve.Server != string(devconfig.ServerArtisan) || !strings.Contains(serve.DetectedFrom, devconfig.FileName) ||
-		serve.Workers != devconfig.Defaults().Serve.Workers {
-		t.Errorf("serve = %+v, want artisan from %s with the default workers", serve, devconfig.FileName)
+	wantServePort, wantWSPort := serve.Artisan().DefaultPort, ws.DefaultPort
+
+	detected := effective.Serve
+	if detected.Server != string(devconfig.ServerArtisan) || !strings.Contains(detected.DetectedFrom, devconfig.FileName) ||
+		detected.Workers != devconfig.Defaults().Serve.Workers || detected.Port != wantServePort {
+		t.Errorf("serve = %+v, want artisan from %s with the default workers on %d", detected, devconfig.FileName,
+			wantServePort)
 	}
 
-	ws := effective.WS
-	if ws.Server != "node" || !strings.Contains(ws.DetectedFrom, devconfig.FileName) || len(ws.Run) != 4 {
-		t.Errorf("ws = %+v, want node from ws.run", ws)
+	websockets := effective.WS
+	if websockets.Server != "node" || !strings.Contains(websockets.DetectedFrom, devconfig.FileName) ||
+		len(websockets.Run) != 4 || websockets.Port != wantWSPort {
+		t.Errorf("ws = %+v, want node from ws.run on %d", websockets, wantWSPort)
 	}
 
 	if !slices.Equal(effective.Files, []string{path}) {

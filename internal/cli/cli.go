@@ -4,13 +4,22 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/stubbedev/laraveld/internal/app"
+	"github.com/stubbedev/laraveld/internal/procgroup"
 )
+
+const signalBuffer = 2
+
+var errStopping = errors.New("stopping: no new processes are started")
 
 type host struct {
 	stdin          io.ReadCloser
@@ -22,16 +31,37 @@ type host struct {
 	getenv         func(key string) string
 	environ        func() []string
 	serveMCP       func(ctx context.Context, transport app.Transport) error
+	groups         *groupSet
 }
 
 // Main runs laraveld with args (the arguments after the program name) on the
-// given standard streams and returns the process exit code. SIGINT and
-// SIGTERM cancel the context every command runs under.
+// given standard streams and returns the process exit code. The first SIGINT
+// or SIGTERM cancels the context every command runs under, so it stops its
+// processes gracefully; a second one kills every process group still running
+// and makes the exit code 130.
 func Main(args []string, stdin io.ReadCloser, stdout, stderr io.Writer) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	signals := make(chan os.Signal, signalBuffer)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
 
-	return run(ctx, args, host{
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	groups := newGroupSet()
+	done := make(chan struct{})
+
+	var killed atomic.Bool
+
+	go escalate(signals, done, cancel, func() {
+		killed.Store(true)
+
+		err := groups.kill()
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, statusPrefix+"%v\n", err)
+		}
+	})
+
+	exit := run(ctx, args, host{
 		stdin:          stdin,
 		stdout:         stdout,
 		stderr:         stderr,
@@ -41,7 +71,27 @@ func Main(args []string, stdin io.ReadCloser, stdout, stderr io.Writer) int {
 		getenv:         os.Getenv,
 		environ:        os.Environ,
 		serveMCP:       app.RunMCP,
+		groups:         groups,
 	})
+
+	close(done)
+
+	if killed.Load() {
+		return exitInterrupted
+	}
+
+	return exit
+}
+
+func escalate(signals <-chan os.Signal, done <-chan struct{}, steps ...func()) {
+	for _, step := range steps {
+		select {
+		case <-signals:
+			step()
+		case <-done:
+			return
+		}
+	}
 }
 
 func run(ctx context.Context, args []string, process host) int {
@@ -73,4 +123,57 @@ func isTerminal(stream any) bool {
 	info, err := file.Stat()
 
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+type groupSet struct {
+	mu      sync.Mutex
+	live    map[*procgroup.Group]struct{}
+	stopped bool
+}
+
+func newGroupSet() *groupSet {
+	return &groupSet{mu: sync.Mutex{}, live: map[*procgroup.Group]struct{}{}, stopped: false}
+}
+
+func (s *groupSet) start(spec procgroup.Spec) (*procgroup.Group, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.stopped {
+		return nil, fmt.Errorf("start %q: %w", spec.Argv, errStopping)
+	}
+
+	group, err := procgroup.Start(spec)
+	if err != nil {
+		return nil, err
+	}
+
+	s.live[group] = struct{}{}
+
+	go func() {
+		<-group.Done()
+		s.mu.Lock()
+		delete(s.live, group)
+		s.mu.Unlock()
+	}()
+
+	return group, nil
+}
+
+func (s *groupSet) kill() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.stopped = true
+
+	var errs []error
+
+	for group := range s.live {
+		err := group.Signal(syscall.SIGKILL)
+		if err != nil && !errors.Is(err, syscall.ESRCH) {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
 }

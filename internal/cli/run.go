@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/procgroup"
 	"github.com/stubbedev/laraveld/internal/supervise"
@@ -43,12 +45,25 @@ type runFlags struct {
 	grace   time.Duration
 }
 
+type plannedPart struct {
+	listens []endpoint
+	run     func(ctx context.Context, out Output, changes <-chan watch.Batch) error
+}
+
+type endpoint struct {
+	host string
+	port int
+}
+
+type watchSet struct {
+	include []string
+	exclude []string
+}
+
 type supervisedCommand struct {
 	name     string
-	argv     []string
-	env      []string
-	watch    []string
-	exclude  []string
+	spec     procgroup.Spec
+	groups   *groupSet
 	onChange func(context.Context, watch.Batch, *procgroup.Group) supervise.Action
 	grace    time.Duration
 }
@@ -94,15 +109,21 @@ func (f *runFlags) run(cmd *cobra.Command, env *Env, argv []string) error {
 		return usageError(cmd, errNegativeGrace)
 	}
 
-	return superviseCommand(cmd.Context(), env, supervisedCommand{
+	root, err := env.Root()
+	if err != nil {
+		return err
+	}
+
+	command := supervisedCommand{
 		name:     cmp.Or(f.name, filepath.Base(argv[0])),
-		argv:     argv,
-		env:      nil,
-		watch:    f.include(env.EnvName()),
-		exclude:  watch.LaravelDefaults.Exclude,
+		spec:     childSpec(env, root, argv, nil),
+		groups:   env.process.groups,
 		onChange: nil,
 		grace:    f.grace,
-	})
+	}
+	watching := watchSet{include: f.include(env.EnvName()), exclude: watch.LaravelDefaults.Exclude}
+
+	return runPart(cmd.Context(), env, root, watching, command.part())
 }
 
 func (f *runFlags) include(envName string) []string {
@@ -132,55 +153,49 @@ func withEnvOverlay(include []string, envName string) []string {
 	return append(slices.Clip(include), laravel.EnvOverlay(envName))
 }
 
-func superviseCommand(ctx context.Context, env *Env, command supervisedCommand) error {
-	root, err := env.Root()
-	if err != nil {
-		return err
+func processCommand(env *Env, root, name string, process devconfig.Process) supervisedCommand {
+	extraEnv := make([]string, 0, len(process.Env))
+	for _, key := range slices.Sorted(maps.Keys(process.Env)) {
+		extraEnv = append(extraEnv, key+"="+process.Env[key])
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	return supervisedCommand{
+		name:     name,
+		spec:     childSpec(env, filepath.Join(root, process.Cwd), process.Run, extraEnv),
+		groups:   env.process.groups,
+		onChange: nil,
+		grace:    defaultGrace,
+	}
+}
 
-	var changes <-chan watch.Batch
-	if command.watch != nil {
-		changes, err = watchChanges(ctx, root, command.watch, command.exclude)
+func runPart(ctx context.Context, env *Env, root string, watching watchSet, part plannedPart) error {
+	for _, address := range part.listens {
+		err := checkPortFree(address.host, address.port)
 		if err != nil {
 			return err
 		}
 	}
 
-	out := env.Output()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	var eventErr error
-
-	runErr := supervise.Run(ctx, supervise.Process{
-		Name:     command.name,
-		Start:    startGroup(childSpec(env, root, command.argv, command.env)),
-		Stderr:   out.ChildStderr(),
-		Changes:  changes,
-		OnChange: command.onChange,
-		Grace:    command.grace,
-		Events:   func(event supervise.Event) { eventErr = cmp.Or(eventErr, out.Event(event)) },
-	})
-
-	return errors.Join(runErr, eventErr)
-}
-
-func childSpec(env *Env, root string, argv, extraEnv []string) procgroup.Spec {
-	return procgroup.Spec{
-		Argv:   argv,
-		Dir:    root,
-		Env:    slices.Concat(env.process.environ(), extraEnv, []string{childMarker}),
-		Stdout: env.Output().ChildStdout(),
-		Stderr: nil,
+	changes, err := watching.start(ctx, root)
+	if err != nil {
+		return err
 	}
+
+	return part.run(ctx, env.Output(), changes)
 }
 
-func watchChanges(ctx context.Context, root string, include, exclude []string) (<-chan watch.Batch, error) {
+func (w watchSet) start(ctx context.Context, root string) (<-chan watch.Batch, error) {
+	if w.include == nil {
+		return nil, nil
+	}
+
 	changes, err := watch.Start(ctx, watch.Options{
 		Root:     root,
-		Include:  include,
-		Exclude:  exclude,
+		Include:  w.include,
+		Exclude:  w.exclude,
 		Debounce: watch.LaravelDefaults.Debounce,
 	})
 	if err != nil {
@@ -190,10 +205,55 @@ func watchChanges(ctx context.Context, root string, include, exclude []string) (
 	return changes, nil
 }
 
-func startGroup(spec procgroup.Spec) func(context.Context, io.Writer) (*procgroup.Group, error) {
-	return func(_ context.Context, stderr io.Writer) (*procgroup.Group, error) {
-		spec.Stderr = stderr
+func (c supervisedCommand) part() plannedPart {
+	return plannedPart{listens: nil, run: c.run}
+}
 
-		return procgroup.Start(spec)
+func (c supervisedCommand) run(ctx context.Context, out Output, changes <-chan watch.Batch) error {
+	spec := c.spec
+	spec.Stdout = out.ChildStdout()
+
+	var eventErr error
+
+	runErr := supervise.Run(ctx, supervise.Process{
+		Name: c.name,
+		Start: func(_ context.Context, stderr io.Writer) (*procgroup.Group, error) {
+			started := spec
+			started.Stderr = stderr
+
+			return c.groups.start(started)
+		},
+		Stderr:   out.ChildStderr(),
+		Changes:  changes,
+		OnChange: c.onChange,
+		Grace:    c.grace,
+		Events:   func(event supervise.Event) { eventErr = cmp.Or(eventErr, out.Event(event)) },
+	})
+
+	return errors.Join(runErr, eventErr)
+}
+
+func childSpec(env *Env, dir string, argv, extraEnv []string) procgroup.Spec {
+	return procgroup.Spec{
+		Argv:   argv,
+		Dir:    dir,
+		Env:    slices.Concat(env.process.environ(), extraEnv, []string{childMarker}),
+		Stdout: nil,
+		Stderr: nil,
+	}
+}
+
+func stoppedEvent(name string) supervise.Event {
+	return supervise.Event{
+		Exit:    nil,
+		At:      time.Now().UTC(),
+		Kind:    supervise.Stopped,
+		Name:    name,
+		PID:     0,
+		Reason:  "",
+		Paths:   nil,
+		Delay:   0,
+		Crashes: 0,
+		Stderr:  nil,
 	}
 }

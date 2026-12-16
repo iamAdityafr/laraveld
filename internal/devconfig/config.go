@@ -63,9 +63,19 @@ const (
 	defaultSleep         = time.Second
 )
 
+// JSON pointers, relative to their section, of the settings a command line
+// can set too: Error.Pointer names them when such a setting is invalid.
+const (
+	PointerWorkers       = "/workers"
+	PointerQueues        = "/queues"
+	PointerMin           = "/min"
+	PointerMax           = "/max"
+	PointerJobsPerWorker = "/jobs_per_worker"
+)
+
 const (
 	groupsPointer    = "/queue/groups"
-	groupMinPointer  = "/min"
+	serveKey         = "serve"
 	groupPollPointer = "/poll"
 	minuteUnit       = "m"
 	hourUnit         = "h"
@@ -236,7 +246,7 @@ func (g Group) Validate() error {
 	}
 
 	if g.Min > g.Max {
-		return &Error{File: "", Pointer: groupMinPointer, Err: fmt.Errorf("%d: %w %d", g.Min, errMinAboveMax, g.Max)}
+		return &Error{File: "", Pointer: PointerMin, Err: fmt.Errorf("%d: %w %d", g.Min, errMinAboveMax, g.Max)}
 	}
 
 	if g.Poll <= 0 {
@@ -244,6 +254,22 @@ func (g Group) Validate() error {
 	}
 
 	return nil
+}
+
+// Validate reports the first setting of s that laraveld.json does not allow,
+// with its JSON pointer relative to serve.
+func (s Serve) Validate() error {
+	schema, err := compiled()
+	if err != nil {
+		return err
+	}
+
+	doc, err := jsonValue(s)
+	if err != nil {
+		return err
+	}
+
+	return newValidation(schema, "").check(schema.root.Properties[serveKey], doc, "")
 }
 
 // String is d as a Go duration string without trailing zero units: "1m"

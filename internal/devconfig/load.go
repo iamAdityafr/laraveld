@@ -26,7 +26,9 @@ const (
 )
 
 var (
-	errInvalidEnv = errors.New("environment name must not contain a path separator")
+	// ErrInvalidEnv is an environment name that cannot name an overlay file.
+	ErrInvalidEnv = errors.New("environment name must not contain a path separator")
+
 	errUnknownKey = errors.New("unknown key")
 
 	pointerEscaper = strings.NewReplacer("~", "~0", "/", "~1")
@@ -135,11 +137,22 @@ func fileNames(envName string) ([]string, error) {
 		return []string{FileName, local}, nil
 	}
 
-	if filepath.Base(envName) != envName {
-		return nil, fmt.Errorf("%w: %q", errInvalidEnv, envName)
+	err := CheckEnvName(envName)
+	if err != nil {
+		return nil, err
 	}
 
 	return []string{FileName, envFileName(envName), local}, nil
+}
+
+// CheckEnvName returns an error wrapping ErrInvalidEnv unless envName is empty
+// or can name the overlay files of an environment.
+func CheckEnvName(envName string) error {
+	if envName != "" && filepath.Base(envName) != envName {
+		return fmt.Errorf("%w: %q", ErrInvalidEnv, envName)
+	}
+
+	return nil
 }
 
 func envFileName(envName string) string {

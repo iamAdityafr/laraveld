@@ -12,7 +12,10 @@ import (
 	"github.com/stubbedev/laraveld/internal/laravel"
 )
 
-const noColorEnv = "NO_COLOR"
+const (
+	noColorEnv = "NO_COLOR"
+	envFlag    = "env"
+)
 
 var (
 	errJSONAndPlain = errors.New("--json and --plain cannot be combined")
@@ -38,7 +41,7 @@ func newEnv(process host) *Env {
 func (e *Env) registerFlags(flags *pflag.FlagSet) {
 	flags.StringVarP(&e.dir, "dir", "C", e.dir,
 		"the Laravel app to act on; default: the nearest ancestor with an artisan file")
-	flags.StringVar(&e.envName, "env", e.envName,
+	flags.StringVar(&e.envName, envFlag, e.envName,
 		"overlay .env.<name> (and phpunit.xml for testing) on the app's .env")
 	flags.BoolVar(&e.json, "json", e.json, "machine-readable JSON output")
 	flags.BoolVar(&e.plain, "plain", e.plain, "plain text without colour; the default when stdout is not a terminal")
@@ -48,6 +51,11 @@ func (e *Env) registerFlags(flags *pflag.FlagSet) {
 func (e *Env) validate() error {
 	if e.json && e.plain {
 		return &UsageError{Advice: Advice{}, Err: errJSONAndPlain}
+	}
+
+	err := devconfig.CheckEnvName(e.envName)
+	if err != nil {
+		return &UsageError{Advice: Advice{}, Err: fmt.Errorf("--%s: %w", envFlag, err)}
 	}
 
 	return nil
@@ -148,5 +156,24 @@ func (e *Env) Output() Output {
 		paint = colored
 	}
 
-	return Output{stdout: e.process.stdout, stderr: e.process.stderr, mode: mode, quiet: e.quiet, paint: paint}
+	childStdout := e.process.stdout
+	if mode == modeJSON {
+		childStdout = e.process.stderr
+	}
+
+	return Output{
+		stdout:      e.process.stdout,
+		stderr:      e.process.stderr,
+		status:      e.process.stderr,
+		prefix:      statusPrefix,
+		childStdout: childStdout,
+		childStderr: e.process.stderr,
+		mode:        mode,
+		quiet:       e.quiet,
+		paint:       paint,
+	}
+}
+
+func (a loadedApp) watching() watchSet {
+	return watchSet{include: a.include, exclude: a.cfg.Watch.Exclude}
 }

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -12,11 +13,13 @@ import (
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/serve"
+	"github.com/stubbedev/laraveld/internal/stack"
+	"github.com/stubbedev/laraveld/internal/watch"
 	"github.com/stubbedev/laraveld/internal/ws"
 )
 
 const (
-	wsName    = "ws"
+	wsName    = stack.WSName
 	debugFlag = "debug"
 )
 
@@ -25,6 +28,20 @@ type wsFlags struct {
 	port    int
 	debug   bool
 	noWatch bool
+}
+
+type wsRequest struct {
+	host  string
+	port  int
+	debug bool
+	extra []string
+}
+
+type wsPlan struct {
+	server  ws.Server
+	reason  string
+	options ws.Options
+	command supervisedCommand
 }
 
 func newWSCmd(env *Env) *cobra.Command {
@@ -67,56 +84,75 @@ func (f *wsFlags) run(cmd *cobra.Command, env *Env, extra []string) error {
 		return err
 	}
 
-	options, err := f.options(app)
+	plan, err := planWS(env, app, wsRequest{host: f.host, port: f.port, debug: f.debug, extra: extra})
 	if err != nil {
-		return usageError(cmd, err)
+		return err
+	}
+
+	watching := app.watching()
+	if f.noWatch {
+		watching = watchSet{include: nil, exclude: nil}
+	}
+
+	return runPart(cmd.Context(), env, app.root, watching, plan.part())
+}
+
+func configuredWS() wsRequest {
+	return wsRequest{host: "", port: 0, debug: false, extra: nil}
+}
+
+func planWS(env *Env, app loadedApp, req wsRequest) (wsPlan, error) {
+	options, err := req.options(app)
+	if err != nil {
+		return wsPlan{}, invalid(err)
 	}
 
 	server, reason, err := ws.Detect(app.project, app.cfg.WS, options)
 
 	switch {
 	case errors.Is(err, ws.ErrNotFound):
-		return &NotFoundError{Advice: Advice{}, Err: err}
+		return wsPlan{}, &NotFoundError{Advice: Advice{}, Err: err}
 	case errors.Is(err, ws.ErrNoDebug):
-		return usageError(cmd, fmt.Errorf("--%s: %w", debugFlag, err))
+		return wsPlan{}, invalid(fmt.Errorf("--%s: %w", debugFlag, err))
 	case err != nil:
-		return fmt.Errorf("choose the websocket server: %w", err)
+		return wsPlan{}, fmt.Errorf("choose the websocket server: %w", err)
 	}
 
-	err = checkPortFree(options.Host, options.Port)
-	if err != nil {
-		return err
-	}
-
-	include := app.include
-	if f.noWatch {
-		include = nil
-	}
-
-	env.Output().Statusf("serving websockets with %s on ws://%s, %s (%s)", server.Name, options.Address(),
-		changePhrase(serve.Restart), reason)
-
-	return superviseCommand(cmd.Context(), env, supervisedCommand{
-		name:     wsName,
-		argv:     slices.Concat(server.Argv, extra),
-		env:      server.Env,
-		watch:    include,
-		exclude:  app.cfg.Watch.Exclude,
-		onChange: nil,
-		grace:    defaultGrace,
-	})
+	return wsPlan{
+		server:  server,
+		reason:  reason,
+		options: options,
+		command: supervisedCommand{
+			name:     wsName,
+			spec:     childSpec(env, app.root, slices.Concat(server.Argv, req.extra), server.Env),
+			groups:   env.process.groups,
+			onChange: nil,
+			grace:    defaultGrace,
+		},
+	}, nil
 }
 
-func (f *wsFlags) options(app loadedApp) (ws.Options, error) {
-	port, err := ResolvePort(f.port, app.env, []string{serve.PortVar, ws.PortEnv}, ws.DefaultPort)
+func (r wsRequest) options(app loadedApp) (ws.Options, error) {
+	port, err := ResolvePort(r.port, app.env, []string{serve.PortVar, ws.PortEnv}, ws.DefaultPort)
 	if err != nil {
 		return ws.Options{}, err
 	}
 
 	return ws.Options{
 		PHP:   app.php,
-		Host:  cmp.Or(f.host, app.env(ws.HostEnv), defaultHost),
+		Host:  cmp.Or(r.host, app.env(ws.HostEnv), defaultHost),
 		Port:  port,
-		Debug: f.debug,
+		Debug: r.debug,
 	}, nil
+}
+
+func (p wsPlan) part() plannedPart {
+	return plannedPart{listens: []endpoint{{host: p.options.Host, port: p.options.Port}}, run: p.run}
+}
+
+func (p wsPlan) run(ctx context.Context, out Output, changes <-chan watch.Batch) error {
+	out.Statusf("serving websockets with %s on ws://%s, %s (%s)", p.server.Name, p.options.Address(),
+		changePhrase(serve.Restart), p.reason)
+
+	return p.command.run(ctx, out, changes)
 }

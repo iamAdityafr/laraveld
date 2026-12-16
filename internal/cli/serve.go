@@ -14,11 +14,12 @@ import (
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/serve"
+	"github.com/stubbedev/laraveld/internal/stack"
 	"github.com/stubbedev/laraveld/internal/watch"
 )
 
 const (
-	serveName    = "serve"
+	serveName    = stack.ServeName
 	serverFlag   = "server"
 	hostFlag     = "host"
 	portFlag     = "port"
@@ -30,18 +31,11 @@ const (
 
 var (
 	errExtraBeforeDash = errors.New("extra server arguments go after --")
-	errTooFewWorkers   = errors.New("workers must be at least 1")
 	errNotApplicable   = errors.New("does not apply")
 	errInvalidValue    = errors.New("invalid value")
 
-	servers = []devconfig.Server{
-		devconfig.ServerAuto, devconfig.ServerOctane, devconfig.ServerArtisan,
-		devconfig.ServerFrankenPHP, devconfig.ServerCommand,
-	}
-	onChanges = []devconfig.OnChange{
-		devconfig.OnChangeAuto, devconfig.OnChangeRestart, devconfig.OnChangeReload, devconfig.OnChangeNone,
-	}
 	externalServerFlags = []string{hostFlag, portFlag, workersFlag, noWatchFlag}
+	serveFlagPointers   = map[string]string{devconfig.PointerWorkers: workersFlag}
 )
 
 type serveFlags struct {
@@ -53,15 +47,19 @@ type serveFlags struct {
 	noWatch  bool
 }
 
-type serveRun struct {
-	cmd     *cobra.Command
-	env     *Env
-	root    string
+type serveRequest struct {
+	settings devconfig.Serve
+	source   string
+	host     string
+	port     int
+	extra    []string
+}
+
+type servePlan struct {
 	profile serve.Profile
 	reason  string
 	options serve.Options
-	include []string
-	exclude []string
+	command supervisedCommand
 }
 
 func newServeCmd(env *Env) *cobra.Command {
@@ -95,13 +93,13 @@ func (f *serveFlags) register(flags *pflag.FlagSet) {
 	f.server = defaults.Server
 	f.onChange = defaults.OnChange
 
-	flags.Var(&enumFlag[devconfig.Server]{value: &f.server, allowed: servers}, serverFlag,
+	flags.Var(&enumFlag[devconfig.Server]{value: &f.server, allowed: devconfig.Servers()}, serverFlag,
 		"the server to run; when unset, serve.server from "+devconfig.FileName)
 	flags.StringVar(&f.host, hostFlag, defaultHost, "the address to listen on")
 	flags.IntVar(&f.port, portFlag, 0, "the port to listen on; when unset, $"+serve.PortVar+", the server's .env key, else its default")
 	flags.IntVar(&f.workers, workersFlag, defaults.Workers,
 		"workers of an Octane server; when unset, serve.workers from "+devconfig.FileName)
-	flags.Var(&enumFlag[devconfig.OnChange]{value: &f.onChange, allowed: onChanges}, onChangeFlag,
+	flags.Var(&enumFlag[devconfig.OnChange]{value: &f.onChange, allowed: devconfig.OnChanges()}, onChangeFlag,
 		"the reaction to a code change; when unset, serve.on_change from "+devconfig.FileName)
 	flags.BoolVar(&f.noWatch, noWatchFlag, false, noWatchUsage)
 }
@@ -115,62 +113,112 @@ func extraServerArgs(cmd *cobra.Command, args []string) error {
 }
 
 func (f *serveFlags) run(cmd *cobra.Command, env *Env, extra []string) error {
-	run, err := f.resolve(cmd, env)
+	app, err := env.loadApp()
 	if err != nil {
 		return err
 	}
 
-	if !run.profile.Managed() {
-		return run.reloadOnChange(cmd.Flags(), extra)
+	plan, err := planServe(env, app, f.request(cmd.Flags(), app.cfg.Serve, extra))
+	if err != nil {
+		return flagError(cmd, err, serveFlagPointers)
 	}
 
-	return run.serve(cmd.Flags(), extra)
+	err = f.check(cmd, plan, extra)
+	if err != nil {
+		return err
+	}
+
+	watching := app.watching()
+	if f.noWatch {
+		watching = watchSet{include: nil, exclude: nil}
+	}
+
+	return runPart(cmd.Context(), env, app.root, watching, plan.part())
 }
 
-func (f *serveFlags) resolve(cmd *cobra.Command, env *Env) (serveRun, error) {
-	app, err := env.loadApp()
-	if err != nil {
-		return serveRun{}, err
+func (f *serveFlags) request(flags *pflag.FlagSet, file devconfig.Serve, extra []string) serveRequest {
+	settings := f.settings(flags, file)
+
+	return serveRequest{
+		settings: settings,
+		source:   serverSource(flags, settings.Server),
+		host:     f.host,
+		port:     f.port,
+		extra:    extra,
+	}
+}
+
+func (f *serveFlags) check(cmd *cobra.Command, plan servePlan, extra []string) error {
+	flags := cmd.Flags()
+
+	if plan.profile.Managed() {
+		if flags.Changed(workersFlag) && !plan.profile.Workers {
+			return usageError(cmd, fmt.Errorf("--%s %w to %s", workersFlag, errNotApplicable, plan.profile.Name))
+		}
+
+		return nil
 	}
 
-	settings := f.settings(cmd.Flags(), app.cfg.Serve)
-	if settings.Workers < 1 {
-		return serveRun{}, usageError(cmd, fmt.Errorf("%w, got %d", errTooFewWorkers, settings.Workers))
+	for _, name := range externalServerFlags {
+		if flags.Changed(name) {
+			return usageError(cmd, fmt.Errorf("--%s %w without serve.run", name, errNotApplicable))
+		}
 	}
 
-	profile, reason, err := serve.Detect(app.project, settings, exec.LookPath)
-	if err != nil {
-		return serveRun{}, fmt.Errorf("choose the server: %w", err)
+	if len(extra) > 0 {
+		return usageError(cmd, fmt.Errorf("extra server arguments %w without serve.run", errNotApplicable))
 	}
 
-	profile, err = profile.WithOnChange(settings.OnChange)
+	return nil
+}
+
+func configuredServe(cfg devconfig.Serve) serveRequest {
+	return serveRequest{settings: cfg, source: configSource(cfg.Server), host: defaultHost, port: 0, extra: nil}
+}
+
+func planServe(env *Env, app loadedApp, req serveRequest) (servePlan, error) {
+	err := req.settings.Validate()
 	if err != nil {
-		return serveRun{}, usageError(cmd, err)
+		return servePlan{}, err
+	}
+
+	profile, reason, err := serve.Detect(app.project, req.settings, exec.LookPath)
+	if err != nil {
+		return servePlan{}, fmt.Errorf("choose the server: %w", err)
+	}
+
+	profile, err = profile.WithOnChange(req.settings.OnChange)
+	if err != nil {
+		return servePlan{}, invalid(err)
 	}
 
 	port := 0
 	if profile.Managed() {
-		port, err = ResolvePort(f.port, app.env,
+		port, err = ResolvePort(req.port, app.env,
 			slices.Concat([]string{serve.PortVar}, profile.PortEnv), profile.DefaultPort)
 		if err != nil {
-			return serveRun{}, usageError(cmd, err)
+			return servePlan{}, invalid(err)
 		}
 	}
 
-	include := app.include
-	if f.noWatch {
-		include = nil
+	options := serve.Options{PHP: app.php, Host: req.host, Port: port, Workers: req.settings.Workers}
+
+	var argv []string
+	if profile.Managed() {
+		argv = slices.Concat(profile.Argv(options), req.extra)
 	}
 
-	return serveRun{
-		cmd:     cmd,
-		env:     env,
-		root:    app.root,
+	return servePlan{
 		profile: profile,
-		reason:  joinNonEmpty(serverSource(cmd.Flags(), settings.Server), reason),
-		options: serve.Options{PHP: app.php, Host: f.host, Port: port, Workers: settings.Workers},
-		include: include,
-		exclude: app.cfg.Watch.Exclude,
+		reason:  joinNonEmpty(req.source, reason),
+		options: options,
+		command: supervisedCommand{
+			name:     serveName,
+			spec:     childSpec(env, app.root, argv, profile.Env(options)),
+			groups:   env.process.groups,
+			onChange: nil,
+			grace:    defaultGrace,
+		},
 	}, nil
 }
 
@@ -191,14 +239,19 @@ func (f *serveFlags) settings(flags *pflag.FlagSet, file devconfig.Serve) devcon
 }
 
 func serverSource(flags *pflag.FlagSet, server devconfig.Server) string {
-	switch {
-	case flags.Changed(serverFlag):
+	if flags.Changed(serverFlag) {
 		return "--" + serverFlag + " " + string(server)
-	case server != devconfig.ServerAuto:
-		return "serve.server in " + devconfig.FileName
-	default:
+	}
+
+	return configSource(server)
+}
+
+func configSource(server devconfig.Server) string {
+	if server == devconfig.ServerAuto {
 		return ""
 	}
+
+	return "serve.server in " + devconfig.FileName
 }
 
 func phpCommand(getenv func(string) string, configured devconfig.Command) (devconfig.Command, error) {
@@ -215,74 +268,51 @@ func phpCommand(getenv func(string) string, configured devconfig.Command) (devco
 	return php, nil
 }
 
-func (r serveRun) serve(flags *pflag.FlagSet, extra []string) error {
-	if flags.Changed(workersFlag) && !r.profile.Workers {
-		return usageError(r.cmd, fmt.Errorf("--%s %w to %s", workersFlag, errNotApplicable, r.profile.Name))
+func (p servePlan) part() plannedPart {
+	if !p.profile.Managed() {
+		return plannedPart{listens: nil, run: p.reloadOnChange}
 	}
 
-	err := checkPortFree(r.options.Host, r.options.Port)
-	if err != nil {
-		return err
-	}
-
-	workers := ""
-	if r.profile.Workers {
-		workers = ", " + strconv.Itoa(r.options.Workers) + " workers"
-	}
-
-	out := r.env.Output()
-	out.Statusf("serving with %s on http://%s%s, %s (%s)", r.profile.Name, r.options.Address(), workers,
-		changePhrase(r.profile.OnChange(watch.Code)), r.reason)
-
-	return superviseCommand(r.cmd.Context(), r.env, supervisedCommand{
-		name:    serveName,
-		argv:    slices.Concat(r.profile.Argv(r.options), extra),
-		env:     r.profile.Env(r.options),
-		watch:   r.include,
-		exclude: r.exclude,
-		onChange: serve.OnChange(r.profile.OnChange, r.reloader(func(err error) {
-			out.Statusf("%s: reload failed, restarting instead: %v", serveName, err)
-		})),
-		grace: defaultGrace,
-	})
+	return plannedPart{listens: []endpoint{{host: p.options.Host, port: p.options.Port}}, run: p.serve}
 }
 
-func (r serveRun) reloadOnChange(flags *pflag.FlagSet, extra []string) error {
-	for _, name := range externalServerFlags {
-		if flags.Changed(name) {
-			return usageError(r.cmd, fmt.Errorf("--%s %w without serve.run", name, errNotApplicable))
-		}
+func (p servePlan) serve(ctx context.Context, out Output, changes <-chan watch.Batch) error {
+	workers := ""
+	if p.profile.Workers {
+		workers = ", " + strconv.Itoa(p.options.Workers) + " workers"
 	}
 
-	if len(extra) > 0 {
-		return usageError(r.cmd, fmt.Errorf("extra server arguments %w without serve.run", errNotApplicable))
-	}
+	out.Statusf("serving with %s on http://%s%s, %s (%s)", p.profile.Name, p.options.Address(), workers,
+		changePhrase(p.profile.OnChange(watch.Code)), p.reason)
 
-	ctx, cancel := context.WithCancel(r.cmd.Context())
-	defer cancel()
+	command := p.command
+	command.onChange = serve.OnChange(p.profile.OnChange, p.reloader(out, func(err error) {
+		out.Statusf("%s: reload failed, restarting instead: %v", serveName, err)
+	}))
 
-	changes, err := watchChanges(ctx, r.root, r.include, r.exclude)
-	if err != nil {
-		return err
-	}
+	return command.run(ctx, out, changes)
+}
 
-	out := r.env.Output()
-	out.Statusf("watching for changes, %s with %s (%s)", changePhrase(r.profile.OnChange(watch.Code)),
-		strings.Join(r.profile.Reload(r.options), " "), r.reason)
+func (p servePlan) reloadOnChange(ctx context.Context, out Output, changes <-chan watch.Batch) error {
+	out.Statusf("watching for changes, %s with %s (%s)", changePhrase(p.profile.OnChange(watch.Code)),
+		strings.Join(p.profile.Reload(p.options), " "), p.reason)
 
-	return serve.WatchReload(ctx, changes, r.profile.OnChange, r.reloader(func(err error) {
+	err := serve.WatchReload(ctx, changes, p.profile.OnChange, p.reloader(out, func(err error) {
 		out.Statusf("%s: reload failed: %v", serveName, err)
 	}))
+
+	return errors.Join(err, out.Event(stoppedEvent(serveName)))
 }
 
-func (r serveRun) reloader(failed func(error)) serve.Reloader {
+func (p servePlan) reloader(out Output, failed func(error)) serve.Reloader {
 	var argv []string
-	if r.profile.Reload != nil {
-		argv = r.profile.Reload(r.options)
+	if p.profile.Reload != nil {
+		argv = p.profile.Reload(p.options)
 	}
 
-	out := r.env.Output()
-	spec := childSpec(r.env, r.root, nil, r.profile.Env(r.options))
+	spec := p.command.spec
+	spec.Argv = nil
+	spec.Stdout = out.ChildStdout()
 	spec.Stderr = out.ChildStderr()
 
 	return serve.Reloader{

@@ -1,0 +1,251 @@
+package cli
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+
+	"github.com/stubbedev/laraveld/internal/devconfig"
+	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/stack"
+	"github.com/stubbedev/laraveld/internal/watch"
+)
+
+const (
+	upName     = "up"
+	onlyFlag   = "only"
+	exceptFlag = "except"
+	statusName = "status"
+)
+
+var (
+	errPortClash   = errors.New("both listen on port")
+	errUnknownKind = errors.New("unknown part kind")
+)
+
+type upFlags struct {
+	only   []string
+	except []string
+}
+
+func newUpCmd(env *Env) *cobra.Command {
+	var flags upFlags
+
+	cmd := new(cobra.Command)
+	cmd.Use = upName + " [--" + onlyFlag + " name,...] [--" + exceptFlag + " name,...]"
+	cmd.Short = "Run the whole stack in one foreground command"
+	cmd.Long = "Run every part of the app's local stack at once, each as its own command would: " + serveName +
+		"; " + queueName + ":<group> per queue group unless the queue connection is sync; " + wsName +
+		" when the app has a websocket server; each of processes in " + devconfig.FileName + "; and " +
+		stack.ViteName + ", the package.json dev script with the package manager of the lockfile, unless " +
+		"processes." + stack.ViteName + " replaces it.\n\n" +
+		"--" + onlyFlag + " and --" + exceptFlag + " take part names; " + queueName + " selects every group. " +
+		"Every port is resolved before anything starts, and two parts on one port is an error. " +
+		"A part that gives up stays down until the next change while the others run.\n" +
+		"Output is prefixed with the part's name; with --json, lifecycle events are JSON lines on stdout and " +
+		"the parts' output goes to stderr.\nSIGINT or SIGTERM stops every part and exits 0; a second one " +
+		"kills what is left and exits 130. One " + upName + " runs per app; a second exits 1."
+	cmd.Example = "  " + programName + " " + upName + "\n" +
+		"  " + programName + " " + upName + " --" + exceptFlag + " " + stack.ViteName + "\n" +
+		"  " + programName + " " + upName + " --" + onlyFlag + " " + serveName + "," + queueName
+	cmd.Args = noArgs
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error { return flags.run(cmd.Context(), env) }
+
+	flags.register(cmd.Flags())
+
+	return cmd
+}
+
+func (f *upFlags) register(flags *pflag.FlagSet) {
+	flags.StringSliceVar(&f.only, onlyFlag, nil, "run only these parts")
+	flags.StringSliceVar(&f.except, exceptFlag, nil, "run every part but these")
+}
+
+func (f *upFlags) run(ctx context.Context, env *Env) error {
+	app, err := env.loadApp()
+	if err != nil {
+		return err
+	}
+
+	lock, err := lockStack(env, app.root)
+	if err != nil {
+		return err
+	}
+
+	return errors.Join(f.runLocked(ctx, env, app), lock.Release())
+}
+
+func (f *upFlags) runLocked(ctx context.Context, env *Env, app loadedApp) error {
+	parts, err := stack.Plan(app.project, app.cfg, f.only, f.except)
+	if errors.Is(err, stack.ErrUnknownPart) {
+		return &NotFoundError{Advice: Advice{}, Err: err}
+	}
+
+	if err != nil {
+		return fmt.Errorf("plan the stack: %w", err)
+	}
+
+	planned, err := planParts(env, app, parts)
+	if err != nil {
+		return err
+	}
+
+	err = checkListeners(parts, planned)
+	if err != nil {
+		return err
+	}
+
+	return runStack(ctx, env, app, parts, planned)
+}
+
+func lockStack(env *Env, root string) (*runtime.Lock, error) {
+	home, err := runtime.StateHome(env.process.getenv)
+	if err != nil {
+		return nil, err
+	}
+
+	dir, err := runtime.Dir(home, root)
+	if err != nil {
+		return nil, err
+	}
+
+	lock, err := runtime.Acquire(dir, os.Getpid())
+	if errors.Is(err, runtime.ErrLocked) {
+		return nil, &ConflictError{
+			Advice: Advice{Alternatives: nil, Hints: []string{"run `" + programName + " " + statusName + "` to see it"}},
+			Err:    fmt.Errorf("the stack of %s: %w", root, err),
+		}
+	}
+
+	return lock, err
+}
+
+func planParts(env *Env, app loadedApp, parts []stack.Part) ([]plannedPart, error) {
+	planned := make([]plannedPart, len(parts))
+
+	for i, part := range parts {
+		plan, err := planPart(env, app, part)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", part.Name, err)
+		}
+
+		planned[i] = plan
+	}
+
+	return planned, nil
+}
+
+func planPart(env *Env, app loadedApp, part stack.Part) (plannedPart, error) {
+	switch part.Kind {
+	case stack.Serve:
+		plan, err := planServe(env, app, configuredServe(app.cfg.Serve))
+		if err != nil {
+			return plannedPart{}, err
+		}
+
+		return plan.part(), nil
+	case stack.Queue:
+		groups, err := selectGroups([]string{part.Group}, app.cfg.Queue)
+		if err != nil {
+			return plannedPart{}, err
+		}
+
+		plan, err := planQueue(env, app, queueRequest{connection: "", groups: groups, grace: queueGrace})
+		if err != nil {
+			return plannedPart{}, err
+		}
+
+		return plan.part(), nil
+	case stack.WS:
+		plan, err := planWS(env, app, configuredWS())
+		if err != nil {
+			return plannedPart{}, err
+		}
+
+		return plan.part(), nil
+	case stack.Process:
+		return processCommand(env, app.root, part.Name, part.Process).part(), nil
+	}
+
+	return plannedPart{}, fmt.Errorf("%w %d", errUnknownKind, part.Kind)
+}
+
+func checkListeners(parts []stack.Part, planned []plannedPart) error {
+	owners := map[int]string{}
+
+	for i, part := range planned {
+		for _, address := range part.listens {
+			if owner, taken := owners[address.port]; taken {
+				return &ConflictError{
+					Advice: Advice{},
+					Err:    fmt.Errorf("%s and %s %w %d", owner, parts[i].Name, errPortClash, address.port),
+				}
+			}
+
+			owners[address.port] = parts[i].Name
+
+			err := checkPortFree(address.host, address.port)
+			if err != nil {
+				return fmt.Errorf("%s: %w", parts[i].Name, err)
+			}
+		}
+	}
+
+	return nil
+}
+
+func runStack(ctx context.Context, env *Env, app loadedApp, parts []stack.Part, planned []plannedPart) error {
+	names := stack.Names(parts)
+	outputs := env.Output().forStack(names)
+	lifecycle := outputs.lifecycle
+
+	units := make([]stack.Unit, len(parts))
+	for i, part := range parts {
+		out := outputs.part(part.Name)
+		run := planned[i].run
+		units[i] = stack.Unit{
+			Part: part,
+			Run:  func(ctx context.Context, changes <-chan watch.Batch) error { return run(ctx, out, changes) },
+		}
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var changes <-chan watch.Batch
+
+	if slices.ContainsFunc(parts, func(part stack.Part) bool { return part.Watch }) {
+		var err error
+
+		changes, err = app.watching().start(ctx, app.root)
+		if err != nil {
+			return errors.Join(err, outputs.close())
+		}
+	}
+
+	lifecycle.Statusf("running %s", strings.Join(names, ", "))
+
+	var (
+		mu       sync.Mutex
+		eventErr error
+	)
+
+	runErr := stack.Run(ctx, units, changes, func(event stack.Event) {
+		err := lifecycle.Event(event)
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		eventErr = cmp.Or(eventErr, err)
+	})
+
+	return errors.Join(runErr, eventErr, outputs.close())
+}

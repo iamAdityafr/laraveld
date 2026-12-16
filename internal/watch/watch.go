@@ -172,7 +172,7 @@ func (w *watcher) run(ctx context.Context) {
 
 	err = errors.Join(err, w.fs.Close())
 	if err != nil {
-		w.deliver(Batch{Paths: paths, At: time.Now(), Err: err})
+		deliver(w.out, Batch{Paths: paths, At: time.Now(), Err: err})
 	}
 }
 
@@ -220,7 +220,7 @@ func (w *watcher) watchEvents(ctx context.Context) ([]string, error) {
 
 			return pendingPaths(), watchError("read events for", w.root, err)
 		case at := <-fire:
-			w.deliver(Batch{Paths: pendingPaths(), At: at, Err: nil})
+			deliver(w.out, Batch{Paths: pendingPaths(), At: at, Err: nil})
 			clear(pending)
 
 			timer, fire = nil, nil
@@ -228,20 +228,20 @@ func (w *watcher) watchEvents(ctx context.Context) ([]string, error) {
 	}
 }
 
-func (w *watcher) deliver(b Batch) {
+func deliver(out chan Batch, b Batch) {
 	select {
-	case w.out <- b:
+	case out <- b:
 		return
 	default:
 	}
 
 	select {
-	case prev := <-w.out:
+	case prev := <-out:
 		b = prev.merge(b)
 	default:
 	}
 
-	w.out <- b
+	out <- b
 }
 
 func (w *watcher) handle(ev fsnotify.Event) ([]string, error) {

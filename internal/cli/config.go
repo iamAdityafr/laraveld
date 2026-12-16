@@ -5,15 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os/exec"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
-	"github.com/stubbedev/laraveld/internal/serve"
-	"github.com/stubbedev/laraveld/internal/ws"
 )
 
 const (
@@ -43,6 +40,7 @@ type detectedServe struct {
 	detection
 
 	Server string `json:"server"`
+	Port   int    `json:"port,omitzero"`
 }
 
 type detectedWS struct {
@@ -50,6 +48,7 @@ type detectedWS struct {
 	detection
 
 	Server string `json:"server,omitzero"`
+	Port   int    `json:"port,omitzero"`
 }
 
 type detection struct {
@@ -94,7 +93,7 @@ func (f *configFlags) run(cmd *cobra.Command, env *Env) error {
 	case f.check:
 		return checkConfig(env)
 	default:
-		return printConfig(cmd, env)
+		return printConfig(env)
 	}
 }
 
@@ -129,7 +128,7 @@ func checkConfig(env *Env) error {
 	return nil
 }
 
-func printConfig(cmd *cobra.Command, env *Env) error {
+func printConfig(env *Env) error {
 	app, err := env.loadApp()
 	if err != nil {
 		return err
@@ -137,8 +136,8 @@ func printConfig(cmd *cobra.Command, env *Env) error {
 
 	effective := effectiveConfig{
 		Config: app.cfg,
-		Serve:  detectServe(cmd.Flags(), app),
-		WS:     detectWS(app),
+		Serve:  detectServe(env, app),
+		WS:     detectWS(env, app),
 		Files:  append([]string{}, app.files...),
 	}
 
@@ -150,44 +149,26 @@ func printConfig(cmd *cobra.Command, env *Env) error {
 	return env.Output().Result(effective, func(w io.Writer) { _, _ = fmt.Fprintf(w, "%s\n", indented) })
 }
 
-func detectServe(flags *pflag.FlagSet, app loadedApp) detectedServe {
-	server, from, err := serveServer(flags, app)
+func detectServe(env *Env, app loadedApp) detectedServe {
+	plan, err := planServe(env, app, configuredServe(app.cfg.Serve))
 
-	return detectedServe{Serve: app.cfg.Serve, detection: newDetection(from, err), Server: server}
+	return detectedServe{
+		Serve:     app.cfg.Serve,
+		detection: newDetection(plan.reason, err),
+		Server:    plan.profile.Name,
+		Port:      plan.options.Port,
+	}
 }
 
-func serveServer(flags *pflag.FlagSet, app loadedApp) (name, from string, err error) {
-	profile, reason, err := serve.Detect(app.project, app.cfg.Serve, exec.LookPath)
-	if err != nil {
-		return "", "", err
+func detectWS(env *Env, app loadedApp) detectedWS {
+	plan, err := planWS(env, app, configuredWS())
+
+	return detectedWS{
+		WS:        app.cfg.WS,
+		detection: newDetection(plan.reason, err),
+		Server:    plan.server.Name,
+		Port:      plan.options.Port,
 	}
-
-	_, err = profile.WithOnChange(app.cfg.Serve.OnChange)
-	if err != nil {
-		return "", "", err
-	}
-
-	return profile.Name, joinNonEmpty(serverSource(flags, app.cfg.Serve.Server), reason), nil
-}
-
-func detectWS(app loadedApp) detectedWS {
-	server, from, err := wsServer(app)
-
-	return detectedWS{WS: app.cfg.WS, detection: newDetection(from, err), Server: server}
-}
-
-func wsServer(app loadedApp) (name, from string, err error) {
-	options, err := new(wsFlags).options(app)
-	if err != nil {
-		return "", "", err
-	}
-
-	server, reason, err := ws.Detect(app.project, app.cfg.WS, options)
-	if err != nil {
-		return "", "", err
-	}
-
-	return server.Name, reason, nil
 }
 
 func newDetection(from string, err error) detection {

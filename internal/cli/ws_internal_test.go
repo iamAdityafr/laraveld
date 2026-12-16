@@ -62,13 +62,13 @@ func TestWSRestartsReverbOnChangeAndStopsItsGroup(t *testing.T) {
 func TestWSHostAndPortPrecedence(t *testing.T) {
 	t.Parallel()
 
-	unset := wsFlags{host: "", port: 0, debug: false, noWatch: false}
+	unset := configuredWS()
 	reverbEnv := map[string]string{ws.HostEnv: "0.0.0.0", ws.PortEnv: "6001"}
 	withPort := map[string]string{ws.HostEnv: "0.0.0.0", ws.PortEnv: "6001", serve.PortVar: "7000"}
 
 	cases := []struct {
 		name     string
-		flags    wsFlags
+		request  wsRequest
 		env      map[string]string
 		wantHost string
 		wantPort int
@@ -76,7 +76,7 @@ func TestWSHostAndPortPrecedence(t *testing.T) {
 		{"defaults", unset, nil, defaultHost, ws.DefaultPort},
 		{"reverb keys", unset, reverbEnv, "0.0.0.0", 6001},
 		{"$PORT over the reverb port", unset, withPort, "0.0.0.0", 7000},
-		{"flags over everything", wsFlags{host: "::1", port: 9000, debug: false, noWatch: false}, withPort, "::1", 9000},
+		{"flags over everything", wsRequest{host: "::1", port: 9000, debug: false, extra: nil}, withPort, "::1", 9000},
 	}
 
 	for _, c := range cases {
@@ -90,7 +90,7 @@ func TestWSHostAndPortPrecedence(t *testing.T) {
 			env:     func(key string) string { return c.env[key] },
 		}
 
-		got, err := c.flags.options(app)
+		got, err := c.request.options(app)
 		if err != nil {
 			t.Errorf("%s: %v", c.name, err)
 
