@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/pflag"
 
+	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
 )
 
@@ -89,6 +90,43 @@ func (e *Env) Root() (string, error) {
 	}
 
 	return root, nil
+}
+
+type loadedApp struct {
+	root    string
+	cfg     devconfig.Config
+	php     devconfig.Command
+	project *laravel.Project
+	include []string
+	env     func(string) string
+}
+
+func (e *Env) loadApp() (loadedApp, error) {
+	root, err := e.Root()
+	if err != nil {
+		return loadedApp{}, err
+	}
+
+	cfg, _, err := devconfig.Load(root, e.envName)
+	if err != nil {
+		return loadedApp{}, fmt.Errorf("load %s: %w", devconfig.FileName, err)
+	}
+
+	php, err := phpCommand(e.process.getenv, cfg.PHP)
+	if err != nil {
+		return loadedApp{}, err
+	}
+
+	project := laravel.New(root, laravel.Options{EnvName: e.envName, PHPBin: "", Cache: nil})
+
+	return loadedApp{
+		root:    root,
+		cfg:     cfg,
+		php:     php,
+		project: project,
+		include: withEnvOverlay(cfg.Watch.Include, e.envName),
+		env:     appEnv(e.process.getenv, project),
+	}, nil
 }
 
 // Output is where the command writes, as the global flags and the process's

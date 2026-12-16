@@ -27,7 +27,7 @@ const (
 	octaneConfig   = "<?php\n\nreturn ['server' => env('OCTANE_SERVER', 'roadrunner')];\n"
 	fakePHP        = `#!/bin/sh
 case "$2" in
-octane:start | serve) echo "` + fakeStarted + ` $*" >> "$` + fakeLogEnv + `"; exec sleep 300 ;;
+octane:start | serve | reverb:start) echo "` + fakeStarted + ` $*" >> "$` + fakeLogEnv + `"; exec sleep 300 ;;
 octane:reload) echo "` + fakeReloaded + ` $*" >> "$` + fakeLogEnv + `"; exit "${` + fakeReloadEnv + `:-0}" ;;
 esac
 exit 64
@@ -43,11 +43,19 @@ type fakeApp struct {
 func newFakeApp(t *testing.T, octaneServer string) fakeApp {
 	t.Helper()
 
+	app := newFakePHPApp(t, octaneLockJSON)
+	testfs.Mkdir(t, filepath.Join(app.root, "config"))
+	app.touch(t, filepath.Join("config", "octane.php"), octaneConfig)
+	app.touch(t, laravel.DotEnv, "OCTANE_SERVER="+octaneServer+"\n")
+
+	return app
+}
+
+func newFakePHPApp(t *testing.T, composerLock string) fakeApp {
+	t.Helper()
+
 	root, _ := laravelApp(t)
-	testfs.Write(t, filepath.Join(root, "composer.lock"), octaneLockJSON)
-	testfs.Mkdir(t, filepath.Join(root, "config"))
-	testfs.Write(t, filepath.Join(root, "config", "octane.php"), octaneConfig)
-	testfs.Write(t, filepath.Join(root, laravel.DotEnv), "OCTANE_SERVER="+octaneServer+"\n")
+	testfs.Write(t, filepath.Join(root, "composer.lock"), composerLock)
 
 	bin := t.TempDir()
 	php := filepath.Join(bin, "php")
@@ -124,6 +132,7 @@ func (a fakeApp) touch(t *testing.T, rel, content string) {
 type eventLine struct {
 	Event supervise.Kind   `json:"event"`
 	Name  string           `json:"name"`
+	PID   int              `json:"pid"`
 	Paths []string         `json:"paths"`
 	Why   supervise.Reason `json:"reason"`
 }
@@ -143,21 +152,26 @@ func nextEvent(t *testing.T, live *liveRun) eventLine {
 	return event
 }
 
-func requireRestartFor(t *testing.T, live *liveRun, path string) {
+func requireRestartFor(t *testing.T, live *liveRun, path string) eventLine {
 	t.Helper()
 
 	event := nextEvent(t, live)
 	if event.Event != supervise.Restarted || event.Why != supervise.ReasonChange || !slices.Equal(event.Paths, []string{path}) {
 		t.Fatalf("event %+v, want a restart for %s; stderr: %s", event, path, live.stderr)
 	}
+
+	return event
 }
 
-func requireStarted(t *testing.T, live *liveRun) {
+func requireStarted(t *testing.T, live *liveRun, name string) eventLine {
 	t.Helper()
 
-	if event := nextEvent(t, live); event.Event != supervise.Started || event.Name != serveName {
-		t.Fatalf("first event %+v, want %s started; stderr: %s", event, serveName, live.stderr)
+	event := nextEvent(t, live)
+	if event.Event != supervise.Started || event.Name != name {
+		t.Fatalf("first event %+v, want %s started; stderr: %s", event, name, live.stderr)
 	}
+
+	return event
 }
 
 func TestServeSwooleReloadsCodeAndRestartsOnEnv(t *testing.T) {
@@ -165,7 +179,7 @@ func TestServeSwooleReloadsCodeAndRestartsOnEnv(t *testing.T) {
 
 	app := newFakeApp(t, "swoole")
 	live, port := app.start(t)
-	requireStarted(t, live)
+	requireStarted(t, live, serveName)
 
 	address := defaultHost + ":" + strconv.Itoa(port)
 	status := statusPrefix + "serving with octane (swoole) on http://" + address +
@@ -207,7 +221,7 @@ func TestServeOctaneFrankenPHPRestartsOnCodeAndEnv(t *testing.T) {
 
 	app := newFakeApp(t, "frankenphp")
 	live, _ := app.start(t)
-	requireStarted(t, live)
+	requireStarted(t, live, serveName)
 
 	app.touch(t, changedPath, "<?php\n")
 	requireRestartFor(t, live, changedPath)
@@ -230,7 +244,7 @@ func TestServeFailedReloadFallsBackToRestart(t *testing.T) {
 	app := newFakeApp(t, "swoole")
 	app.environ[fakeReloadEnv] = "1"
 	live, _ := app.start(t)
-	requireStarted(t, live)
+	requireStarted(t, live, serveName)
 
 	app.touch(t, changedPath, "<?php\n")
 	requireRestartFor(t, live, changedPath)
@@ -253,7 +267,7 @@ func TestServeOnChangeRestartOverridesReload(t *testing.T) {
 
 	app := newFakeApp(t, "swoole")
 	live, _ := app.start(t, "--"+onChangeFlag, string(devconfig.OnChangeRestart))
-	requireStarted(t, live)
+	requireStarted(t, live, serveName)
 
 	app.touch(t, changedPath, "<?php\n")
 	requireRestartFor(t, live, changedPath)

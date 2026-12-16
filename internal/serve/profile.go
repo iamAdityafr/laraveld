@@ -51,7 +51,6 @@ const (
 	frankenPHPBin   = "frankenphp"
 	caddyfile       = "Caddyfile"
 	publicDir       = "public"
-	artisanFile     = "artisan"
 	runKey          = "serve.run"
 	reloadKey       = "serve.reload"
 )
@@ -131,15 +130,15 @@ func Octane(server OctaneServer) Profile {
 	return Profile{
 		Name: "octane (" + string(server) + ")",
 		Argv: func(o Options) []string {
-			return artisan(o, "octane:start", serverFlag, "--host="+o.Host, "--port="+strconv.Itoa(o.Port),
-				"--workers="+strconv.Itoa(o.Workers))
+			return laravel.ArtisanCommand(o.PHP, "octane:start", serverFlag, "--host="+o.Host,
+				"--port="+strconv.Itoa(o.Port), "--workers="+strconv.Itoa(o.Workers))
 		},
 		Env:         noEnv,
 		PortEnv:     []string{octanePortEnv},
 		DefaultPort: defaultPort,
 		Workers:     true,
 		OnChange:    codeOr(codeReaction, Restart),
-		Reload:      func(o Options) []string { return artisan(o, "octane:reload", serverFlag) },
+		Reload:      func(o Options) []string { return laravel.ArtisanCommand(o.PHP, "octane:reload", serverFlag) },
 	}
 }
 
@@ -167,7 +166,7 @@ func Artisan() Profile {
 	return Profile{
 		Name: string(devconfig.ServerArtisan),
 		Argv: func(o Options) []string {
-			return artisan(o, "serve", "--host="+o.Host, "--port="+strconv.Itoa(o.Port))
+			return laravel.ArtisanCommand(o.PHP, "serve", "--host="+o.Host, "--port="+strconv.Itoa(o.Port))
 		},
 		Env:         noEnv,
 		PortEnv:     []string{serverPortEnv},
@@ -186,7 +185,7 @@ func Command(run, reload devconfig.Command) Profile {
 	return Profile{
 		Name:        string(devconfig.ServerCommand),
 		Argv:        func(o Options) []string { return run.Expand(o.Host, o.Port) },
-		Env:         func(o Options) []string { return []string{PortVar + "=" + strconv.Itoa(o.Port)} },
+		Env:         func(o Options) []string { return CommandEnv(o.Port) },
 		PortEnv:     nil,
 		DefaultPort: defaultPort,
 		Workers:     false,
@@ -194,6 +193,10 @@ func Command(run, reload devconfig.Command) Profile {
 		Reload:      fixedReload(reload),
 	}
 }
+
+// CommandEnv is the environment a custom server command listening on port
+// gets on top of the caller's.
+func CommandEnv(port int) []string { return []string{PortVar + "=" + strconv.Itoa(port)} }
 
 // ExternalReload is a server serve does not run, such as php-fpm behind nginx:
 // serve only runs reload on every change.
@@ -367,10 +370,6 @@ func octaneServer(project *laravel.Project) (OctaneServer, string, error) {
 	}
 
 	return server, reason, nil
-}
-
-func artisan(o Options, args ...string) []string {
-	return slices.Concat(o.PHP, []string{artisanFile}, args)
 }
 
 func codeOr(code, other Reaction) func(watch.Kind) Reaction {

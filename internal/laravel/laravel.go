@@ -30,6 +30,12 @@ func EnvOverlay(envName string) string { return DotEnv + "." + envName }
 // artisanFile is the entrypoint whose presence marks a Laravel app root.
 const artisanFile = "artisan"
 
+// ArtisanCommand is the argv that runs artisan with args under php, relative
+// to the app root.
+func ArtisanCommand(php []string, args ...string) []string {
+	return slices.Concat(php, []string{artisanFile}, args)
+}
+
 // Options configures a Project.
 type Options struct {
 	// EnvName selects the environment that resolves env and config: empty is

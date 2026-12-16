@@ -13,7 +13,6 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
-	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/serve"
 	"github.com/stubbedev/laraveld/internal/watch"
 )
@@ -129,29 +128,17 @@ func (f *serveFlags) run(cmd *cobra.Command, env *Env, extra []string) error {
 }
 
 func (f *serveFlags) resolve(cmd *cobra.Command, env *Env) (serveRun, error) {
-	root, err := env.Root()
+	app, err := env.loadApp()
 	if err != nil {
 		return serveRun{}, err
 	}
 
-	cfg, _, err := devconfig.Load(root, env.EnvName())
-	if err != nil {
-		return serveRun{}, fmt.Errorf("load %s: %w", devconfig.FileName, err)
-	}
-
-	settings := f.settings(cmd.Flags(), cfg.Serve)
+	settings := f.settings(cmd.Flags(), app.cfg.Serve)
 	if settings.Workers < 1 {
 		return serveRun{}, usageError(cmd, fmt.Errorf("%w, got %d", errTooFewWorkers, settings.Workers))
 	}
 
-	php, err := phpCommand(env.process.getenv, cfg.PHP)
-	if err != nil {
-		return serveRun{}, err
-	}
-
-	project := laravel.New(root, laravel.Options{EnvName: env.EnvName(), PHPBin: "", Cache: nil})
-
-	profile, reason, err := serve.Detect(project, settings, exec.LookPath)
+	profile, reason, err := serve.Detect(app.project, settings, exec.LookPath)
 	if err != nil {
 		return serveRun{}, fmt.Errorf("choose the server: %w", err)
 	}
@@ -163,14 +150,14 @@ func (f *serveFlags) resolve(cmd *cobra.Command, env *Env) (serveRun, error) {
 
 	port := 0
 	if profile.Managed() {
-		port, err = ResolvePort(f.port, appEnv(env.process.getenv, project),
+		port, err = ResolvePort(f.port, app.env,
 			slices.Concat([]string{serve.PortVar}, profile.PortEnv), profile.DefaultPort)
 		if err != nil {
 			return serveRun{}, usageError(cmd, err)
 		}
 	}
 
-	include := withEnvOverlay(cfg.Watch.Include, env.EnvName())
+	include := app.include
 	if f.noWatch {
 		include = nil
 	}
@@ -178,12 +165,12 @@ func (f *serveFlags) resolve(cmd *cobra.Command, env *Env) (serveRun, error) {
 	return serveRun{
 		cmd:     cmd,
 		env:     env,
-		root:    root,
+		root:    app.root,
 		profile: profile,
 		reason:  joinNonEmpty(serverSource(cmd.Flags(), settings.Server), reason),
-		options: serve.Options{PHP: php, Host: f.host, Port: port, Workers: settings.Workers},
+		options: serve.Options{PHP: app.php, Host: f.host, Port: port, Workers: settings.Workers},
 		include: include,
-		exclude: cfg.Watch.Exclude,
+		exclude: app.cfg.Watch.Exclude,
 	}, nil
 }
 
