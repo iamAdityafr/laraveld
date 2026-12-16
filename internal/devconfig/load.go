@@ -14,13 +14,15 @@ import (
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
+
+	"github.com/stubbedev/laraveld/version"
 )
 
 const (
 	// FileName is the project's committed configuration file.
 	FileName = fileStem + fileExt
 
-	fileStem = "laraveld"
+	fileStem = version.Name
 	fileExt  = ".json"
 	localEnv = "local"
 )
@@ -30,8 +32,6 @@ var (
 	ErrInvalidEnv = errors.New("environment name must not contain a path separator")
 
 	errUnknownKey = errors.New("unknown key")
-
-	pointerEscaper = strings.NewReplacer("~", "~0", "/", "~1")
 )
 
 // Error is a configuration file that is not valid laraveld.json.
@@ -95,6 +95,7 @@ func Load(root, envName string) (Config, []string, error) {
 		}
 
 		merged = merge(merged, doc)
+
 		read = append(read, path)
 
 		cfg, err = decode(merged)
@@ -115,11 +116,9 @@ func validateGroups(groups map[string]Group, file string) error {
 	for _, name := range slices.Sorted(maps.Keys(groups)) {
 		err := groups[name].Validate()
 
-		var groupErr *Error
-		if errors.As(err, &groupErr) {
-			pointer := groupsPointer + "/" + pointerEscaper.Replace(name) + groupErr.Pointer
-
-			return &Error{File: file, Pointer: pointer, Err: groupErr.Err}
+		groupErr, invalid := errors.AsType[*Error](err)
+		if invalid {
+			return &Error{File: file, Pointer: pointerChild(groupsPointer, name) + groupErr.Pointer, Err: groupErr.Err}
 		}
 
 		if err != nil {
@@ -181,8 +180,8 @@ func readFile(schema *compiledSchema, path string) (any, error) {
 }
 
 func syntaxError(raw []byte, err error) error {
-	var syntax *json.SyntaxError
-	if !errors.As(err, &syntax) {
+	syntax, ok := errors.AsType[*json.SyntaxError](err)
+	if !ok {
 		return err
 	}
 
@@ -259,21 +258,21 @@ func (v validation) check(schema *jsonschema.Schema, value any, pointer string) 
 }
 
 func (v validation) checkFormat(schema *jsonschema.Schema, value any) error {
-	s, isString := value.(string)
+	text, isString := value.(string)
 	format, hasFormat := v.formats[schema.Format]
 
 	if !isString || !hasFormat {
 		return nil
 	}
 
-	return format(s)
+	return format(text)
 }
 
 func (v validation) checkChildren(schema *jsonschema.Schema, value any, pointer string) error {
 	switch typed := value.(type) {
 	case map[string]any:
 		for _, key := range slices.Sorted(maps.Keys(typed)) {
-			child := pointer + "/" + pointerEscaper.Replace(key)
+			child := pointerChild(pointer, key)
 
 			property, err := propertySchema(schema, key)
 			if err != nil {
@@ -286,19 +285,25 @@ func (v validation) checkChildren(schema *jsonschema.Schema, value any, pointer 
 			}
 		}
 	case []any:
-		for i, item := range typed {
-			err := v.check(schema.Items, item, pointer+"/"+strconv.Itoa(i))
+		for index, item := range typed {
+			err := v.check(schema.Items, item, pointerChild(pointer, strconv.Itoa(index)))
 			if err != nil {
 				return err
 			}
 		}
+	default:
 	}
 
 	return nil
 }
 
+func pointerChild(parent, token string) string {
+	return parent + "/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(token)
+}
+
 func propertySchema(schema *jsonschema.Schema, key string) (*jsonschema.Schema, error) {
-	if property, ok := schema.Properties[key]; ok {
+	property, ok := schema.Properties[key]
+	if ok {
 		return property, nil
 	}
 

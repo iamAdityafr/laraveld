@@ -4,7 +4,6 @@
 package stack
 
 import (
-	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
+	"github.com/stubbedev/laraveld/internal/queue"
 	"github.com/stubbedev/laraveld/internal/ws"
 )
 
@@ -26,19 +26,9 @@ const (
 	WSName    = "ws"
 	ViteName  = "vite"
 
-	// DefaultQueueGroup is the one queue group of an app that configures
-	// none.
-	DefaultQueueGroup = "default"
-	// QueueDefaultKey is the config key of the app's default queue
-	// connection.
-	QueueDefaultKey = "queue.default"
-
-	nameSeparator       = ":"
-	queueConnectionsKey = "queue.connections."
-	driverKey           = "driver"
-	syncDriver          = "sync"
-	packageJSON         = "package.json"
-	devScript           = "dev"
+	nameSeparator = ":"
+	packageJSON   = "package.json"
+	devScript     = "dev"
 )
 
 var (
@@ -57,8 +47,8 @@ const (
 	Serve Kind = iota
 	// Queue is one autoscaled queue group.
 	Queue
-	// WS is the websocket server.
-	WS
+	// WebSocket is the websocket server.
+	WebSocket
 	// Process is a command of the processes in laraveld.json, or the asset
 	// dev server.
 	Process
@@ -84,29 +74,13 @@ type Part struct {
 // processes.vite replaces it. only keeps the parts it names, except drops
 // them; a name also selects the parts named <name>:<anything>, so queue
 // selects every group. A name that selects nothing wraps ErrUnknownPart.
-func Plan(p *laravel.Project, cfg devconfig.Config, only, except []string) ([]Part, error) {
-	parts, err := detect(p, cfg)
+func Plan(project *laravel.Project, cfg devconfig.Config, only, except []string) ([]Part, error) {
+	parts, err := detect(project, cfg)
 	if err != nil {
 		return nil, err
 	}
 
 	return selectParts(parts, only, except)
-}
-
-// QueueConnection is the app's queue connection: queue.connection of
-// laraveld.json, else the app's queue.default.
-func QueueConnection(p *laravel.Project, cfg devconfig.Queue) string {
-	return cmp.Or(cfg.Connection, p.ConfigString(QueueDefaultKey, ""))
-}
-
-// QueueGroups names every configured queue group in order, or the one
-// DefaultQueueGroup when none is configured.
-func QueueGroups(cfg devconfig.Queue) []string {
-	if len(cfg.Groups) == 0 {
-		return []string{DefaultQueueGroup}
-	}
-
-	return slices.Sorted(maps.Keys(cfg.Groups))
 }
 
 // QueuePartName is the name of the part running group.
@@ -119,34 +93,24 @@ func IsQueuePart(name string) bool {
 	return strings.HasPrefix(name, QueueName+nameSeparator)
 }
 
-// QueueGroup is the queue group called name: the configured one, or
-// devconfig.DefaultGroup as DefaultQueueGroup when none is configured.
-func QueueGroup(cfg devconfig.Queue, name string) (devconfig.Group, error) {
-	if len(cfg.Groups) == 0 && name == DefaultQueueGroup {
-		return devconfig.DefaultGroup(), nil
-	}
-
-	return cfg.Group(name)
-}
-
-func detect(p *laravel.Project, cfg devconfig.Config) ([]Part, error) {
+func detect(project *laravel.Project, cfg devconfig.Config) ([]Part, error) {
 	parts := []Part{builtIn(ServeName, Serve)}
 
-	if queued(p, cfg.Queue) {
-		for _, group := range QueueGroups(cfg.Queue) {
+	if queue.Queued(project, queue.ConnectionName(project, cfg.Queue.Connection)) {
+		for _, group := range cfg.Queue.GroupNames() {
 			part := builtIn(QueuePartName(group), Queue)
 			part.Group = group
 			parts = append(parts, part)
 		}
 	}
 
-	hasWS, err := websockets(p, cfg.WS)
+	hasWS, err := websockets(project, cfg.WS)
 	if err != nil {
 		return nil, err
 	}
 
 	if hasWS {
-		parts = append(parts, builtIn(WSName, WS))
+		parts = append(parts, builtIn(WSName, WebSocket))
 	}
 
 	builtIns := len(parts)
@@ -163,7 +127,7 @@ func detect(p *laravel.Project, cfg devconfig.Config) ([]Part, error) {
 		return parts, nil
 	}
 
-	vite, found, err := viteProcess(os.DirFS(p.Root()))
+	vite, found, err := viteProcess(os.DirFS(project.Root()))
 	if err != nil {
 		return nil, err
 	}
@@ -176,24 +140,19 @@ func detect(p *laravel.Project, cfg devconfig.Config) ([]Part, error) {
 }
 
 func builtIn(name string, kind Kind) Part {
-	return Part{Name: name, Kind: kind, Watch: true, Group: "", Process: devconfig.Process{}}
+	return Part{Name: name, Kind: kind, Watch: true, Group: "", Process: noProcess()}
+}
+
+func noProcess() devconfig.Process {
+	return devconfig.Process{Run: nil, Watch: false, Cwd: "", Env: nil}
 }
 
 func processPart(name string, process devconfig.Process) Part {
 	return Part{Name: name, Kind: Process, Watch: process.Watch, Group: "", Process: process}
 }
 
-func queued(p *laravel.Project, cfg devconfig.Queue) bool {
-	name := QueueConnection(p, cfg)
-	if name == "" {
-		return false
-	}
-
-	return laravel.ScalarString(p.ConfigMap(queueConnectionsKey + name)[driverKey]) != syncDriver
-}
-
-func websockets(p *laravel.Project, cfg devconfig.WS) (bool, error) {
-	_, _, err := ws.Detect(p, cfg, ws.Options{PHP: nil, Host: "", Port: 0, Debug: false})
+func websockets(project *laravel.Project, cfg devconfig.WS) (bool, error) {
+	_, _, err := ws.Detect(project, cfg, ws.Options{Host: "", Port: 0, PHP: nil, Debug: false})
 
 	switch {
 	case errors.Is(err, ws.ErrNotFound):
@@ -212,22 +171,22 @@ type packageManifest struct {
 func viteProcess(app fs.FS) (devconfig.Process, bool, error) {
 	raw, err := fs.ReadFile(app, packageJSON)
 	if errors.Is(err, fs.ErrNotExist) {
-		return devconfig.Process{}, false, nil
+		return noProcess(), false, nil
 	}
 
 	if err != nil {
-		return devconfig.Process{}, false, fmt.Errorf("read %s: %w", packageJSON, err)
+		return noProcess(), false, fmt.Errorf("read %s: %w", packageJSON, err)
 	}
 
 	var manifest packageManifest
 
 	err = json.Unmarshal(raw, &manifest)
 	if err != nil {
-		return devconfig.Process{}, false, fmt.Errorf("parse %s: %w", packageJSON, err)
+		return noProcess(), false, fmt.Errorf("parse %s: %w", packageJSON, err)
 	}
 
 	if _, ok := manifest.Scripts[devScript]; !ok {
-		return devconfig.Process{}, false, nil
+		return noProcess(), false, nil
 	}
 
 	return devconfig.Process{

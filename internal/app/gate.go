@@ -82,7 +82,7 @@ func newServer(env toolEnv) *mcp.Server {
 
 	srv := mcp.NewServer(
 		&mcp.Implementation{
-			Name:        "laraveld",
+			Name:        version.Name,
 			Title:       "",
 			Description: "",
 			Version:     version.Version,

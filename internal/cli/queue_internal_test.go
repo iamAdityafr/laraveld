@@ -9,10 +9,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/stubbedev/laraveld/internal/clock"
+	"github.com/stubbedev/laraveld/internal/clock/clocktest"
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/queue"
 	"github.com/stubbedev/laraveld/internal/resp/resptest"
@@ -51,7 +52,7 @@ func queueApp(t *testing.T, redisPort string) string {
 func queueAppPolling(t *testing.T, redisPort string, poll time.Duration) string {
 	t.Helper()
 
-	root, _ := laravelApp(t)
+	root := watchedApp(t)
 
 	testfs.Mkdir(t, filepath.Join(root, "config"))
 	testfs.Write(t, filepath.Join(root, "config", "queue.php"),
@@ -110,7 +111,7 @@ func TestQueueScalesUpToTheBacklogAndDrainsToZero(t *testing.T) {
 	srv.RPush(testRedisList, slices.Repeat([]string{"{}"}, testJobs)...)
 
 	root := queueApp(t, srv.Port())
-	live := startRun(t, "-C", root, "--json", queueName, adHocGroup, "--"+noWatchFlag, testGrace)
+	live := startRun(t, "-C", root, jsonArg, queueName, adHocGroup, "--"+noWatchFlag, testGrace)
 
 	up := live.untilStatus(func(e queueEvent) bool { return *e.Workers == testMaxWorkers && e.Pending == testJobs })
 	if up[queue.EventWorkerStarted] != testMaxWorkers {
@@ -173,12 +174,12 @@ func TestQueueReportsAProbeErrorOnce(t *testing.T) {
 func TestQueueUnknownGroupIsNotFound(t *testing.T) {
 	t.Parallel()
 
-	got, _ := runFake(t, "-C", queueApp(t, "1"), queueName, "nope")
+	got := runFake(t, "-C", queueApp(t, "1"), queueName, "nope")
 	if got.exit != exitNotFound {
 		t.Fatalf("exit = %d, want %d; stderr = %s", got.exit, exitNotFound, got.stderr)
 	}
 
-	for _, name := range []string{"nope", adHocGroup, "mail"} {
+	for _, name := range []string{"nope", adHocGroup, mailGroup} {
 		if !strings.Contains(got.stderr, name) {
 			t.Errorf("stderr %q does not name %s", got.stderr, name)
 		}
@@ -196,7 +197,7 @@ func TestQueueUsageErrors(t *testing.T) {
 		{queueName, "--" + maxFlag, "0"},
 		{queueName, "--" + minFlag, "2", "--" + maxFlag, "1"},
 	} {
-		got, _ := runFake(t, append([]string{"-C", root}, args...)...)
+		got := runFake(t, append([]string{"-C", root}, args...)...)
 		if got.exit != exitUsage {
 			t.Errorf("%v: exit = %d, want %d; stderr = %s", args, got.exit, exitUsage, got.stderr)
 		}
@@ -223,112 +224,19 @@ func TestSelectGroups(t *testing.T) {
 	}
 
 	configured := none
-	configured.Groups = map[string]devconfig.Group{"mail": devconfig.DefaultGroup(), "bulk": devconfig.DefaultGroup()}
+	configured.Groups = map[string]devconfig.Group{
+		mailGroup: devconfig.DefaultGroup(),
+		"bulk":    devconfig.DefaultGroup(),
+	}
 
 	got, err = selectGroups(nil, configured)
-	if err != nil || !slices.Equal(names(got), []string{"bulk", "mail"}) {
+	if err != nil || !slices.Equal(names(got), []string{"bulk", mailGroup}) {
 		t.Fatalf("all configured: %v, %v; want bulk and mail", names(got), err)
 	}
 
-	got, err = selectGroups([]string{"mail", "mail"}, configured)
-	if err != nil || !slices.Equal(names(got), []string{"mail"}) {
+	got, err = selectGroups([]string{mailGroup, mailGroup}, configured)
+	if err != nil || !slices.Equal(names(got), []string{mailGroup}) {
 		t.Fatalf("mail twice: %v, %v; want mail once", names(got), err)
-	}
-}
-
-type fakeTimer struct {
-	at   time.Time
-	fire chan time.Time
-}
-
-type fakeClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	timers []*fakeTimer
-}
-
-func newFakeClock(now time.Time) *fakeClock {
-	return &fakeClock{mu: sync.Mutex{}, now: now, timers: nil}
-}
-
-func (c *fakeClock) queueClock() queueClock {
-	return queueClock{now: c.Now, timer: c.timer}
-}
-
-func (c *fakeClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	return c.now
-}
-
-func (c *fakeClock) timer(d time.Duration) (<-chan time.Time, func() bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	timer := &fakeTimer{at: c.now.Add(d), fire: make(chan time.Time, 1)}
-	if !timer.at.After(c.now) {
-		timer.fire <- c.now
-
-		return timer.fire, func() bool { return false }
-	}
-
-	c.timers = append(c.timers, timer)
-
-	return timer.fire, func() bool {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-
-		armed := len(c.timers)
-		c.timers = slices.DeleteFunc(c.timers, func(other *fakeTimer) bool { return other == timer })
-
-		return len(c.timers) < armed
-	}
-}
-
-func (c *fakeClock) advance(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.now = c.now.Add(d)
-	c.timers = slices.DeleteFunc(c.timers, func(timer *fakeTimer) bool {
-		if timer.at.After(c.now) {
-			return false
-		}
-
-		timer.fire <- c.now
-
-		return true
-	})
-}
-
-func (c *fakeClock) earliest() (time.Time, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if len(c.timers) == 0 {
-		return time.Time{}, false
-	}
-
-	return slices.MinFunc(c.timers, func(a, b *fakeTimer) int { return a.at.Compare(b.at) }).at, true
-}
-
-func (c *fakeClock) waitEarliest(t *testing.T, want time.Time) {
-	t.Helper()
-
-	deadline := time.Now().Add(runTimeout)
-
-	for {
-		got, armed := c.earliest()
-		if armed && got.Equal(want) {
-			return
-		}
-
-		if time.Now().After(deadline) {
-			t.Fatalf("earliest timer at %v (armed: %t), want %v", got, armed, want)
-		}
-
-		time.Sleep(pollEvery)
 	}
 }
 
@@ -337,7 +245,7 @@ func TestQueueStartsAWorkerWhenAJobIsPushed(t *testing.T) {
 
 	srv := resptest.Start(t)
 	root := queueAppPolling(t, srv.Port(), testLongPoll)
-	live := startRun(t, "-C", root, "--json", queueName, adHocGroup, "--"+noWatchFlag, testGrace)
+	live := startRun(t, "-C", root, jsonArg, queueName, adHocGroup, "--"+noWatchFlag, testGrace)
 
 	live.untilStatus(func(e queueEvent) bool { return *e.Workers == 0 })
 
@@ -362,7 +270,7 @@ func TestQueuePollsWhenRedisRefusesKeyspaceNotifications(t *testing.T) {
 	srv := resptest.Start(t)
 	srv.RefuseConfigSet()
 
-	live := startRun(t, "-C", queueApp(t, srv.Port()), "--json", queueName, adHocGroup, "--"+noWatchFlag, testGrace)
+	live := startRun(t, "-C", queueApp(t, srv.Port()), jsonArg, queueName, adHocGroup, "--"+noWatchFlag, testGrace)
 
 	live.untilStatus(func(e queueEvent) bool { return *e.Workers == 0 })
 
@@ -390,7 +298,7 @@ func TestUpRunsEveryQueueGroupOnOneConnection(t *testing.T) {
 	srv := resptest.Start(t)
 	srv.RefuseConfigSet()
 
-	live := startRun(t, "-C", queueApp(t, srv.Port()), "--json", upName, "--"+onlyFlag, queueName)
+	live := startRun(t, "-C", queueApp(t, srv.Port()), jsonArg, upName, "--"+onlyFlag, queueName)
 
 	groups := map[string]bool{}
 	for len(groups) < 2 {
@@ -399,7 +307,7 @@ func TestUpRunsEveryQueueGroupOnOneConnection(t *testing.T) {
 		}
 	}
 
-	if !groups[stack.QueuePartName(adHocGroup)] || !groups[stack.QueuePartName("mail")] {
+	if !groups[stack.QueuePartName(adHocGroup)] || !groups[stack.QueuePartName(mailGroup)] {
 		t.Fatalf("status events of %v, want both queue groups", groups)
 	}
 
@@ -421,16 +329,16 @@ func TestQueueStartsAWorkerWhenADelayedJobFallsDue(t *testing.T) {
 
 	srv := resptest.Start(t)
 	root := queueAppPolling(t, srv.Port(), time.Second)
-	clock := newFakeClock(time.Unix(testEpoch, 0).UTC())
-	due := clock.Now().Add(testDelay)
+	fake := clocktest.New(time.Unix(testEpoch, 0).UTC())
+	due := fake.Now().Add(testDelay)
 
 	srv.ZAdd(testRedisDelay, float64(due.Unix()), "{}")
 
-	live := startLive(t, map[string]string{"PATH": os.Getenv("PATH")}, func(ctx context.Context, process host) int {
+	live := startLive(t, map[string]string{pathVar: os.Getenv(pathVar)}, func(ctx context.Context, process host) int {
 		env := newEnv(process)
 		env.dir, env.json = root, true
 
-		err := runQueueOn(ctx, env, clock.queueClock())
+		err := runQueueOn(ctx, env, fake)
 		if err != nil {
 			t.Errorf("queue part: %v", err)
 
@@ -445,8 +353,8 @@ func TestQueueStartsAWorkerWhenADelayedJobFallsDue(t *testing.T) {
 		t.Fatalf("events before the job is due: %v, want no worker started", idle)
 	}
 
-	clock.waitEarliest(t, due)
-	clock.advance(testDelay)
+	fake.AwaitEarliest(t, due)
+	fake.Advance(testDelay)
 
 	up := live.untilStatus(func(e queueEvent) bool { return *e.Workers == 1 })
 	if up[queue.EventWorkerStarted] != 1 {
@@ -458,7 +366,7 @@ func TestQueueStartsAWorkerWhenADelayedJobFallsDue(t *testing.T) {
 	}
 }
 
-func runQueueOn(ctx context.Context, env *Env, clock queueClock) error {
+func runQueueOn(ctx context.Context, env *Env, clk clock.Clock) error {
 	app, err := env.loadApp()
 	if err != nil {
 		return err
@@ -474,7 +382,7 @@ func runQueueOn(ctx context.Context, env *Env, clock queueClock) error {
 		return err
 	}
 
-	plan.clock = clock
+	plan.clock = clk
 
 	out := env.Output()
 

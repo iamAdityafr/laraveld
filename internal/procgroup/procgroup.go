@@ -55,13 +55,15 @@ func Start(spec Spec) (*Group, error) {
 		return nil, ErrEmptyArgv
 	}
 
-	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...) //nolint:gosec // argv is the caller's command by design
+	//nolint:gosec,noctx // argv is the caller's by design; Stop ends the whole group, a context would not
+	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...)
 	cmd.Dir = spec.Dir
 	cmd.Env = spec.Env
 	cmd.Stdout = spec.Stdout
 	cmd.Stderr = spec.Stderr
 	cmd.WaitDelay = outputDrain
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = new(syscall.SysProcAttr)
+	cmd.SysProcAttr.Setpgid = true
 
 	err := cmd.Start()
 	if err != nil {
@@ -73,6 +75,9 @@ func Start(spec Spec) (*Group, error) {
 		pid:      cmd.Process.Pid,
 		done:     make(chan struct{}),
 		exitCode: unknownExit,
+		waitErr:  nil,
+		stopOnce: sync.Once{},
+		stopErr:  nil,
 	}
 
 	go group.wait(cmd)
@@ -127,13 +132,13 @@ func (g *Group) Signal(sig syscall.Signal) error {
 // returns the first call's result.
 func (g *Group) Stop(ctx context.Context, grace time.Duration) error {
 	g.stopOnce.Do(func() {
-		g.stopErr = g.stop(ctx, grace)
+		g.stopErr = g.terminate(ctx, grace)
 	})
 
 	return g.stopErr
 }
 
-func (g *Group) stop(ctx context.Context, grace time.Duration) error {
+func (g *Group) terminate(ctx context.Context, grace time.Duration) error {
 	termErr := g.signalLive(syscall.SIGTERM)
 
 	timer := time.NewTimer(grace)

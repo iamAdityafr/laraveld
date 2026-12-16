@@ -11,6 +11,8 @@ import (
 	"sync"
 
 	"github.com/google/jsonschema-go/jsonschema"
+
+	"github.com/stubbedev/laraveld/version"
 )
 
 const (
@@ -23,7 +25,7 @@ const (
 	schemaDraft       = "https://json-schema.org/draft/2020-12/schema"
 	schemaKey         = "$schema"
 	schemaIndent      = "  "
-	formatCommand     = "laraveld-command"
+	formatCommand     = version.Name + "-command"
 	formatDuration    = "go-duration"
 	jsonTypeString    = "string"
 	jsonTypeArray     = "array"
@@ -56,7 +58,16 @@ func SchemaJSON() ([]byte, error) {
 }
 
 func compileSchema() (*compiledSchema, error) {
-	root, group, err := buildSchema()
+	types := leafSchemas()
+
+	group, err := generate[Group](types, DefaultGroup())
+	if err != nil {
+		return nil, fmt.Errorf("generate queue group schema: %w", err)
+	}
+
+	types[reflect.TypeFor[Group]()] = group
+
+	root, err := rootSchema(types)
 	if err != nil {
 		return nil, err
 	}
@@ -80,19 +91,10 @@ func compileSchema() (*compiledSchema, error) {
 	return &compiledSchema{root: root, group: group, resolved: resolved, encoded: append(encoded, '\n')}, nil
 }
 
-func buildSchema() (root, group *jsonschema.Schema, err error) {
-	types := leafSchemas()
-
-	group, err = generate[Group](types, DefaultGroup())
+func rootSchema(types map[reflect.Type]*jsonschema.Schema) (*jsonschema.Schema, error) {
+	root, err := generate[Config](types, Defaults())
 	if err != nil {
-		return nil, nil, fmt.Errorf("generate queue group schema: %w", err)
-	}
-
-	types[reflect.TypeFor[Group]()] = group
-
-	root, err = generate[Config](types, Defaults())
-	if err != nil {
-		return nil, nil, fmt.Errorf("generate laraveld.json schema: %w", err)
+		return nil, fmt.Errorf("generate laraveld.json schema: %w", err)
 	}
 
 	root.Schema = schemaDraft
@@ -104,7 +106,7 @@ func buildSchema() (root, group *jsonschema.Schema, err error) {
 	root.Properties[schemaKey] = schemaProperty
 	root.PropertyOrder = slices.Insert(root.PropertyOrder, 0, schemaKey)
 
-	return root, group, nil
+	return root, nil
 }
 
 func generate[T any](types map[reflect.Type]*jsonschema.Schema, defaults T) (*jsonschema.Schema, error) {
@@ -135,14 +137,14 @@ func forbidNull(schema *jsonschema.Schema) {
 		return
 	}
 
-	schema.Types = slices.DeleteFunc(schema.Types, func(t string) bool { return t == jsonTypeNull })
+	schema.Types = slices.DeleteFunc(schema.Types, func(name string) bool { return name == jsonTypeNull })
 	if len(schema.Types) == 1 {
 		schema.Type, schema.Types = schema.Types[0], nil
 	}
 }
 
-func applyMinimums(schema *jsonschema.Schema, t reflect.Type) error {
-	for _, field := range reflect.VisibleFields(t) {
+func applyMinimums(schema *jsonschema.Schema, fields reflect.Type) error {
+	for _, field := range reflect.VisibleFields(fields) {
 		name, _, _ := strings.Cut(field.Tag.Get(jsonTag), ",")
 
 		property, found := schema.Properties[name]
@@ -164,7 +166,7 @@ func applyMinimums(schema *jsonschema.Schema, t reflect.Type) error {
 
 		minimum, err := strconv.ParseFloat(tag, 64)
 		if err != nil {
-			return fmt.Errorf("%s.%s: %s tag: %w", t, field.Name, minimumTag, err)
+			return fmt.Errorf("%s.%s: %s tag: %w", fields, field.Name, minimumTag, err)
 		}
 
 		property.Minimum = &minimum
@@ -181,7 +183,7 @@ func leafSchemas() map[reflect.Type]*jsonschema.Schema {
 	command.Types = []string{jsonTypeString, jsonTypeArray}
 	command.Format = formatCommand
 	command.Items = stringSchema()
-	command.MinItems = jsonschema.Ptr(commandMinItems)
+	command.MinItems = new(commandMinItems)
 
 	return map[reflect.Type]*jsonschema.Schema{
 		reflect.TypeFor[Server]():   enumSchema(Servers()),
@@ -202,8 +204,8 @@ func enumSchema[T ~string](values []T) *jsonschema.Schema {
 	schema := stringSchema()
 
 	schema.Enum = make([]any, len(values))
-	for i, v := range values {
-		schema.Enum[i] = string(v)
+	for i, value := range values {
+		schema.Enum[i] = string(value)
 	}
 
 	return schema
@@ -211,13 +213,13 @@ func enumSchema[T ~string](values []T) *jsonschema.Schema {
 
 func stringFormats() map[string]func(string) error {
 	return map[string]func(string) error{
-		formatCommand: func(s string) error {
-			_, err := ParseCommand(s)
+		formatCommand: func(text string) error {
+			_, err := ParseCommand(text)
 
 			return err
 		},
-		formatDuration: func(s string) error {
-			_, err := parseDuration(s)
+		formatDuration: func(text string) error {
+			_, err := parseDuration(text)
 
 			return err
 		},
@@ -233,17 +235,17 @@ func applyDefaults(schema *jsonschema.Schema, defaults any) error {
 	return annotateDefaults(schema, value)
 }
 
-func jsonValue(v any) (any, error) {
-	raw, err := json.Marshal(v)
+func jsonValue(typed any) (any, error) {
+	raw, err := json.Marshal(typed)
 	if err != nil {
-		return nil, fmt.Errorf("encode %T: %w", v, err)
+		return nil, fmt.Errorf("encode %T: %w", typed, err)
 	}
 
 	var value any
 
 	err = json.Unmarshal(raw, &value)
 	if err != nil {
-		return nil, fmt.Errorf("decode %T: %w", v, err)
+		return nil, fmt.Errorf("decode %T: %w", typed, err)
 	}
 
 	return value, nil

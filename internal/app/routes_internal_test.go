@@ -11,7 +11,7 @@ import (
 
 // testProject is a Project on dir's live environment with a fresh cache.
 func testProject(dir string) *laravel.Project {
-	return laravel.New(dir, laravel.Options{EnvName: "", PHPBin: "", Cache: nil})
+	return laravel.New(dir, laravel.Options{EnvName: "", PHP: nil, Cache: nil})
 }
 
 func TestResolveActionFile(t *testing.T) {
@@ -67,18 +67,6 @@ func TestResolveActionFilePSR4List(t *testing.T) {
 	got := resolveActionFile(proj, psr4Map(proj), `App\Http\BarController@show`)
 	if want := "app/Http/BarController.php:3"; got != want {
 		t.Errorf("resolveActionFile = %q, want %q", got, want)
-	}
-}
-
-func TestTruncateUTF8(t *testing.T) {
-	t.Parallel()
-
-	if got := truncateUTF8("aé", 2); got != "a" {
-		t.Errorf("truncateUTF8 split a rune: %q", got)
-	}
-
-	if got := truncateUTF8("abc", 5); got != "abc" {
-		t.Errorf("truncateUTF8 short input = %q", got)
 	}
 }
 

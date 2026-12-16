@@ -8,11 +8,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stubbedev/laraveld/internal/devconfig"
+	"github.com/stubbedev/laraveld/internal/testwait"
 	"github.com/stubbedev/laraveld/internal/watch"
 )
 
-const runTimeout = 5 * time.Second
+const (
+	flakyName  = "flaky"
+	steadyName = "steady"
+)
+
+var errCrashed = errors.New("crashed")
 
 type recorder struct {
 	mu     sync.Mutex
@@ -24,30 +29,67 @@ func newRecorder() *recorder {
 	return &recorder{mu: sync.Mutex{}, events: nil, seen: make(chan Event, 16)}
 }
 
-func (r *recorder) report(e Event) {
+func (r *recorder) report(event Event) {
 	r.mu.Lock()
-	r.events = append(r.events, e)
+	r.events = append(r.events, event)
 	r.mu.Unlock()
-	r.seen <- e
+
+	r.seen <- event
 }
 
 func (r *recorder) next(t *testing.T) Event {
 	t.Helper()
 
-	select {
-	case e := <-r.seen:
-		return e
-	case <-time.After(runTimeout):
-		t.Fatal("no event within the timeout")
+	event, _ := testwait.Receive(t, r.seen)
 
-		return Event{}
+	return event
+}
+
+func (r *recorder) expectDown(t *testing.T, name string) {
+	t.Helper()
+
+	down := r.next(t)
+	if down.Kind != Down || down.Name != name || down.Error != errCrashed.Error() {
+		t.Fatalf("event %+v, want %s down with %q", down, name, errCrashed)
 	}
 }
 
 func unit(name string, watching bool, run Runner) Unit {
-	part := Part{Name: name, Kind: Process, Watch: watching, Group: "", Process: devconfig.Process{}}
+	part := Part{Name: name, Kind: Process, Watch: watching, Group: "", Process: noProcess()}
 
 	return Unit{Parts: []Part{part}, Run: run}
+}
+
+func crashing(name string, runs chan<- string) Runner {
+	return func(context.Context, Feed) error {
+		runs <- name
+
+		return errCrashed
+	}
+}
+
+func expectRunCounts(t *testing.T, runs chan string, flaky, steady int) {
+	t.Helper()
+
+	close(runs)
+
+	counts := map[string]int{}
+	for name := range runs {
+		counts[name]++
+	}
+
+	if counts[flakyName] != flaky || counts[steadyName] != steady {
+		t.Fatalf("runs %v, want %s %d times and %s %d times", counts, flakyName, flaky, steadyName, steady)
+	}
+}
+
+func expectStopped(t *testing.T, done <-chan error) {
+	t.Helper()
+
+	err, _ := testwait.Receive(t, done)
+	if err != nil {
+		t.Fatalf("Run = %v, want nil once the stack stops", err)
+	}
 }
 
 func TestRunRetriesAPartThatWentDownOnTheNextChangeOnly(t *testing.T) {
@@ -56,15 +98,11 @@ func TestRunRetriesAPartThatWentDownOnTheNextChangeOnly(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	changes := make(chan watch.Batch)
 	runs := make(chan string, 16)
-	failure := errors.New("crashed")
 
-	flaky := unit("flaky", true, func(ctx context.Context, _ Feed) error {
-		runs <- "flaky"
+	flaky := unit(flakyName, true, crashing(flakyName, runs))
+	steady := unit(steadyName, true, func(ctx context.Context, _ Feed) error {
+		runs <- steadyName
 
-		return failure
-	})
-	steady := unit("steady", true, func(ctx context.Context, feed Feed) error {
-		runs <- "steady"
 		<-ctx.Done()
 
 		return nil
@@ -84,49 +122,33 @@ func TestRunRetriesAPartThatWentDownOnTheNextChangeOnly(t *testing.T) {
 
 	go func() { done <- Run(ctx, []Unit{flaky, steady, silent}, changes, nil, events.report) }()
 
-	if down := events.next(t); down.Kind != Down || down.Name != "flaky" || down.Error != failure.Error() {
-		t.Fatalf("event %+v, want flaky down", down)
-	}
+	events.expectDown(t, flakyName)
 
 	changes <- watch.Batch{Paths: []string{"app/A.php"}, At: time.Time{}, Err: nil}
 
-	if down := events.next(t); down.Name != "flaky" {
-		t.Fatalf("event %+v, want flaky down again after its retry", down)
-	}
+	events.expectDown(t, flakyName)
 
 	cancel()
 	close(changes)
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Run: %v", err)
-		}
-	case <-time.After(runTimeout):
-		t.Fatal("Run did not return after cancel")
-	}
-
-	close(runs)
-
-	counts := map[string]int{}
-	for name := range runs {
-		counts[name]++
-	}
-
-	if counts["flaky"] != 2 || counts["steady"] != 1 {
-		t.Fatalf("runs %v, want flaky twice and steady once", counts)
-	}
+	expectStopped(t, done)
+	expectRunCounts(t, runs, 2, 1)
 }
 
 func TestBundleRunsEveryQueuePartAsOneUnit(t *testing.T) {
 	t.Parallel()
 
 	part := func(name string, kind Kind) Part {
-		return Part{Name: name, Kind: kind, Watch: true, Group: "", Process: devconfig.Process{}}
+		return Part{Name: name, Kind: kind, Watch: true, Group: "", Process: noProcess()}
 	}
 
 	parts := []Part{
-		part(ServeName, Serve), part(QueuePartName("a"), Queue), part(WSName, WS), part(QueuePartName("b"), Queue),
+		part(
+			ServeName,
+			Serve,
+		),
+		part(QueuePartName("a"), Queue),
+		part(WSName, WebSocket),
+		part(QueuePartName("b"), Queue),
 	}
 
 	got := Bundle(parts)
@@ -149,8 +171,7 @@ func TestRunReportsEveryPartOfAUnitThatWentDown(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	failure := errors.New("crashed")
-	both := unit("first", false, func(context.Context, Feed) error { return failure })
+	both := unit("first", false, func(context.Context, Feed) error { return errCrashed })
 	both.Parts = append(both.Parts, unit("second", false, nil).Parts...)
 
 	events := newRecorder()
@@ -159,16 +180,11 @@ func TestRunReportsEveryPartOfAUnitThatWentDown(t *testing.T) {
 	go func() { done <- Run(ctx, []Unit{both}, nil, nil, events.report) }()
 
 	for _, name := range []string{"first", "second"} {
-		if down := events.next(t); down.Kind != Down || down.Name != name || down.Error != failure.Error() {
-			t.Fatalf("event %+v, want %s down", down, name)
-		}
+		events.expectDown(t, name)
 	}
 
 	cancel()
-
-	if err := <-done; err != nil {
-		t.Fatalf("Run = %v, want nil once the stack stops", err)
-	}
+	expectStopped(t, done)
 }
 
 func TestRunRoutesRestartsToTheRunningUnitAndRerunsADownOne(t *testing.T) {
@@ -180,8 +196,8 @@ func TestRunRoutesRestartsToTheRunningUnitAndRerunsADownOne(t *testing.T) {
 	asked := make(chan string, 1)
 	runs := make(chan string, 4)
 
-	steady := unit("steady", false, func(ctx context.Context, feed Feed) error {
-		runs <- "steady"
+	steady := unit(steadyName, false, func(ctx context.Context, feed Feed) error {
+		runs <- steadyName
 
 		for {
 			select {
@@ -194,11 +210,7 @@ func TestRunRoutesRestartsToTheRunningUnitAndRerunsADownOne(t *testing.T) {
 			}
 		}
 	})
-	flaky := unit("flaky", false, func(context.Context, Feed) error {
-		runs <- "flaky"
-
-		return errors.New("crashed")
-	})
+	flaky := unit(flakyName, false, crashing(flakyName, runs))
 
 	restarts := make(chan Restart)
 	events := newRecorder()
@@ -206,43 +218,23 @@ func TestRunRoutesRestartsToTheRunningUnitAndRerunsADownOne(t *testing.T) {
 
 	go func() { done <- Run(ctx, []Unit{steady, flaky}, nil, restarts, events.report) }()
 
-	if down := events.next(t); down.Name != "flaky" {
-		t.Fatalf("event %+v, want flaky down", down)
-	}
+	events.expectDown(t, flakyName)
 
-	for _, name := range []string{"steady", "flaky", "nope"} {
+	for _, name := range []string{steadyName, flakyName, "nope"} {
 		answered := make(chan struct{})
 		restarts <- Restart{Name: name, Done: answered}
 
-		select {
-		case <-answered:
-		case <-time.After(runTimeout):
-			t.Fatalf("restart of %s not answered", name)
-		}
+		testwait.Closed(t, answered)
 	}
 
-	if name := <-asked; name != "steady" {
-		t.Fatalf("running unit asked to restart %s, want steady", name)
+	name, _ := testwait.Receive(t, asked)
+	if name != steadyName {
+		t.Fatalf("running unit asked to restart %s, want %s", name, steadyName)
 	}
 
-	if down := events.next(t); down.Name != "flaky" {
-		t.Fatalf("event %+v, want flaky down again after its restart", down)
-	}
+	events.expectDown(t, flakyName)
 
 	cancel()
-
-	if err := <-done; err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-
-	close(runs)
-
-	counts := map[string]int{}
-	for name := range runs {
-		counts[name]++
-	}
-
-	if counts["flaky"] != 2 || counts["steady"] != 1 {
-		t.Fatalf("runs %v, want flaky twice and steady once", counts)
-	}
+	expectStopped(t, done)
+	expectRunCounts(t, runs, 2, 1)
 }

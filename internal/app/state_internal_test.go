@@ -15,8 +15,10 @@ import (
 func TestStateQueueCountsDueDelayedRedisJobAsPending(t *testing.T) {
 	t.Parallel()
 
+	const queueName = "default"
+
 	srv := resptest.Start(t)
-	srv.ZAdd("queues:"+stateDefaultQueue+":delayed", float64(time.Now().Add(-time.Minute).Unix()), `{"job":"due"}`)
+	srv.ZAdd("queues:"+queueName+":delayed", float64(time.Now().Add(-time.Minute).Unix()), `{"job":"due"}`)
 
 	dir := t.TempDir()
 	testfs.Mkdir(t, filepath.Join(dir, "config"))
@@ -27,9 +29,13 @@ func TestStateQueueCountsDueDelayedRedisJobAsPending(t *testing.T) {
     'default' => ['host' => '127.0.0.1', 'port' => '`+srv.Port()+`'],
 ]];`)
 
-	proj := laravel.New(dir, laravel.Options{EnvName: "", PHPBin: "", Cache: nil})
+	proj := laravel.New(dir, laravel.Options{EnvName: "", PHP: nil, Cache: nil})
 
-	res, err := stateQueue(ctxWithFormat(t.Context(), formatJSON), proj, map[string]any{keyConnection: driverRedis})
+	res, err := stateQueue(
+		ctxWithFormat(t.Context(), formatJSON),
+		proj,
+		map[string]any{keyConnection: string(queue.DriverRedis)},
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +49,7 @@ func TestStateQueueCountsDueDelayedRedisJobAsPending(t *testing.T) {
 		t.Fatalf("decode %s: %v", res.Content[0].Text, err)
 	}
 
-	want := queue.Depth{Queue: stateDefaultQueue, Pending: 1, Reserved: 0, Delayed: 0, NextDue: time.Time{}}
+	want := queue.Depth{Queue: queueName, Pending: 1, Reserved: 0, Delayed: 0, NextDue: time.Time{}}
 	if len(out.Queues) != 1 || out.Queues[0] != want {
 		t.Errorf("queues = %+v, want [%+v]\n%s", out.Queues, want, res.Content[0].Text)
 	}

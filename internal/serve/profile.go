@@ -30,64 +30,86 @@ const (
 	Restart = Reaction(devconfig.OnChangeRestart)
 )
 
-// OctaneServer is the server Laravel Octane runs the app on.
-type OctaneServer string
+// octaneServer is the server Laravel Octane runs the app on.
+type octaneServer string
 
 // The servers Octane supports.
 const (
-	Swoole     OctaneServer = "swoole"
-	RoadRunner OctaneServer = "roadrunner"
-	FrankenPHP OctaneServer = "frankenphp"
+	swoole     octaneServer = "swoole"
+	roadRunner octaneServer = "roadrunner"
+	frankenPHP octaneServer = "frankenphp"
 )
 
+// DefaultPort is the port of every server when nothing sets one.
+const DefaultPort = 8000
+
 const (
-	defaultPort     = 8000
 	octanePackage   = "laravel/octane"
 	octaneServerKey = "octane.server"
 	octaneServerEnv = "OCTANE_SERVER"
 	octanePortEnv   = "OCTANE_PORT"
-	octaneDefault   = RoadRunner
+	octaneDefault   = roadRunner
 	serverPortEnv   = "SERVER_PORT"
 	frankenPHPBin   = "frankenphp"
 	caddyfile       = "Caddyfile"
 	publicDir       = "public"
+	inPhrase        = " in "
+	octaneStart     = "octane:start"
+	artisanServe    = "serve"
 	runKey          = "serve.run"
 	reloadKey       = "serve.reload"
 )
+
+// InComposerLock is the reason naming pkg as found in composer.lock.
+func InComposerLock(pkg string) string { return pkg + inPhrase + laravel.ComposerLockFile }
+
+// InConfig is the reason naming key as set in laraveld.json.
+func InConfig(key string) string { return key + inPhrase + devconfig.FileName }
 
 // PortVar is the environment variable that sets the port of any server, and
 // that a custom server command gets its port in.
 const PortVar = "PORT"
 
 var (
-	// ErrOctaneMissing is serve.server octane in an app without laravel/octane.
-	ErrOctaneMissing = errors.New(octanePackage + " is not in composer.lock")
-	// ErrUnknownOctaneServer is an octane.server that Octane does not support.
-	ErrUnknownOctaneServer = errors.New("unknown Octane server")
-	// ErrNoCommand is serve.server command without serve.run or serve.reload.
-	ErrNoCommand = errors.New("serve.server is command but neither " + runKey + " nor " +
+	// errOctaneMissing is serve.server octane in an app without laravel/octane.
+	errOctaneMissing = errors.New(octanePackage + " is not" + inPhrase + laravel.ComposerLockFile)
+	// errUnknownOctaneServer is an octane.server that Octane does not support.
+	errUnknownOctaneServer = errors.New("unknown Octane server")
+	// errNoCommand is serve.server command without serve.run or serve.reload.
+	errNoCommand = errors.New("serve.server is command but neither " + runKey + " nor " +
 		reloadKey + " is set")
-	// ErrUnknownServer is a serve.server value with no profile.
-	ErrUnknownServer = errors.New("unknown server")
-	// ErrNoReload is serve.on_change reload for a server that cannot reload.
-	ErrNoReload = errors.New("the server has no reload")
-	// ErrNoProcess is serve.on_change restart when serve manages no process.
-	ErrNoProcess = errors.New("serve runs no server process to restart")
-	// ErrUnknownOnChange is a serve.on_change value with no reaction.
-	ErrUnknownOnChange = errors.New("unknown on_change")
+	// errUnknownServer is a serve.server value with no profile.
+	errUnknownServer = errors.New("unknown server")
+	// errNoReload is serve.on_change reload for a server that cannot reload.
+	errNoReload = errors.New("the server has no reload")
+	// errNoProcess is serve.on_change restart when serve manages no process.
+	errNoProcess = errors.New("serve runs no server process to restart")
+	// errUnknownOnChange is a serve.on_change value with no reaction.
+	errUnknownOnChange = errors.New("unknown on_change")
 )
 
-// Options is how the server is asked to run.
-type Options struct {
-	PHP     devconfig.Command
-	Host    string
-	Port    int
-	Workers int
+// Listen is where a server listens.
+type Listen struct {
+	Host string
+	Port int
 }
 
 // Address is host:port as servers take it, with IPv6 hosts bracketed.
-func (o Options) Address() string {
-	return net.JoinHostPort(o.Host, strconv.Itoa(o.Port))
+func (l Listen) Address() string {
+	return net.JoinHostPort(l.Host, strconv.Itoa(l.Port))
+}
+
+// Flags are the --host and --port options artisan's servers take.
+func (l Listen) Flags() []string {
+	return []string{"--host=" + l.Host, "--port=" + strconv.Itoa(l.Port)}
+}
+
+// Options is how the server is asked to run.
+type Options struct {
+	Listen
+
+	PHP     devconfig.Command
+	Workers int
 }
 
 // Profile is one way of serving an app: the command, where its port comes
@@ -102,8 +124,6 @@ type Profile struct {
 	Env func(o Options) []string
 	// PortEnv are the environment keys consulted for the port, in order.
 	PortEnv []string
-	// DefaultPort is the port when nothing sets one.
-	DefaultPort int
 	// Workers reports whether Options.Workers applies.
 	Workers bool
 	// OnChange is the reaction to a batch of changes of the given kind.
@@ -113,84 +133,80 @@ type Profile struct {
 	Reload func(o Options) []string
 }
 
-// Octane serves the app with `php artisan octane:start` on server. Swoole
+// octaneProfile serves the app with `php artisan octane:start` on server. Swoole
 // and RoadRunner reload their workers on a code change with
 // `php artisan octane:reload`; FrankenPHP restarts, since an in-process
 // worker reload can hang behind a long streamed response. octane:start
 // --workers and octane:reload --server exist since laravel/octane 1.0;
 // FrankenPHP needs a laravel/octane 2 release.
-func Octane(server OctaneServer) Profile {
+func octaneProfile(server octaneServer) Profile {
 	serverFlag := "--server=" + string(server)
 	codeReaction := Reload
 
-	if server == FrankenPHP {
+	if server == frankenPHP {
 		codeReaction = Restart
 	}
 
 	return Profile{
 		Name: "octane (" + string(server) + ")",
 		Argv: func(o Options) []string {
-			return laravel.ArtisanCommand(o.PHP, "octane:start", serverFlag, "--host="+o.Host,
-				"--port="+strconv.Itoa(o.Port), "--workers="+strconv.Itoa(o.Workers))
+			return laravel.ArtisanCommand(o.PHP, slices.Concat([]string{octaneStart, serverFlag}, o.Flags(),
+				[]string{"--workers=" + strconv.Itoa(o.Workers)})...)
 		},
-		Env:         noEnv,
-		PortEnv:     []string{octanePortEnv},
-		DefaultPort: defaultPort,
-		Workers:     true,
-		OnChange:    codeOr(codeReaction, Restart),
-		Reload:      func(o Options) []string { return laravel.ArtisanCommand(o.PHP, "octane:reload", serverFlag) },
+		Env:      noEnv,
+		PortEnv:  []string{octanePortEnv},
+		Workers:  true,
+		OnChange: codeOr(codeReaction, Restart),
+		Reload:   func(o Options) []string { return laravel.ArtisanCommand(o.PHP, "octane:reload", serverFlag) },
 	}
 }
 
-// FrankenPHPServer serves the app with `frankenphp php-server` in classic
+// frankenPHPProfile serves the app with `frankenphp php-server` in classic
 // mode, where every request boots the app: a code change needs nothing, an
 // env or dependency change a restart. Needs FrankenPHP 1.0 or later.
-func FrankenPHPServer() Profile {
+func frankenPHPProfile() Profile {
 	return Profile{
 		Name: frankenPHPBin,
 		Argv: func(o Options) []string {
 			return []string{frankenPHPBin, "php-server", "--listen", o.Address(), "--root", publicDir}
 		},
-		Env:         noEnv,
-		PortEnv:     []string{serverPortEnv},
-		DefaultPort: defaultPort,
-		Workers:     false,
-		OnChange:    codeOr(Nothing, Restart),
-		Reload:      nil,
+		Env:      noEnv,
+		PortEnv:  []string{serverPortEnv},
+		Workers:  false,
+		OnChange: codeOr(Nothing, Restart),
+		Reload:   nil,
 	}
 }
 
-// Artisan serves the app with `php artisan serve`, which boots the app on
+// artisanProfile serves the app with `php artisan serve`, which boots the app on
 // every request and restarts itself when .env changes.
-func Artisan() Profile {
+func artisanProfile() Profile {
 	return Profile{
 		Name: string(devconfig.ServerArtisan),
 		Argv: func(o Options) []string {
-			return laravel.ArtisanCommand(o.PHP, "serve", "--host="+o.Host, "--port="+strconv.Itoa(o.Port))
+			return laravel.ArtisanCommand(o.PHP, slices.Concat([]string{artisanServe}, o.Flags())...)
 		},
-		Env:         noEnv,
-		PortEnv:     []string{serverPortEnv},
-		DefaultPort: defaultPort,
-		Workers:     false,
-		OnChange:    codeOr(Nothing, Nothing),
-		Reload:      nil,
+		Env:      noEnv,
+		PortEnv:  []string{serverPortEnv},
+		Workers:  false,
+		OnChange: codeOr(Nothing, Nothing),
+		Reload:   nil,
 	}
 }
 
-// Command serves the app with run, a custom server command whose {host} and
+// commandProfile serves the app with run, a custom server command whose {host} and
 // {port} are replaced and which gets its port in PortVar. Every change
 // restarts it; reload, when set, is what serve.on_change reload runs instead
 // for code changes.
-func Command(run, reload devconfig.Command) Profile {
+func commandProfile(run, reload devconfig.Command) Profile {
 	return Profile{
-		Name:        string(devconfig.ServerCommand),
-		Argv:        func(o Options) []string { return run.Expand(o.Host, o.Port) },
-		Env:         func(o Options) []string { return CommandEnv(o.Port) },
-		PortEnv:     nil,
-		DefaultPort: defaultPort,
-		Workers:     false,
-		OnChange:    codeOr(Restart, Restart),
-		Reload:      fixedReload(reload),
+		Name:     string(devconfig.ServerCommand),
+		Argv:     func(o Options) []string { return run.Expand(o.Host, o.Port) },
+		Env:      func(o Options) []string { return CommandEnv(o.Port) },
+		PortEnv:  nil,
+		Workers:  false,
+		OnChange: codeOr(Restart, Restart),
+		Reload:   fixedReload(reload),
 	}
 }
 
@@ -198,18 +214,17 @@ func Command(run, reload devconfig.Command) Profile {
 // gets on top of the caller's.
 func CommandEnv(port int) []string { return []string{PortVar + "=" + strconv.Itoa(port)} }
 
-// ExternalReload is a server serve does not run, such as php-fpm behind nginx:
+// externalReloadProfile is a server serve does not run, such as php-fpm behind nginx:
 // serve only runs reload on every change.
-func ExternalReload(reload devconfig.Command) Profile {
+func externalReloadProfile(reload devconfig.Command) Profile {
 	return Profile{
-		Name:        string(devconfig.ServerCommand),
-		Argv:        nil,
-		Env:         noEnv,
-		PortEnv:     nil,
-		DefaultPort: defaultPort,
-		Workers:     false,
-		OnChange:    codeOr(Reload, Reload),
-		Reload:      fixedReload(reload),
+		Name:     string(devconfig.ServerCommand),
+		Argv:     nil,
+		Env:      noEnv,
+		PortEnv:  nil,
+		Workers:  false,
+		OnChange: codeOr(Reload, Reload),
+		Reload:   fixedReload(reload),
 	}
 }
 
@@ -228,18 +243,18 @@ func (p Profile) WithOnChange(onChange devconfig.OnChange) (Profile, error) {
 		code = Nothing
 	case devconfig.OnChangeRestart:
 		if !p.Managed() {
-			return Profile{}, fmt.Errorf("on_change %s: %w", onChange, ErrNoProcess)
+			return Profile{}, fmt.Errorf("on_change %s: %w", onChange, errNoProcess)
 		}
 
 		code = Restart
 	case devconfig.OnChangeReload:
 		if p.Reload == nil {
-			return Profile{}, fmt.Errorf("on_change %s with %s: %w", onChange, p.Name, ErrNoReload)
+			return Profile{}, fmt.Errorf("on_change %s with %s: %w", onChange, p.Name, errNoReload)
 		}
 
 		code = Reload
 	default:
-		return Profile{}, fmt.Errorf("%w %q", ErrUnknownOnChange, onChange)
+		return Profile{}, fmt.Errorf("%w %q", errUnknownOnChange, onChange)
 	}
 
 	profileReaction := p.OnChange
@@ -267,23 +282,23 @@ func Detect(
 		return detectAuto(project, cfg, lookPath)
 	case devconfig.ServerOctane:
 		if !project.HasPackage(octanePackage) {
-			return Profile{}, "", ErrOctaneMissing
+			return Profile{}, "", errOctaneMissing
 		}
 
 		return detectOctane(project)
 	case devconfig.ServerFrankenPHP:
-		return FrankenPHPServer(), "", nil
+		return frankenPHPProfile(), "", nil
 	case devconfig.ServerArtisan:
-		return Artisan(), "", nil
+		return artisanProfile(), "", nil
 	case devconfig.ServerCommand:
 		profile, reason, ok := configured(cfg)
 		if !ok {
-			return Profile{}, "", ErrNoCommand
+			return Profile{}, "", errNoCommand
 		}
 
 		return profile, reason, nil
 	default:
-		return Profile{}, "", fmt.Errorf("%w %q", ErrUnknownServer, cfg.Server)
+		return Profile{}, "", fmt.Errorf("%w %q", errUnknownServer, cfg.Server)
 	}
 }
 
@@ -300,14 +315,14 @@ func detectAuto(
 			return Profile{}, "", err
 		}
 
-		return profile, octanePackage + " in composer.lock, " + reason, nil
+		return profile, InComposerLock(octanePackage) + ", " + reason, nil
 	}
 
-	const noOctane = "no " + octanePackage + " in composer.lock"
+	noOctane := "no " + InComposerLock(octanePackage)
 
 	_, err := os.Stat(project.Path(caddyfile))
 	if err == nil {
-		return FrankenPHPServer(), caddyfile + " in the app root, " + noOctane, nil
+		return frankenPHPProfile(), caddyfile + " in the app root, " + noOctane, nil
 	}
 
 	if !errors.Is(err, fs.ErrNotExist) {
@@ -316,35 +331,35 @@ func detectAuto(
 
 	path, err := lookPath(frankenPHPBin)
 	if err == nil {
-		return FrankenPHPServer(), frankenPHPBin + " at " + path + ", " + noOctane, nil
+		return frankenPHPProfile(), frankenPHPBin + " at " + path + ", " + noOctane, nil
 	}
 
-	return Artisan(), noOctane + ", no " + caddyfile + " or " + frankenPHPBin + " binary", nil
+	return artisanProfile(), noOctane + ", no " + caddyfile + " or " + frankenPHPBin + " binary", nil
 }
 
 func configured(cfg devconfig.Serve) (Profile, string, bool) {
-	inFile := " in " + devconfig.FileName
-
 	switch {
 	case cfg.Run != nil:
-		return Command(cfg.Run, cfg.Reload), runKey + inFile, true
+		return commandProfile(cfg.Run, cfg.Reload), InConfig(runKey), true
 	case cfg.Reload != nil:
-		return ExternalReload(cfg.Reload), reloadKey + inFile + " without " + runKey, true
+		return externalReloadProfile(cfg.Reload), InConfig(reloadKey) + " without " + runKey, true
 	default:
-		return Profile{}, "", false
+		var none Profile
+
+		return none, "", false
 	}
 }
 
 func detectOctane(project *laravel.Project) (Profile, string, error) {
-	server, reason, err := octaneServer(project)
+	server, reason, err := readOctaneServer(project)
 	if err != nil {
 		return Profile{}, "", err
 	}
 
-	return Octane(server), reason, nil
+	return octaneProfile(server), reason, nil
 }
 
-func octaneServer(project *laravel.Project) (OctaneServer, string, error) {
+func readOctaneServer(project *laravel.Project) (octaneServer, string, error) {
 	value, err := project.Config(octaneServerKey)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", "", fmt.Errorf("read config('%s'): %w", octaneServerKey, err)
@@ -364,9 +379,9 @@ func octaneServer(project *laravel.Project) (OctaneServer, string, error) {
 		name, reason = string(octaneDefault), "Octane's default server "+string(octaneDefault)
 	}
 
-	server := OctaneServer(name)
-	if !slices.Contains([]OctaneServer{Swoole, RoadRunner, FrankenPHP}, server) {
-		return "", "", fmt.Errorf("%s: %w %q", reason, ErrUnknownOctaneServer, name)
+	server := octaneServer(name)
+	if !slices.Contains([]octaneServer{swoole, roadRunner, frankenPHP}, server) {
+		return "", "", fmt.Errorf("%s: %w %q", reason, errUnknownOctaneServer, name)
 	}
 
 	return server, reason, nil

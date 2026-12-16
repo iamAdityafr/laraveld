@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
+	"github.com/stubbedev/laraveld/version"
 )
 
 const (
@@ -67,10 +68,10 @@ func newConfigCmd(env *Env) *cobra.Command {
 		"decided it, and the files read. Nothing is started.\n\n" +
 		"--" + checkFlag + " only validates the files and exits 0, or 2 with the file and JSON pointer of the " +
 		"first error. --" + schemaFlag + " prints the JSON schema the files are validated against."
-	cmd.Example = "  " + programName + " " + configName + "\n" +
-		"  " + programName + " " + configName + " --env testing\n" +
-		"  " + programName + " " + configName + " --" + checkFlag + "\n" +
-		"  " + programName + " " + configName + " --" + schemaFlag + " > " + devconfig.SchemaFile
+	cmd.Example = "  " + version.Name + " " + configName + "\n" +
+		"  " + version.Name + " " + configName + " --env testing\n" +
+		"  " + version.Name + " " + configName + " --" + checkFlag + "\n" +
+		"  " + version.Name + " " + configName + " --" + schemaFlag + " > " + devconfig.SchemaFile
 	cmd.Args = noArgs
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error { return flags.run(cmd, env) }
 

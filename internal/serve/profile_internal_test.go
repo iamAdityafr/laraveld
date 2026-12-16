@@ -9,6 +9,7 @@ import (
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
+	"github.com/stubbedev/laraveld/internal/laravel/laraveltest"
 	"github.com/stubbedev/laraveld/internal/testfs"
 	"github.com/stubbedev/laraveld/internal/watch"
 )
@@ -22,6 +23,8 @@ const (
 	noOctane      = "no laravel/octane in composer.lock"
 	octaneInLock  = "laravel/octane in composer.lock, "
 	runFromConfig = "serve.run in laraveld.json"
+	testPHP       = "php"
+	phpCLI        = "php-cli"
 )
 
 type app struct {
@@ -36,9 +39,7 @@ type app struct {
 func (a app) project(t *testing.T) *laravel.Project {
 	t.Helper()
 
-	root := t.TempDir()
-	testfs.Write(t, filepath.Join(root, "artisan"), "<?php\n")
-	testfs.Write(t, filepath.Join(root, "composer.lock"), a.lock)
+	root := laraveltest.App(t, laraveltest.Files{laravel.ComposerLockFile: a.lock})
 
 	if a.config != "" {
 		testfs.Mkdir(t, filepath.Join(root, "config"))
@@ -53,7 +54,7 @@ func (a app) project(t *testing.T) *laravel.Project {
 		testfs.Write(t, filepath.Join(root, caddyfile), "localhost\n")
 	}
 
-	return laravel.New(root, laravel.Options{EnvName: "", PHPBin: "", Cache: nil})
+	return laravel.New(root, laravel.Options{EnvName: "", PHP: nil, Cache: nil})
 }
 
 func (a app) lookPath(file string) (string, error) {
@@ -73,195 +74,210 @@ func settings(server devconfig.Server, run, reload devconfig.Command) devconfig.
 	return cfg
 }
 
+type detectCase struct {
+	name    string
+	app     app
+	profile string
+	managed bool
+	reason  string
+	err     error
+}
+
 func TestDetect(t *testing.T) {
 	t.Parallel()
 
-	auto := settings(devconfig.ServerAuto, nil, nil)
-	run := devconfig.Command{"php", "-S", "{host}:{port}"}
-	reload := devconfig.Command{"sudo", "systemctl", "reload", "php-fpm"}
+	cases := slices.Concat(autoCases(), octaneCases(), configuredCases())
 
-	cases := []struct {
-		name    string
-		app     app
-		profile string
-		managed bool
-		reason  string
-		err     error
-	}{
-		{
-			name:    "plain app",
-			app:     app{lock: plainLock, config: "", env: "", caddy: false, onPath: false, settings: auto},
-			profile: "artisan", managed: true, reason: noOctane + ", no Caddyfile or frankenphp binary", err: nil,
-		},
-		{
-			name:    "caddyfile",
-			app:     app{lock: plainLock, config: "", env: "", caddy: true, onPath: false, settings: auto},
-			profile: "frankenphp", managed: true, reason: "Caddyfile in the app root, " + noOctane, err: nil,
-		},
-		{
-			name:    "frankenphp on PATH",
-			app:     app{lock: plainLock, config: "", env: "", caddy: false, onPath: true, settings: auto},
-			profile: "frankenphp", managed: true, reason: "frankenphp at " + frankenPHPAt + ", " + noOctane, err: nil,
-		},
-		{
-			name:    "octane on swoole from .env",
-			app:     app{lock: octaneLock, config: octaneConfig, env: "OCTANE_SERVER=swoole", caddy: true, onPath: true, settings: auto},
-			profile: "octane (swoole)", managed: true, reason: octaneInLock + "OCTANE_SERVER=swoole", err: nil,
-		},
-		{
-			name:    "octane on frankenphp from .env",
-			app:     app{lock: octaneLock, config: octaneConfig, env: "OCTANE_SERVER=frankenphp", caddy: false, onPath: false, settings: auto},
-			profile: "octane (frankenphp)", managed: true, reason: octaneInLock + "OCTANE_SERVER=frankenphp", err: nil,
-		},
-		{
-			name:    "octane on the config default",
-			app:     app{lock: octaneLock, config: octaneConfig, env: "", caddy: false, onPath: false, settings: auto},
-			profile: "octane (roadrunner)", managed: true, reason: octaneInLock + "octane.server=roadrunner", err: nil,
-		},
-		{
-			name:    "octane config pinned over .env",
-			app:     app{lock: octaneLock, config: pinnedConfig, env: "OCTANE_SERVER=frankenphp", caddy: false, onPath: false, settings: auto},
-			profile: "octane (swoole)", managed: true, reason: octaneInLock + "octane.server=swoole", err: nil,
-		},
-		{
-			name:    "octane without published config",
-			app:     app{lock: octaneLock, config: "", env: "", caddy: false, onPath: false, settings: auto},
-			profile: "octane (roadrunner)", managed: true, reason: octaneInLock + "Octane's default server roadrunner", err: nil,
-		},
-		{
-			name:    "octane on an unknown server",
-			app:     app{lock: octaneLock, config: octaneConfig, env: "OCTANE_SERVER=nginx", caddy: false, onPath: false, settings: auto},
-			profile: "", managed: false, reason: "", err: ErrUnknownOctaneServer,
-		},
-		{
-			name: "config names artisan in an octane app",
-			app: app{
-				lock: octaneLock, config: octaneConfig, env: "OCTANE_SERVER=swoole", caddy: false, onPath: false,
-				settings: settings(devconfig.ServerArtisan, nil, nil),
-			},
-			profile: "artisan", managed: true, reason: "", err: nil,
-		},
-		{
-			name: "config names octane without octane",
-			app: app{
-				lock: plainLock, config: "", env: "", caddy: false, onPath: false,
-				settings: settings(devconfig.ServerOctane, nil, nil),
-			},
-			profile: "", managed: false, reason: "", err: ErrOctaneMissing,
-		},
-		{
-			name: "serve.run beats octane",
-			app: app{
-				lock: octaneLock, config: octaneConfig, env: "", caddy: false, onPath: false,
-				settings: settings(devconfig.ServerAuto, run, nil),
-			},
-			profile: "command", managed: true, reason: runFromConfig, err: nil,
-		},
-		{
-			name: "serve.reload without serve.run",
-			app: app{
-				lock: plainLock, config: "", env: "", caddy: false, onPath: false,
-				settings: settings(devconfig.ServerCommand, nil, reload),
-			},
-			profile: "command", managed: false, reason: "serve.reload in laraveld.json without serve.run", err: nil,
-		},
-		{
-			name: "command without a command",
-			app: app{
-				lock: plainLock, config: "", env: "", caddy: false, onPath: false,
-				settings: settings(devconfig.ServerCommand, nil, nil),
-			},
-			profile: "", managed: false, reason: "", err: ErrNoCommand,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			profile, reason, err := Detect(tc.app.project(t), tc.app.settings, tc.app.lookPath)
-			if !errors.Is(err, tc.err) {
-				t.Fatalf("err = %v, want %v", err, tc.err)
+			profile, reason, err := Detect(test.app.project(t), test.app.settings, test.app.lookPath)
+			if !errors.Is(err, test.err) {
+				t.Fatalf("err = %v, want %v", err, test.err)
 			}
 
-			if profile.Name != tc.profile || profile.Managed() != tc.managed || reason != tc.reason {
+			if profile.Name != test.profile || profile.Managed() != test.managed || reason != test.reason {
 				t.Fatalf("Detect = %q managed=%v (%q), want %q managed=%v (%q)",
-					profile.Name, profile.Managed(), reason, tc.profile, tc.managed, tc.reason)
+					profile.Name, profile.Managed(), reason, test.profile, test.managed, test.reason)
 			}
 		})
 	}
 }
 
+func autoCases() []detectCase {
+	auto := settings(devconfig.ServerAuto, nil, nil)
+	artisan := string(devconfig.ServerArtisan)
+
+	return []detectCase{
+		{
+			name:    "plain app",
+			app:     app{lock: plainLock, config: "", env: "", caddy: false, onPath: false, settings: auto},
+			profile: artisan, managed: true, reason: noOctane + ", no Caddyfile or frankenphp binary", err: nil,
+		},
+		{
+			name:    "caddyfile",
+			app:     app{lock: plainLock, config: "", env: "", caddy: true, onPath: false, settings: auto},
+			profile: frankenPHPBin, managed: true, reason: "Caddyfile in the app root, " + noOctane, err: nil,
+		},
+		{
+			name:    "frankenphp on PATH",
+			app:     app{lock: plainLock, config: "", env: "", caddy: false, onPath: true, settings: auto},
+			profile: frankenPHPBin, managed: true, reason: "frankenphp at " + frankenPHPAt + ", " + noOctane, err: nil,
+		},
+	}
+}
+
+func octaneCases() []detectCase {
+	octaneApp := func(config, env string, found bool) app {
+		auto := settings(devconfig.ServerAuto, nil, nil)
+
+		return app{lock: octaneLock, config: config, env: env, caddy: found, onPath: found, settings: auto}
+	}
+
+	return []detectCase{
+		{
+			name: "octane on swoole from .env", app: octaneApp(octaneConfig, "OCTANE_SERVER=swoole", true),
+			profile: "octane (swoole)", managed: true, reason: octaneInLock + "OCTANE_SERVER=swoole", err: nil,
+		},
+		{
+			name: "octane on frankenphp from .env", app: octaneApp(octaneConfig, "OCTANE_SERVER=frankenphp", false),
+			profile: "octane (frankenphp)", managed: true, reason: octaneInLock + "OCTANE_SERVER=frankenphp", err: nil,
+		},
+		{
+			name: "octane on the config default", app: octaneApp(octaneConfig, "", false),
+			profile: "octane (roadrunner)", managed: true, reason: octaneInLock + "octane.server=roadrunner", err: nil,
+		},
+		{
+			name: "octane config pinned over .env", app: octaneApp(pinnedConfig, "OCTANE_SERVER=frankenphp", false),
+			profile: "octane (swoole)", managed: true, reason: octaneInLock + "octane.server=swoole", err: nil,
+		},
+		{
+			name: "octane without published config", app: octaneApp("", "", false),
+			profile: "octane (roadrunner)", managed: true, reason: octaneInLock + "Octane's default server roadrunner",
+			err: nil,
+		},
+		{
+			name: "octane on an unknown server", app: octaneApp(octaneConfig, "OCTANE_SERVER=nginx", false),
+			profile: "", managed: false, reason: "", err: errUnknownOctaneServer,
+		},
+	}
+}
+
+func configuredCases() []detectCase {
+	run := devconfig.Command{testPHP, "-S", "{host}:{port}"}
+	reload := devconfig.Command{"sudo", "systemctl", "reload", "php-fpm"}
+	command := string(devconfig.ServerCommand)
+	configured := func(lock, config, env string, cfg devconfig.Serve) app {
+		return app{lock: lock, config: config, env: env, caddy: false, onPath: false, settings: cfg}
+	}
+
+	return []detectCase{
+		{
+			name: "config names artisan in an octane app",
+			app: configured(octaneLock, octaneConfig, "OCTANE_SERVER=swoole",
+				settings(devconfig.ServerArtisan, nil, nil)),
+			profile: string(devconfig.ServerArtisan), managed: true, reason: "", err: nil,
+		},
+		{
+			name:    "config names octane without octane",
+			app:     configured(plainLock, "", "", settings(devconfig.ServerOctane, nil, nil)),
+			profile: "", managed: false, reason: "", err: errOctaneMissing,
+		},
+		{
+			name:    "serve.run beats octane",
+			app:     configured(octaneLock, octaneConfig, "", settings(devconfig.ServerAuto, run, nil)),
+			profile: command, managed: true, reason: runFromConfig, err: nil,
+		},
+		{
+			name:    "serve.reload without serve.run",
+			app:     configured(plainLock, "", "", settings(devconfig.ServerCommand, nil, reload)),
+			profile: command, managed: false, reason: "serve.reload in laraveld.json without serve.run", err: nil,
+		},
+		{
+			name:    "command without a command",
+			app:     configured(plainLock, "", "", settings(devconfig.ServerCommand, nil, nil)),
+			profile: "", managed: false, reason: "", err: errNoCommand,
+		},
+	}
+}
+
+type argvCase struct {
+	name    string
+	profile Profile
+	options Options
+	argv    []string
+	env     []string
+	reload  []string
+}
+
 func TestArgv(t *testing.T) {
 	t.Parallel()
 
-	local := Options{PHP: devconfig.Command{"php"}, Host: "127.0.0.1", Port: 8000, Workers: 2}
-	cli := Options{PHP: devconfig.Command{"frankenphp", "php-cli"}, Host: "::1", Port: 9000, Workers: 4}
-	custom := Command(devconfig.Command{"php", "-S", "{host}:{port}", "-t", "public"}, nil)
-
-	cases := []struct {
-		name    string
-		profile Profile
-		options Options
-		argv    []string
-		env     []string
-		reload  []string
-	}{
-		{
-			name: "octane swoole", profile: Octane(Swoole), options: local,
-			argv: []string{
-				"php", "artisan", "octane:start", "--server=swoole", "--host=127.0.0.1", "--port=8000", "--workers=2",
-			},
-			env:    nil,
-			reload: []string{"php", "artisan", "octane:reload", "--server=swoole"},
-		},
-		{
-			name: "octane frankenphp through php-cli", profile: Octane(FrankenPHP), options: cli,
-			argv: []string{
-				"frankenphp", "php-cli", "artisan", "octane:start", "--server=frankenphp", "--host=::1",
-				"--port=9000", "--workers=4",
-			},
-			env:    nil,
-			reload: []string{"frankenphp", "php-cli", "artisan", "octane:reload", "--server=frankenphp"},
-		},
-		{
-			name: "frankenphp", profile: FrankenPHPServer(), options: cli,
-			argv:   []string{"frankenphp", "php-server", "--listen", "[::1]:9000", "--root", "public"},
-			env:    nil,
-			reload: nil,
-		},
-		{
-			name: "artisan", profile: Artisan(), options: local,
-			argv:   []string{"php", "artisan", "serve", "--host=127.0.0.1", "--port=8000"},
-			env:    nil,
-			reload: nil,
-		},
-		{
-			name: "command", profile: custom, options: local,
-			argv:   []string{"php", "-S", "127.0.0.1:8000", "-t", "public"},
-			env:    []string{"PORT=8000"},
-			reload: nil,
-		},
-	}
-
-	for _, tc := range cases {
-		if got := tc.profile.Argv(tc.options); !slices.Equal(got, tc.argv) {
-			t.Errorf("%s: Argv = %q, want %q", tc.name, got, tc.argv)
+	for _, test := range argvCases() {
+		if got := test.profile.Argv(test.options); !slices.Equal(got, test.argv) {
+			t.Errorf("%s: Argv = %q, want %q", test.name, got, test.argv)
 		}
 
-		if got := tc.profile.Env(tc.options); !slices.Equal(got, tc.env) {
-			t.Errorf("%s: Env = %q, want %q", tc.name, got, tc.env)
+		if got := test.profile.Env(test.options); !slices.Equal(got, test.env) {
+			t.Errorf("%s: Env = %q, want %q", test.name, got, test.env)
 		}
 
-		if (tc.profile.Reload == nil) != (tc.reload == nil) {
-			t.Errorf("%s: has reload = %v, want %v", tc.name, tc.profile.Reload != nil, tc.reload != nil)
+		if (test.profile.Reload == nil) != (test.reload == nil) {
+			t.Errorf("%s: has reload = %v, want %v", test.name, test.profile.Reload != nil, test.reload != nil)
 
 			continue
 		}
 
-		if tc.reload != nil && !slices.Equal(tc.profile.Reload(tc.options), tc.reload) {
-			t.Errorf("%s: Reload = %q, want %q", tc.name, tc.profile.Reload(tc.options), tc.reload)
+		if test.reload != nil && !slices.Equal(test.profile.Reload(test.options), test.reload) {
+			t.Errorf("%s: Reload = %q, want %q", test.name, test.profile.Reload(test.options), test.reload)
 		}
+	}
+}
+
+func argvCases() []argvCase {
+	local := testOptions()
+	cli := Options{Host: "::1", Port: 9000, PHP: devconfig.Command{frankenPHPBin, phpCLI}, Workers: 4}
+	artisan := laravel.ArtisanFile
+
+	return []argvCase{
+		{
+			name: "octane swoole", profile: octaneProfile(swoole), options: local,
+			argv: []string{
+				testPHP, artisan, "octane:start", "--server=swoole", "--host=127.0.0.1", "--port=8000", "--workers=2",
+			},
+			env:    nil,
+			reload: []string{testPHP, artisan, "octane:reload", "--server=swoole"},
+		},
+		{
+			name: "octane frankenphp through php-cli", profile: octaneProfile(frankenPHP), options: cli,
+			argv: []string{
+				frankenPHPBin, phpCLI, artisan, "octane:start", "--server=frankenphp", "--host=::1",
+				"--port=9000", "--workers=4",
+			},
+			env:    nil,
+			reload: []string{frankenPHPBin, phpCLI, artisan, "octane:reload", "--server=frankenphp"},
+		},
+		{
+			name: frankenPHPBin, profile: frankenPHPProfile(), options: cli,
+			argv:   []string{frankenPHPBin, "php-server", "--listen", "[::1]:9000", "--root", publicDir},
+			env:    nil,
+			reload: nil,
+		},
+		{
+			name: artisan, profile: artisanProfile(), options: local,
+			argv:   []string{testPHP, artisan, "serve", "--host=127.0.0.1", "--port=8000"},
+			env:    nil,
+			reload: nil,
+		},
+		{
+			name:    string(devconfig.ServerCommand),
+			profile: commandProfile(devconfig.Command{testPHP, "-S", "{host}:{port}", "-t", publicDir}, nil),
+			options: local,
+			argv:    []string{testPHP, "-S", "127.0.0.1:8000", "-t", publicDir},
+			env:     []string{"PORT=8000"},
+			reload:  nil,
+		},
 	}
 }
 
@@ -275,34 +291,54 @@ func TestReactions(t *testing.T) {
 		onChange devconfig.OnChange
 		want     [3]Reaction
 	}{
-		{"octane swoole", Octane(Swoole), devconfig.OnChangeAuto, [3]Reaction{Reload, Restart, Restart}},
-		{"octane roadrunner", Octane(RoadRunner), devconfig.OnChangeAuto, [3]Reaction{Reload, Restart, Restart}},
-		{"octane frankenphp", Octane(FrankenPHP), devconfig.OnChangeAuto, [3]Reaction{Restart, Restart, Restart}},
-		{"octane frankenphp reload", Octane(FrankenPHP), devconfig.OnChangeReload, [3]Reaction{Reload, Restart, Restart}},
-		{"octane swoole restart", Octane(Swoole), devconfig.OnChangeRestart, [3]Reaction{Restart, Restart, Restart}},
-		{"octane swoole none", Octane(Swoole), devconfig.OnChangeNone, [3]Reaction{Nothing, Restart, Restart}},
-		{"frankenphp", FrankenPHPServer(), devconfig.OnChangeAuto, [3]Reaction{Nothing, Restart, Restart}},
-		{"frankenphp restart", FrankenPHPServer(), devconfig.OnChangeRestart, [3]Reaction{Restart, Restart, Restart}},
-		{"artisan", Artisan(), devconfig.OnChangeAuto, [3]Reaction{Nothing, Nothing, Nothing}},
-		{"artisan restart", Artisan(), devconfig.OnChangeRestart, [3]Reaction{Restart, Nothing, Nothing}},
-		{"command", Command(reload, nil), devconfig.OnChangeAuto, [3]Reaction{Restart, Restart, Restart}},
-		{"command none", Command(reload, nil), devconfig.OnChangeNone, [3]Reaction{Nothing, Restart, Restart}},
-		{"command reload", Command(reload, reload), devconfig.OnChangeReload, [3]Reaction{Reload, Restart, Restart}},
-		{"external", ExternalReload(reload), devconfig.OnChangeAuto, [3]Reaction{Reload, Reload, Reload}},
-		{"external none", ExternalReload(reload), devconfig.OnChangeNone, [3]Reaction{Nothing, Reload, Reload}},
+		{"octane swoole", octaneProfile(swoole), devconfig.OnChangeAuto, [3]Reaction{Reload, Restart, Restart}},
+		{"octane roadrunner", octaneProfile(roadRunner), devconfig.OnChangeAuto, [3]Reaction{Reload, Restart, Restart}},
+		{
+			"octane frankenphp",
+			octaneProfile(frankenPHP),
+			devconfig.OnChangeAuto,
+			[3]Reaction{Restart, Restart, Restart},
+		},
+		{
+			"octane frankenphp reload",
+			octaneProfile(frankenPHP),
+			devconfig.OnChangeReload,
+			[3]Reaction{Reload, Restart, Restart},
+		},
+		{
+			"octane swoole restart",
+			octaneProfile(swoole),
+			devconfig.OnChangeRestart,
+			[3]Reaction{Restart, Restart, Restart},
+		},
+		{"octane swoole none", octaneProfile(swoole), devconfig.OnChangeNone, [3]Reaction{Nothing, Restart, Restart}},
+		{"frankenphp", frankenPHPProfile(), devconfig.OnChangeAuto, [3]Reaction{Nothing, Restart, Restart}},
+		{"frankenphp restart", frankenPHPProfile(), devconfig.OnChangeRestart, [3]Reaction{Restart, Restart, Restart}},
+		{"artisan", artisanProfile(), devconfig.OnChangeAuto, [3]Reaction{Nothing, Nothing, Nothing}},
+		{"artisan restart", artisanProfile(), devconfig.OnChangeRestart, [3]Reaction{Restart, Nothing, Nothing}},
+		{"command", commandProfile(reload, nil), devconfig.OnChangeAuto, [3]Reaction{Restart, Restart, Restart}},
+		{"command none", commandProfile(reload, nil), devconfig.OnChangeNone, [3]Reaction{Nothing, Restart, Restart}},
+		{
+			"command reload",
+			commandProfile(reload, reload),
+			devconfig.OnChangeReload,
+			[3]Reaction{Reload, Restart, Restart},
+		},
+		{"external", externalReloadProfile(reload), devconfig.OnChangeAuto, [3]Reaction{Reload, Reload, Reload}},
+		{"external none", externalReloadProfile(reload), devconfig.OnChangeNone, [3]Reaction{Nothing, Reload, Reload}},
 	}
 
-	for _, tc := range cases {
-		profile, err := tc.profile.WithOnChange(tc.onChange)
+	for _, test := range cases {
+		profile, err := test.profile.WithOnChange(test.onChange)
 		if err != nil {
-			t.Errorf("%s: WithOnChange(%s): %v", tc.name, tc.onChange, err)
+			t.Errorf("%s: WithOnChange(%s): %v", test.name, test.onChange, err)
 
 			continue
 		}
 
-		for i, kind := range []watch.Kind{watch.Code, watch.Env, watch.Dependencies} {
-			if got := profile.OnChange(kind); got != tc.want[i] {
-				t.Errorf("%s: kind %d reacts %s, want %s", tc.name, kind, got, tc.want[i])
+		for nth, kind := range []watch.Kind{watch.Code, watch.Env, watch.Dependencies} {
+			if got := profile.OnChange(kind); got != test.want[nth] {
+				t.Errorf("%s: kind %d reacts %s, want %s", test.name, kind, got, test.want[nth])
 			}
 		}
 	}
@@ -316,17 +352,21 @@ func TestWithOnChangeRejects(t *testing.T) {
 		onChange devconfig.OnChange
 		err      error
 	}{
-		{Artisan(), devconfig.OnChangeReload, ErrNoReload},
-		{FrankenPHPServer(), devconfig.OnChangeReload, ErrNoReload},
-		{Command(devconfig.Command{"true"}, nil), devconfig.OnChangeReload, ErrNoReload},
-		{ExternalReload(devconfig.Command{"true"}), devconfig.OnChangeRestart, ErrNoProcess},
-		{Artisan(), devconfig.OnChange("sometimes"), ErrUnknownOnChange},
+		{artisanProfile(), devconfig.OnChangeReload, errNoReload},
+		{frankenPHPProfile(), devconfig.OnChangeReload, errNoReload},
+		{commandProfile(devconfig.Command{trueCmd}, nil), devconfig.OnChangeReload, errNoReload},
+		{externalReloadProfile(devconfig.Command{trueCmd}), devconfig.OnChangeRestart, errNoProcess},
+		{artisanProfile(), devconfig.OnChange("sometimes"), errUnknownOnChange},
 	}
 
-	for _, tc := range cases {
-		_, err := tc.profile.WithOnChange(tc.onChange)
-		if !errors.Is(err, tc.err) {
-			t.Errorf("%s with on_change %s: err = %v, want %v", tc.profile.Name, tc.onChange, err, tc.err)
+	for _, test := range cases {
+		_, err := test.profile.WithOnChange(test.onChange)
+		if !errors.Is(err, test.err) {
+			t.Errorf("%s with on_change %s: err = %v, want %v", test.profile.Name, test.onChange, err, test.err)
 		}
 	}
+}
+
+func testOptions() Options {
+	return Options{Host: "127.0.0.1", Port: 8000, PHP: devconfig.Command{testPHP}, Workers: 2}
 }

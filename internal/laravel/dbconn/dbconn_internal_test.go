@@ -55,7 +55,7 @@ func TestOpenCreatesMissingSQLiteFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	proj := laravel.New(dir, laravel.Options{EnvName: "", PHPBin: "", Cache: nil})
+	proj := laravel.New(dir, laravel.Options{EnvName: "", PHP: nil, Cache: nil})
 
 	sqlDB, err := OpenPinged(t.Context(), proj, "")
 	if err != nil {

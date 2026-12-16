@@ -13,9 +13,10 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
-	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/rundir"
 	"github.com/stubbedev/laraveld/internal/stack"
 	"github.com/stubbedev/laraveld/internal/watch"
+	"github.com/stubbedev/laraveld/version"
 )
 
 const (
@@ -54,13 +55,13 @@ func newUpCmd(env *Env) *cobra.Command {
 		"--" + onlyFlag + " and --" + exceptFlag + " take part names; " + queueName + " selects every group. " +
 		"Every port is resolved before anything starts, and two parts on one port is an error. " +
 		"A part that gives up stays down until the next change while the others run.\n" +
-		"Output is prefixed with the part's name; with --json, lifecycle events are JSON lines on stdout and " +
+		"Output is prefixed with the part's name; with --" + jsonFlag + ", lifecycle events are JSON lines on stdout and " +
 		"the parts' output goes to stderr.\nSIGINT or SIGTERM stops every part and exits 0; a second one " +
 		"kills what is left and exits 130. A part runs in one command per app: " + upName + " or the part's own " +
 		"command; a second one for it exits 1."
-	cmd.Example = "  " + programName + " " + upName + "\n" +
-		"  " + programName + " " + upName + " --" + exceptFlag + " " + stack.ViteName + "\n" +
-		"  " + programName + " " + upName + " --" + onlyFlag + " " + serveName + "," + queueName
+	cmd.Example = "  " + version.Name + " " + upName + "\n" +
+		"  " + version.Name + " " + upName + " --" + exceptFlag + " " + stack.ViteName + "\n" +
+		"  " + version.Name + " " + upName + " --" + onlyFlag + " " + serveName + "," + queueName
 	cmd.Args = noArgs
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error { return flags.run(cmd.Context(), env) }
 
@@ -82,7 +83,7 @@ func (f *upFlags) run(ctx context.Context, env *Env) error {
 
 	parts, err := stack.Plan(app.project, app.cfg, f.only, f.except)
 	if errors.Is(err, stack.ErrUnknownPart) {
-		return &NotFoundError{Advice: Advice{}, Err: err}
+		return notFound(err)
 	}
 
 	if err != nil {
@@ -94,14 +95,14 @@ func (f *upFlags) run(ctx context.Context, env *Env) error {
 		return err
 	}
 
-	var states []runtime.Part
+	var states []rundir.Part
 	for _, unit := range units {
 		states = append(states, unit.plannedPart.parts...)
 	}
 
 	return withDevSession(ctx, env, devOwner{root: app.root, command: upName, parts: states},
 		func(ctx context.Context, dev *devSession) error {
-			err := checkListeners(states)
+			err := checkListeners(ctx, states)
 			if err != nil {
 				return err
 			}
@@ -111,15 +112,15 @@ func (f *upFlags) run(ctx context.Context, env *Env) error {
 }
 
 func planUnits(env *Env, app loadedApp, bundles [][]stack.Part) ([]plannedUnit, error) {
-	units := make([]plannedUnit, len(bundles))
+	units := make([]plannedUnit, 0, len(bundles))
 
-	for i, parts := range bundles {
+	for _, parts := range bundles {
 		planned, err := planUnit(env, app, parts)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", strings.Join(stack.Names(parts), ", "), err)
 		}
 
-		units[i] = plannedUnit{plannedPart: planned, parts: parts}
+		units = append(units, plannedUnit{plannedPart: planned, parts: parts})
 	}
 
 	return units, nil
@@ -138,7 +139,7 @@ func planUnit(env *Env, app loadedApp, parts []stack.Part) (plannedPart, error) 
 		return plan.part(), nil
 	case stack.Queue:
 		return planQueueUnit(env, app, parts)
-	case stack.WS:
+	case stack.WebSocket:
 		plan, err := planWS(env, app, configuredWS())
 		if err != nil {
 			return plannedPart{}, err
@@ -176,7 +177,7 @@ func planQueueUnit(env *Env, app loadedApp, parts []stack.Part) (plannedPart, er
 	return plan.part(), nil
 }
 
-func checkListeners(parts []runtime.Part) error {
+func checkListeners(ctx context.Context, parts []rundir.Part) error {
 	owners := map[int]string{}
 
 	for _, part := range parts {
@@ -186,7 +187,7 @@ func checkListeners(parts []runtime.Part) error {
 
 		if owner, taken := owners[part.Port]; taken {
 			return &ConflictError{
-				Advice: Advice{},
+				Advice: noAdvice(),
 				Err:    fmt.Errorf("%s and %s %w %d", owner, part.Name, errPortClash, part.Port),
 			}
 		}
@@ -194,7 +195,7 @@ func checkListeners(parts []runtime.Part) error {
 		owners[part.Port] = part.Name
 	}
 
-	return checkListening(parts)
+	return checkListening(ctx, parts)
 }
 
 func runStack(ctx context.Context, env *Env, app loadedApp, dev *devSession, planned []plannedUnit) error {
@@ -233,15 +234,15 @@ func runStack(ctx context.Context, env *Env, app loadedApp, dev *devSession, pla
 	lifecycle.Statusf("running %s", strings.Join(names, ", "))
 
 	var (
-		mu       sync.Mutex
-		eventErr error
+		recording sync.Mutex
+		eventErr  error
 	)
 
 	runErr := stack.Run(ctx, units, changes, dev.restarts, func(event stack.Event) {
 		err := lifecycle.Event(event)
 
-		mu.Lock()
-		defer mu.Unlock()
+		recording.Lock()
+		defer recording.Unlock()
 
 		eventErr = cmp.Or(eventErr, err)
 	})

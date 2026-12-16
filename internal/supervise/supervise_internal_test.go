@@ -12,79 +12,40 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/stubbedev/laraveld/internal/clock"
+	"github.com/stubbedev/laraveld/internal/clock/clocktest"
 	"github.com/stubbedev/laraveld/internal/procgroup"
+	"github.com/stubbedev/laraveld/internal/testwait"
 	"github.com/stubbedev/laraveld/internal/watch"
+	"github.com/stubbedev/laraveld/internal/watch/watchtest"
 )
 
 const (
-	testTimeout = 10 * time.Second
-	pollEvery   = 10 * time.Millisecond
 	testGrace   = time.Second
 	testName    = "worker"
 	crashCode   = 3
 	sleepLong   = "exec sleep 300"
 	eventBuffer = 64
-	timerBuffer = 8
 	killedCode  = 128 + int(syscall.SIGKILL)
 )
 
-func wantBackoffs() []time.Duration {
-	return []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, maxBackoff}
-}
+var (
+	errWatchGone = errors.New("inotify gone")
+	errNoPHP     = errors.New("no php")
+)
 
 type startFunc = func(ctx context.Context, stderr io.Writer) (*procgroup.Group, error)
 
 type onChangeFunc = func(ctx context.Context, b watch.Batch, g *procgroup.Group) Action
 
-type fakeTimer struct {
-	delay time.Duration
-	fire  chan time.Time
-}
-
-type fakeClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	timers chan fakeTimer
-}
-
-func newFakeClock() *fakeClock {
-	return &fakeClock{
-		mu:     sync.Mutex{},
-		now:    time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
-		timers: make(chan fakeTimer, timerBuffer),
-	}
-}
-
-func (c *fakeClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	return c.now
-}
-
-func (c *fakeClock) advance(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.now = c.now.Add(d)
-}
-
-func (c *fakeClock) Timer(d time.Duration) (<-chan time.Time, func()) {
-	timer := fakeTimer{delay: d, fire: make(chan time.Time, 1)}
-	c.timers <- timer
-
-	return timer.fire, func() {}
-}
-
 type runner struct {
 	t        *testing.T
-	clock    *fakeClock
+	clock    *clocktest.Fake
 	events   chan Event
 	cancel   context.CancelFunc
 	finished chan struct{}
@@ -100,7 +61,7 @@ func supervise(t *testing.T, start startFunc, changes <-chan watch.Batch, onChan
 
 	sup := &runner{
 		t:        t,
-		clock:    newFakeClock(),
+		clock:    clocktest.New(time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)),
 		events:   events,
 		cancel:   cancel,
 		finished: make(chan struct{}),
@@ -122,12 +83,12 @@ func supervise(t *testing.T, start startFunc, changes <-chan watch.Batch, onChan
 	go func() {
 		defer close(sup.finished)
 
-		sup.err = run(ctx, proc, sup.clock)
+		sup.err = supervised(ctx, proc, sup.clock)
 	}()
 
 	t.Cleanup(func() {
 		cancel()
-		requireClosed(t, sup.finished)
+		testwait.Closed(t, sup.finished)
 	})
 
 	return sup
@@ -148,14 +109,7 @@ func shStart(script string, stdout io.Writer) startFunc {
 func (sup *runner) next(want Kind) Event {
 	sup.t.Helper()
 
-	var event Event
-
-	select {
-	case event = <-sup.events:
-	case <-time.After(testTimeout):
-		sup.t.Fatalf("no %s event within %v", want, testTimeout)
-	}
-
+	event, _ := testwait.Receive(sup.t, sup.events)
 	if event.Kind != want {
 		sup.t.Fatalf("event %s, want %s", event, want)
 	}
@@ -182,46 +136,16 @@ func (sup *runner) restarted(reason Reason, previous Event) Event {
 	return event
 }
 
-func (sup *runner) timer(want time.Duration) fakeTimer {
-	sup.t.Helper()
-
-	var timer fakeTimer
-
-	select {
-	case timer = <-sup.clock.timers:
-	case <-time.After(testTimeout):
-		sup.t.Fatalf("no timer of %v within %v", want, testTimeout)
-	}
-
-	if timer.delay != want {
-		sup.t.Fatalf("timer of %v, want %v", timer.delay, want)
-	}
-
-	return timer
-}
-
 func (sup *runner) fire(want time.Duration) {
 	sup.t.Helper()
 
-	timer := sup.timer(want)
-	sup.clock.advance(want)
-	timer.fire <- sup.clock.Now()
-}
-
-func (sup *runner) requireNoTimer() {
-	sup.t.Helper()
-
-	select {
-	case timer := <-sup.clock.timers:
-		sup.t.Fatalf("unexpected timer of %v", timer.delay)
-	default:
-	}
+	sup.clock.Next(sup.t, want).Fire()
 }
 
 func (sup *runner) result() error {
 	sup.t.Helper()
 
-	requireClosed(sup.t, sup.finished)
+	testwait.Closed(sup.t, sup.finished)
 
 	return sup.err
 }
@@ -241,7 +165,7 @@ func (sup *runner) stop(running Event) {
 		sup.t.Fatalf("run after cancel: %v", err)
 	}
 
-	requireGone(sup.t, running.PID)
+	testwait.Gone(sup.t, running.PID)
 }
 
 func (sup *runner) crash(previous Event, crashes int, delay time.Duration) Event {
@@ -263,7 +187,10 @@ func (sup *runner) crashUntilGaveUp(started Event) Event {
 	sup.t.Helper()
 
 	running := started
-	for crash, delay := range wantBackoffs()[:maxCrashes-1] {
+
+	for crash := range maxCrashes - 1 {
+		delay := clock.Backoff(crash + 1)
+
 		running = sup.crash(running, crash+1, delay)
 	}
 
@@ -274,7 +201,7 @@ func (sup *runner) crashUntilGaveUp(started Event) Event {
 		sup.t.Fatalf("gave up with %s, want exit code %d after %d crashes", gaveUp, crashCode, maxCrashes)
 	}
 
-	sup.requireNoTimer()
+	sup.clock.NoNext(sup.t)
 
 	return gaveUp
 }
@@ -290,37 +217,6 @@ func (sup *runner) requireExit(code int) Event {
 	return exited
 }
 
-func batch(paths ...string) watch.Batch {
-	return watch.Batch{Paths: paths, At: time.Time{}, Err: nil}
-}
-
-func alive(pid int) bool {
-	return !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
-}
-
-func requireGone(t *testing.T, pid int) {
-	t.Helper()
-
-	deadline := time.Now().Add(testTimeout)
-	for alive(pid) {
-		if time.Now().After(deadline) {
-			t.Fatalf("pid %d still exists after %v", pid, testTimeout)
-		}
-
-		time.Sleep(pollEvery)
-	}
-}
-
-func requireClosed(t *testing.T, done <-chan struct{}) {
-	t.Helper()
-
-	select {
-	case <-done:
-	case <-time.After(testTimeout):
-		t.Fatalf("not closed within %v", testTimeout)
-	}
-}
-
 func lineReader(t *testing.T) (*bufio.Reader, *os.File) {
 	t.Helper()
 
@@ -334,7 +230,7 @@ func lineReader(t *testing.T) (*bufio.Reader, *os.File) {
 		_ = writer.Close()
 	})
 
-	deadlineErr := reader.SetReadDeadline(time.Now().Add(testTimeout))
+	deadlineErr := reader.SetReadDeadline(time.Now().Add(testwait.Timeout))
 	if deadlineErr != nil {
 		t.Fatalf("set read deadline: %v", deadlineErr)
 	}
@@ -362,14 +258,14 @@ func TestChangeRestartsWithNewPID(t *testing.T) {
 	started := sup.next(Started)
 
 	paths := []string{"app/a.php", "app/b.php", "app/c.php", "app/d.php", "app/e.php", "app/f.php"}
-	changes <- batch(paths...)
+	changes <- watchtest.Batch(paths...)
 
 	restarted := sup.restarted(ReasonChange, started)
 	if !slices.Equal(restarted.Paths, paths[:maxReportedPaths]) {
 		t.Fatalf("restart paths %q, want %q", restarted.Paths, paths[:maxReportedPaths])
 	}
 
-	requireGone(t, started.PID)
+	testwait.Gone(t, started.PID)
 	sup.stop(restarted)
 }
 
@@ -380,8 +276,8 @@ func (sup *runner) requestRestart() <-chan struct{} {
 
 	select {
 	case sup.restarts <- done:
-	case <-time.After(testTimeout):
-		sup.t.Fatalf("restart request not taken within %v", testTimeout)
+	case <-time.After(testwait.Timeout):
+		sup.t.Fatalf("restart request not taken within %v", testwait.Timeout)
 	}
 
 	return done
@@ -396,8 +292,8 @@ func TestARestartRequestRestartsAndIsAnsweredOnceStarted(t *testing.T) {
 	done := sup.requestRestart()
 	restarted := sup.restarted(ReasonRequest, started)
 
-	requireClosed(t, done)
-	requireGone(t, started.PID)
+	testwait.Closed(t, done)
+	testwait.Gone(t, started.PID)
 	sup.stop(restarted)
 }
 
@@ -411,7 +307,7 @@ func TestARestartRequestStartsAProcessThatGaveUp(t *testing.T) {
 	done := sup.requestRestart()
 
 	sup.restarted(ReasonRequest, gaveUp)
-	requireClosed(t, done)
+	testwait.Closed(t, done)
 }
 
 func TestChangeDuringSlowStopRestartsOnceMore(t *testing.T) {
@@ -437,13 +333,13 @@ func TestChangeDuringSlowStopRestartsOnceMore(t *testing.T) {
 		t.Fatalf("child printed %q, want ready", got)
 	}
 
-	changes <- batch("app/first.php")
+	changes <- watchtest.Batch("app/first.php")
 
 	if got := readLine(t, reader); got != "term" {
 		t.Fatalf("child printed %q, want term", got)
 	}
 
-	changes <- batch("app/second.php")
+	changes <- watchtest.Batch("app/second.php")
 
 	first := sup.restarted(ReasonChange, started)
 	second := sup.restarted(ReasonChange, first)
@@ -475,15 +371,10 @@ func TestIgnoreKeepsTheProcessRunning(t *testing.T) {
 
 	started := sup.next(Started)
 
-	changes <- batch("app/a.php")
+	changes <- watchtest.Batch("app/a.php")
 
-	select {
-	case pid := <-asked:
-		if pid != started.PID {
-			t.Fatalf("OnChange got pid %d, want %d", pid, started.PID)
-		}
-	case <-time.After(testTimeout):
-		t.Fatalf("OnChange not asked within %v", testTimeout)
+	if pid, _ := testwait.Receive(t, asked); pid != started.PID {
+		t.Fatalf("OnChange got pid %d, want %d", pid, started.PID)
 	}
 
 	sup.stop(started)
@@ -511,13 +402,13 @@ func TestCrashLoopBacksOffGivesUpAndRestartsOnChange(t *testing.T) {
 		t.Fatalf("gave up with stderr %q, want %q", gaveUp.Stderr, want)
 	}
 
-	changes <- batch("app/fixed.php")
+	changes <- watchtest.Batch("app/fixed.php")
 
 	restarted := sup.restarted(ReasonChange, gaveUp)
 	sup.crash(restarted, 1, time.Second)
 	sup.requireExit(crashCode)
 	sup.next(Backoff)
-	sup.timer(2 * time.Second)
+	sup.clock.Next(t, 2*time.Second)
 
 	sup.cancel()
 	sup.next(Stopped)
@@ -558,16 +449,16 @@ func TestHealthyExitRestartsAtOnceAndResetsCrashes(t *testing.T) {
 	sup.fire(time.Second)
 	retried := sup.restarted(ReasonRetry, started)
 
-	sup.clock.advance(healthyUptime)
+	sup.clock.Advance(HealthyUptime)
 	kill(t, retried.PID)
 
 	exited := sup.requireExit(killedCode)
-	if time.Duration(exited.Uptime) != healthyUptime {
-		t.Fatalf("uptime %v, want %v", exited.Uptime, healthyUptime)
+	if time.Duration(exited.Uptime) != HealthyUptime {
+		t.Fatalf("uptime %v, want %v", exited.Uptime, HealthyUptime)
 	}
 
 	restarted := sup.restarted(ReasonExit, retried)
-	sup.requireNoTimer()
+	sup.clock.NoNext(sup.t)
 
 	kill(t, restarted.PID)
 	sup.requireExit(killedCode)
@@ -576,7 +467,7 @@ func TestHealthyExitRestartsAtOnceAndResetsCrashes(t *testing.T) {
 		t.Fatalf("backoff %s, want crashes=1 delay=1s", backoff)
 	}
 
-	sup.timer(time.Second)
+	sup.clock.Next(t, time.Second)
 	sup.cancel()
 	sup.next(Stopped)
 
@@ -600,7 +491,7 @@ func TestCancelStopsTheWholeGroup(t *testing.T) {
 	}
 
 	sup.stop(started)
-	requireGone(t, grandchild)
+	testwait.Gone(t, grandchild)
 }
 
 func TestWatchErrorStopsTheGroupAndIsReturned(t *testing.T) {
@@ -611,26 +502,24 @@ func TestWatchErrorStopsTheGroupAndIsReturned(t *testing.T) {
 
 	started := sup.next(Started)
 
-	watchErr := errors.New("inotify gone")
-	changes <- watch.Batch{Paths: nil, At: time.Time{}, Err: watchErr}
+	changes <- watch.Batch{Paths: nil, At: time.Time{}, Err: errWatchGone}
 
 	if stopped := sup.next(Stopped); stopped.PID != started.PID {
 		t.Fatalf("stopped pid %d, want %d", stopped.PID, started.PID)
 	}
 
 	err := sup.result()
-	if !errors.Is(err, watchErr) {
-		t.Fatalf("run returned %v, want %v", err, watchErr)
+	if !errors.Is(err, errWatchGone) {
+		t.Fatalf("run returned %v, want %v", err, errWatchGone)
 	}
 
-	requireGone(t, started.PID)
+	testwait.Gone(t, started.PID)
 }
 
 func TestStartErrorIsReturned(t *testing.T) {
 	t.Parallel()
 
-	startErr := errors.New("no php")
-	start := func(context.Context, io.Writer) (*procgroup.Group, error) { return nil, startErr }
+	start := func(context.Context, io.Writer) (*procgroup.Group, error) { return nil, errNoPHP }
 
 	sup := supervise(t, start, nil, nil)
 
@@ -639,8 +528,8 @@ func TestStartErrorIsReturned(t *testing.T) {
 	}
 
 	err := sup.result()
-	if !errors.Is(err, startErr) {
-		t.Fatalf("run returned %v, want %v", err, startErr)
+	if !errors.Is(err, errNoPHP) {
+		t.Fatalf("run returned %v, want %v", err, errNoPHP)
 	}
 }
 
@@ -659,16 +548,6 @@ func TestRunRejectsMissingStart(t *testing.T) {
 	})
 	if !errors.Is(err, errNoStart) {
 		t.Fatalf("run returned %v, want %v", err, errNoStart)
-	}
-}
-
-func TestBackoffDelayDoublesUpToTheCap(t *testing.T) {
-	t.Parallel()
-
-	for i, delay := range wantBackoffs() {
-		if got := backoffDelay(i + 1); got != delay {
-			t.Fatalf("backoff after %d crashes %v, want %v", i+1, got, delay)
-		}
 	}
 }
 

@@ -9,17 +9,24 @@ import (
 	"time"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
+	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/procgroup"
 	"github.com/stubbedev/laraveld/internal/supervise"
 	"github.com/stubbedev/laraveld/internal/watch"
+	"github.com/stubbedev/laraveld/internal/watch/watchtest"
 )
 
 const (
-	codePath = "app/Http/Controllers/HomeController.php"
-	testWait = 5 * time.Second
+	codePath  = "app/Http/Controllers/HomeController.php"
+	testWait  = 5 * time.Second
+	trueCmd   = "true"
+	envChange = ".env"
 )
 
-var errReloadFailed = errors.New("reload failed")
+var (
+	errReloadFailed = errors.New("reload failed")
+	errNoDeadline   = errors.New("reload ran without a deadline")
+)
 
 type fakeReload struct {
 	runs    [][]string
@@ -27,12 +34,13 @@ type fakeReload struct {
 	err     error
 }
 
-func (f *fakeReload) reloader(argv []string) Reloader {
+func (f *fakeReload) reloader(react func(watch.Kind) Reaction, argv []string) Reloader {
 	return Reloader{
-		Argv: argv,
+		React: react,
+		Argv:  argv,
 		Run: func(ctx context.Context, argv []string) error {
 			if _, ok := ctx.Deadline(); !ok {
-				return errors.New("reload ran without a deadline")
+				return errNoDeadline
 			}
 
 			f.runs = append(f.runs, argv)
@@ -43,14 +51,10 @@ func (f *fakeReload) reloader(argv []string) Reloader {
 	}
 }
 
-func batch(paths ...string) watch.Batch {
-	return watch.Batch{Paths: paths, At: time.Time{}, Err: nil}
-}
-
 func TestOnChange(t *testing.T) {
 	t.Parallel()
 
-	options := Options{PHP: devconfig.Command{"php"}, Host: "127.0.0.1", Port: 8000, Workers: 2}
+	options := testOptions()
 	cases := []struct {
 		name    string
 		profile Profile
@@ -59,38 +63,45 @@ func TestOnChange(t *testing.T) {
 		want    supervise.Action
 		reloads int
 	}{
-		{"swoole reloads a code change", Octane(Swoole), []string{codePath}, nil, supervise.Ignore, 1},
-		{"swoole restarts on .env", Octane(Swoole), []string{codePath, ".env"}, nil, supervise.Restart, 0},
-		{"swoole restarts on composer.lock", Octane(Swoole), []string{"composer.lock"}, nil, supervise.Restart, 0},
-		{"a failed reload restarts", Octane(Swoole), []string{codePath}, errReloadFailed, supervise.Restart, 1},
-		{"frankenphp restarts a code change", Octane(FrankenPHP), []string{codePath}, nil, supervise.Restart, 0},
-		{"frankenphp restarts on .env", Octane(FrankenPHP), []string{".env"}, nil, supervise.Restart, 0},
-		{"artisan ignores a code change", Artisan(), []string{codePath}, nil, supervise.Ignore, 0},
+		{"swoole reloads a code change", octaneProfile(swoole), []string{codePath}, nil, supervise.Ignore, 1},
+		{"swoole restarts on .env", octaneProfile(swoole), []string{codePath, envChange}, nil, supervise.Restart, 0},
+		{
+			"swoole restarts on composer.lock",
+			octaneProfile(swoole),
+			[]string{laravel.ComposerLockFile},
+			nil,
+			supervise.Restart,
+			0,
+		},
+		{"a failed reload restarts", octaneProfile(swoole), []string{codePath}, errReloadFailed, supervise.Restart, 1},
+		{"frankenphp restarts a code change", octaneProfile(frankenPHP), []string{codePath}, nil, supervise.Restart, 0},
+		{"frankenphp restarts on .env", octaneProfile(frankenPHP), []string{envChange}, nil, supervise.Restart, 0},
+		{"artisan ignores a code change", artisanProfile(), []string{codePath}, nil, supervise.Ignore, 0},
 	}
 
-	for _, tc := range cases {
-		fake := &fakeReload{runs: nil, reports: nil, err: tc.fail}
+	for _, test := range cases {
+		fake := &fakeReload{runs: nil, reports: nil, err: test.fail}
 
 		var argv []string
-		if tc.profile.Reload != nil {
-			argv = tc.profile.Reload(options)
+		if test.profile.Reload != nil {
+			argv = test.profile.Reload(options)
 		}
 
-		got := OnChange(tc.profile.OnChange, fake.reloader(argv))(t.Context(), batch(tc.paths...), nil)
-		if got != tc.want || len(fake.runs) != tc.reloads || len(fake.reports) != tc.reloads {
+		got := OnChange(fake.reloader(test.profile.OnChange, argv))(t.Context(), watchtest.Batch(test.paths...), nil)
+		if got != test.want || len(fake.runs) != test.reloads || len(fake.reports) != test.reloads {
 			t.Errorf("%s: action %d after %d reloads (%d reports), want %d after %d",
-				tc.name, got, len(fake.runs), len(fake.reports), tc.want, tc.reloads)
+				test.name, got, len(fake.runs), len(fake.reports), test.want, test.reloads)
 
 			continue
 		}
 
-		for i, run := range fake.runs {
-			if !slices.Equal(run, argv) {
-				t.Errorf("%s: reload ran %q, want %q", tc.name, run, argv)
+		for run, ran := range fake.runs {
+			if !slices.Equal(ran, argv) {
+				t.Errorf("%s: reload ran %q, want %q", test.name, ran, argv)
 			}
 
-			if !errors.Is(fake.reports[i], tc.fail) {
-				t.Errorf("%s: reported %v, want %v", tc.name, fake.reports[i], tc.fail)
+			if !errors.Is(fake.reports[run], test.fail) {
+				t.Errorf("%s: reported %v, want %v", test.name, fake.reports[run], test.fail)
 			}
 		}
 	}
@@ -102,7 +113,7 @@ func TestOnChangeWithoutReloadCommandRestarts(t *testing.T) {
 	fake := &fakeReload{runs: nil, reports: nil, err: nil}
 	react := func(watch.Kind) Reaction { return Reload }
 
-	got := OnChange(react, fake.reloader(nil))(t.Context(), batch(codePath), nil)
+	got := OnChange(fake.reloader(react, nil))(t.Context(), watchtest.Batch(codePath), nil)
 	if got != supervise.Restart || len(fake.runs) != 0 || len(fake.reports) != 1 || fake.reports[0] == nil {
 		t.Fatalf("action %d, runs %q, reports %v; want a reported failure and a restart", got, fake.runs, fake.reports)
 	}
@@ -111,19 +122,15 @@ func TestOnChangeWithoutReloadCommandRestarts(t *testing.T) {
 func TestWatchReload(t *testing.T) {
 	t.Parallel()
 
-	profile, err := ExternalReload(devconfig.Command{"reload-fpm"}).WithOnChange(devconfig.OnChangeNone)
+	profile, err := externalReloadProfile(devconfig.Command{"reload-fpm"}).WithOnChange(devconfig.OnChangeNone)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	fake := &fakeReload{runs: nil, reports: nil, err: errReloadFailed}
-	changes := make(chan watch.Batch, 3)
-	changes <- batch(codePath)
-	changes <- batch(".env")
-	changes <- batch("composer.lock")
-	close(changes)
+	changes := batches(codePath, envChange, laravel.ComposerLockFile)
 
-	err = WatchReload(t.Context(), changes, nil, profile.OnChange, fake.reloader(profile.Reload(Options{})))
+	err = WatchReload(t.Context(), changes, nil, fake.reloader(profile.OnChange, profile.Reload(testOptions())))
 	if !errors.Is(err, errChangesClosed) {
 		t.Fatalf("err = %v, want the closed change stream", err)
 	}
@@ -142,12 +149,14 @@ func TestWatchReloadReloadsOnARestartRequest(t *testing.T) {
 	finished := make(chan error, 1)
 
 	go func() {
-		finished <- WatchReload(ctx, nil, restarts, codeOr(Reload, Reload), fake.reloader([]string{"true"}))
+		finished <- WatchReload(ctx, nil, restarts, fake.reloader(codeOr(Reload, Reload), []string{trueCmd}))
 	}()
 
 	done := make(chan struct{})
 	restarts <- done
+
 	<-done
+
 	cancel()
 
 	err := <-finished
@@ -161,9 +170,10 @@ func TestWatchReloadStopsOnWatchError(t *testing.T) {
 
 	fake := &fakeReload{runs: nil, reports: nil, err: nil}
 	changes := make(chan watch.Batch, 1)
+
 	changes <- watch.Batch{Paths: nil, At: time.Time{}, Err: errReloadFailed}
 
-	err := WatchReload(t.Context(), changes, nil, codeOr(Reload, Reload), fake.reloader([]string{"true"}))
+	err := WatchReload(t.Context(), changes, nil, fake.reloader(codeOr(Reload, Reload), []string{trueCmd}))
 	if !errors.Is(err, errReloadFailed) {
 		t.Fatalf("err = %v, want the watch error", err)
 	}
@@ -199,4 +209,16 @@ func TestGroupRunner(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > testWait {
 		t.Fatalf("a command past its deadline: err = %v after %v, want the deadline", err, time.Since(start))
 	}
+}
+
+func batches(paths ...string) <-chan watch.Batch {
+	changes := make(chan watch.Batch, len(paths))
+
+	for _, path := range paths {
+		changes <- watchtest.Batch(path)
+	}
+
+	close(changes)
+
+	return changes
 }

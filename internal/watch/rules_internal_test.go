@@ -3,6 +3,7 @@ package watch
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+
+	"github.com/stubbedev/laraveld/internal/laravel"
 )
 
 func TestLaravelDefaultsRules(t *testing.T) {
@@ -32,8 +35,8 @@ func TestLaravelDefaultsRules(t *testing.T) {
 		"storage/logs/laravel.log":          false,
 		"vendor/autoload.php":               false,
 		"node_modules/x/index.js":           false,
-		".env":                              true,
-		"composer.lock":                     true,
+		laravel.DotEnv:                      true,
+		laravel.ComposerLockFile:            true,
 		"composer.json":                     false,
 		"app/debug.log":                     false,
 		"app/.User.php.swp":                 false,
@@ -47,7 +50,7 @@ func TestLaravelDefaultsRules(t *testing.T) {
 
 	watched := map[string]bool{
 		".":               true,
-		"app":             true,
+		appDir:            true,
 		"app/Models":      true,
 		"resources":       true,
 		"resources/views": true,
@@ -69,39 +72,33 @@ func TestStartRejectsInvalidOptions(t *testing.T) {
 
 	root := t.TempDir()
 	file := writeFile(t, root, "file")
+	include := func(paths ...string) Options { return Options{Root: root, Include: paths, Exclude: nil, Debounce: 0} }
 
 	cases := []struct {
 		name string
 		opts Options
+		want error
 	}{
-		{name: "no root", opts: Options{Root: "", Include: []string{"app"}, Exclude: nil, Debounce: 0}},
-		{
-			name: "missing root",
-			opts: Options{Root: filepath.Join(root, "missing"), Include: []string{"app"}, Exclude: nil, Debounce: 0},
-		},
-		{name: "root is a file", opts: Options{Root: file, Include: []string{"app"}, Exclude: nil, Debounce: 0}},
-		{name: "no include", opts: Options{Root: root, Include: nil, Exclude: nil, Debounce: 0}},
-		{name: "empty include", opts: Options{Root: root, Include: []string{""}, Exclude: nil, Debounce: 0}},
-		{name: "absolute include", opts: Options{Root: root, Include: []string{"/app"}, Exclude: nil, Debounce: 0}},
-		{name: "root include", opts: Options{Root: root, Include: []string{"."}, Exclude: nil, Debounce: 0}},
-		{name: "escaping include", opts: Options{Root: root, Include: []string{"../app"}, Exclude: nil, Debounce: 0}},
-		{name: "bare star", opts: Options{Root: root, Include: []string{"app"}, Exclude: []string{"*"}, Debounce: 0}},
-		{
-			name: "star path",
-			opts: Options{Root: root, Include: []string{"app"}, Exclude: []string{"*a/b"}, Debounce: 0},
-		},
-		{
-			name: "negative debounce",
-			opts: Options{Root: root, Include: []string{"app"}, Exclude: nil, Debounce: -time.Second},
-		},
+		{name: "no root", opts: appOptions("", 0), want: errNoRoot},
+		{name: "missing root", opts: appOptions(filepath.Join(root, "missing"), 0), want: fs.ErrNotExist},
+		{name: "root is a file", opts: appOptions(file, 0), want: errRootNotDir},
+		{name: "no include", opts: include(), want: errNoInclude},
+		{name: "empty include", opts: include(""), want: errEmptyPath},
+		{name: "absolute include", opts: include("/app"), want: errAbsolutePath},
+		{name: "root include", opts: include("."), want: errOutsideRoot},
+		{name: "escaping include", opts: include("../app"), want: errOutsideRoot},
+		{name: "bare star", opts: appOptions(root, 0, "*"), want: errSuffixPattern},
+		{name: "star path", opts: appOptions(root, 0, "*a/b"), want: errSuffixPattern},
+		{name: "negative debounce", opts: appOptions(root, -time.Second), want: errNegativeDebounce},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			if _, err := Start(t.Context(), tc.opts); err == nil {
-				t.Errorf("Start(%+v) succeeded, want an error", tc.opts)
+			_, err := Start(t.Context(), test.opts)
+			if !errors.Is(err, test.want) {
+				t.Errorf("Start(%+v) = %v, want %v", test.opts, err, test.want)
 			}
 		})
 	}
@@ -119,14 +116,14 @@ func TestWatchErrorNamesTheLimit(t *testing.T) {
 		{cause: fsnotify.ErrEventOverflow, hint: "fs.inotify.max_queued_events"},
 	}
 
-	for _, tc := range cases {
-		err := watchError("add watch on", "/app", fmt.Errorf("inotify_add_watch: %w", tc.cause))
-		if !errors.Is(err, tc.cause) {
-			t.Errorf("watchError(%v) = %v, does not wrap the cause", tc.cause, err)
+	for _, limit := range cases {
+		err := watchError("add watch on", "/app", fmt.Errorf("inotify_add_watch: %w", limit.cause))
+		if !errors.Is(err, limit.cause) {
+			t.Errorf("watchError(%v) = %v, does not wrap the cause", limit.cause, err)
 		}
 
-		if !strings.Contains(err.Error(), tc.hint) || !strings.Contains(err.Error(), "/app") {
-			t.Errorf("watchError(%v) = %q, want it to name %q and the path", tc.cause, err, tc.hint)
+		if !strings.Contains(err.Error(), limit.hint) || !strings.Contains(err.Error(), "/app") {
+			t.Errorf("watchError(%v) = %q, want it to name %q and the path", limit.cause, err, limit.hint)
 		}
 	}
 }

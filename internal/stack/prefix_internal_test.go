@@ -3,9 +3,12 @@ package stack
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/stubbedev/laraveld/internal/devconfig"
 )
 
 func uncolored(_, text string) string { return text }
@@ -15,8 +18,8 @@ func TestLinesPadsNamesAndFlushesThePartialLineOnClose(t *testing.T) {
 
 	var out bytes.Buffer
 
-	console := NewConsole([]string{"serve", "queue:default"}, uncolored)
-	serve := console.Lines(&out, "serve")
+	console := NewConsole([]string{ServeName, QueuePartName(devconfig.DefaultGroupName)}, uncolored)
+	serve := console.Lines(&out, ServeName)
 
 	for _, chunk := range []string{"INFO  Server ", "running\nsecond", " line\nunfinished"} {
 		_, err := serve.Write([]byte(chunk))
@@ -63,10 +66,10 @@ type writeLog struct {
 	writes []string
 }
 
-func (w *writeLog) Write(p []byte) (int, error) {
-	w.writes = append(w.writes, string(p))
+func (w *writeLog) Write(data []byte) (int, error) {
+	w.writes = append(w.writes, string(data))
 
-	return len(p), nil
+	return len(data), nil
 }
 
 func TestConcurrentWritersNeverInterleaveWithinALine(t *testing.T) {
@@ -86,21 +89,21 @@ func TestConcurrentWritersNeverInterleaveWithinALine(t *testing.T) {
 
 	console := NewConsole(names, uncolored)
 
-	var wg sync.WaitGroup
+	var writing sync.WaitGroup
 
 	for _, name := range names {
 		writer := console.Lines(&log, name)
 
-		wg.Go(func() {
+		writing.Go(func() {
 			for i := range lines {
-				for _, chunk := range []string{name + " line ", fmt.Sprint(i), " end\n"} {
+				for _, chunk := range []string{name + " line ", strconv.Itoa(i), " end\n"} {
 					_, _ = writer.Write([]byte(chunk))
 				}
 			}
 		})
 	}
 
-	wg.Wait()
+	writing.Wait()
 
 	if len(log.writes) != writers*lines {
 		t.Fatalf("%d writes, want one per line: %d", len(log.writes), writers*lines)

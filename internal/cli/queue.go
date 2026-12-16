@@ -14,19 +14,21 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	"github.com/stubbedev/laraveld/internal/clock"
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/procgroup"
 	"github.com/stubbedev/laraveld/internal/queue"
-	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/rundir"
 	"github.com/stubbedev/laraveld/internal/stack"
 	"github.com/stubbedev/laraveld/internal/supervise"
 	"github.com/stubbedev/laraveld/internal/watch"
+	"github.com/stubbedev/laraveld/version"
 )
 
 const (
 	queueName         = stack.QueueName
-	adHocGroup        = stack.DefaultQueueGroup
+	adHocGroup        = devconfig.DefaultGroupName
 	queueGrace        = 30 * time.Second
 	queuesFlag        = "queue"
 	minFlag           = "min"
@@ -39,14 +41,7 @@ const (
 var (
 	errGroupsAndAdHoc = errors.New("group names and the ad-hoc group flags (--" + queuesFlag + ", --" + minFlag +
 		", --" + maxFlag + ", --" + jobsPerWorkerFlag + ") cannot be combined")
-	errNoConnection = errors.New("no queue connection: " + stack.QueueDefaultKey + " is empty")
-
-	adHocFlagPointers = map[string]string{
-		devconfig.PointerQueues:        queuesFlag,
-		devconfig.PointerMin:           minFlag,
-		devconfig.PointerMax:           maxFlag,
-		devconfig.PointerJobsPerWorker: jobsPerWorkerFlag,
-	}
+	errNoConnection = errors.New("no queue connection: " + queue.DefaultConnectionKey + " is empty")
 )
 
 type queueFlags struct {
@@ -55,7 +50,7 @@ type queueFlags struct {
 	max           int
 	jobsPerWorker int
 	connection    string
-	noWatch       bool
+	noWatch       watchSwitch
 	noWake        bool
 	grace         time.Duration
 }
@@ -80,7 +75,7 @@ type queuePlan struct {
 	starts  *groupSet
 	grace   time.Duration
 	wake    bool
-	clock   queueClock
+	clock   clock.Clock
 }
 
 type groupEvent struct {
@@ -107,9 +102,9 @@ func newQueueCmd(env *Env) *cobra.Command {
 		"A code change drains every worker (it finishes its current job) unless --" + noWatchFlag + ". " +
 		"Workers get " + childMarker + ".\nSIGINT or SIGTERM sends SIGTERM to every worker, waits --" + graceFlag +
 		", kills what is left and exits 0."
-	cmd.Example = "  " + programName + " " + queueName + "\n" +
-		"  " + programName + " " + queueName + " default mail\n" +
-		"  " + programName + " " + queueName + " --" + queuesFlag + " default,mail --" + maxFlag + " 3"
+	cmd.Example = "  " + version.Name + " " + queueName + "\n" +
+		"  " + version.Name + " " + queueName + " default mail\n" +
+		"  " + version.Name + " " + queueName + " --" + queuesFlag + " default,mail --" + maxFlag + " 3"
 	cmd.Args = cobra.ArbitraryArgs
 	cmd.RunE = func(cmd *cobra.Command, args []string) error { return flags.run(cmd, env, args) }
 
@@ -125,9 +120,14 @@ func (f *queueFlags) register(flags *pflag.FlagSet, defaults devconfig.Group) {
 	flags.IntVar(&f.max, maxFlag, defaults.Max, "ad-hoc group: upper bound on workers")
 	flags.IntVar(&f.jobsPerWorker, jobsPerWorkerFlag, defaults.JobsPerWorker,
 		"ad-hoc group: pending jobs that justify one worker")
-	flags.StringVar(&f.connection, connectionFlag, "",
-		"the queue connection; default: queue.connection of "+devconfig.FileName+", else the app's "+stack.QueueDefaultKey)
-	flags.BoolVar(&f.noWatch, noWatchFlag, false, "do not drain workers on code changes")
+	flags.StringVar(
+		&f.connection,
+		connectionFlag,
+		"",
+		"the queue connection; default: queue.connection of "+devconfig.FileName+
+			", else the app's "+queue.DefaultConnectionKey,
+	)
+	f.noWatch.register(flags, "do not drain workers on code changes")
 	flags.BoolVar(&f.noWake, noWakeFlag, false,
 		"poll on the group's interval instead of starting workers as Redis announces pushes")
 	flags.DurationVar(&f.grace, graceFlag, queueGrace, "how long shutdown waits after SIGTERM before SIGKILL")
@@ -138,8 +138,7 @@ func (f *queueFlags) run(cmd *cobra.Command, env *Env, args []string) error {
 		return usageError(cmd, errNegativeGrace)
 	}
 
-	adHoc := slices.ContainsFunc([]string{queuesFlag, minFlag, maxFlag, jobsPerWorkerFlag}, cmd.Flags().Changed)
-	if adHoc && len(args) > 0 {
+	if adHocGiven(cmd.Flags()) && len(args) > 0 {
 		return usageError(cmd, errGroupsAndAdHoc)
 	}
 
@@ -148,45 +147,77 @@ func (f *queueFlags) run(cmd *cobra.Command, env *Env, args []string) error {
 		return err
 	}
 
-	named := []namedGroup{{name: adHocGroup, cfg: f.adHoc(cmd.Flags())}}
-	if !adHoc {
-		named, err = selectGroups(args, app.cfg.Queue)
-		if err != nil {
-			return err
-		}
-	}
-
-	plan, err := planQueue(env, app, queueRequest{
-		connection: f.connection,
-		groups:     named,
-		grace:      f.grace,
-		wake:       app.cfg.Queue.Wake && !f.noWake,
-	})
-	if err != nil && adHoc {
-		return flagError(cmd, err, adHocFlagPointers)
-	}
-
+	plan, err := f.plan(cmd, env, app, args)
 	if err != nil {
 		return err
 	}
 
-	watching := app.watching()
-	if f.noWatch {
-		watching = watchSet{include: nil, exclude: nil}
+	return runPart(
+		cmd.Context(),
+		env,
+		partRun{root: app.root, command: queueName, watching: f.noWatch.of(app), part: plan.part()},
+	)
+}
+
+func adHocGiven(flags *pflag.FlagSet) bool {
+	return slices.ContainsFunc([]string{queuesFlag, minFlag, maxFlag, jobsPerWorkerFlag}, flags.Changed)
+}
+
+func (f *queueFlags) plan(cmd *cobra.Command, env *Env, app loadedApp, args []string) (queuePlan, error) {
+	if adHocGiven(cmd.Flags()) {
+		return f.planAdHoc(cmd, env, app)
 	}
 
-	return runPart(cmd.Context(), env, partRun{root: app.root, command: queueName, watching: watching, part: plan.part()})
+	return f.planGroups(env, app, args)
+}
+
+func (f *queueFlags) planGroups(env *Env, app loadedApp, args []string) (queuePlan, error) {
+	named, err := selectGroups(args, app.cfg.Queue)
+	if err != nil {
+		return queuePlan{}, err
+	}
+
+	return planQueue(env, app, f.request(app, named))
+}
+
+func (f *queueFlags) planAdHoc(cmd *cobra.Command, env *Env, app loadedApp) (queuePlan, error) {
+	named := []namedGroup{{name: adHocGroup, cfg: f.adHoc(cmd.Flags())}}
+
+	plan, err := planQueue(env, app, f.request(app, named))
+	if err != nil {
+		return queuePlan{}, flagError(cmd, err, adHocFlagPointers())
+	}
+
+	return plan, nil
+}
+
+func (f *queueFlags) request(app loadedApp, named []namedGroup) queueRequest {
+	return queueRequest{
+		connection: f.connection,
+		groups:     named,
+		grace:      f.grace,
+		wake:       app.cfg.Queue.Wake && !f.noWake,
+	}
+}
+
+func adHocFlagPointers() map[string]string {
+	return map[string]string{
+		devconfig.PointerQueues:        queuesFlag,
+		devconfig.PointerMin:           minFlag,
+		devconfig.PointerMax:           maxFlag,
+		devconfig.PointerJobsPerWorker: jobsPerWorkerFlag,
+	}
 }
 
 func planQueue(env *Env, app loadedApp, req queueRequest) (queuePlan, error) {
-	connName := cmp.Or(req.connection, stack.QueueConnection(app.project, app.cfg.Queue))
+	connName := queue.ConnectionName(app.project, cmp.Or(req.connection, app.cfg.Queue.Connection))
 	if connName == "" {
 		return queuePlan{}, errNoConnection
 	}
 
 	conn, err := queue.LoadConnection(app.project, connName)
 	if err != nil {
-		return queuePlan{}, err
+		return queuePlan{}, fmt.Errorf("choose the queue connection: %w", err)
 	}
 
 	groups := make([]queue.Group, len(req.groups))
@@ -214,13 +245,13 @@ func planQueue(env *Env, app loadedApp, req queueRequest) (queuePlan, error) {
 		starts:  env.process.groups,
 		grace:   req.grace,
 		wake:    req.wake,
-		clock:   systemClock,
+		clock:   clock.System{},
 	}, nil
 }
 
 func selectGroups(args []string, cfg devconfig.Queue) ([]namedGroup, error) {
 	if len(args) == 0 {
-		args = stack.QueueGroups(cfg)
+		args = cfg.GroupNames()
 	}
 
 	groups := make([]namedGroup, 0, len(args))
@@ -230,9 +261,9 @@ func selectGroups(args []string, cfg devconfig.Queue) ([]namedGroup, error) {
 			continue
 		}
 
-		group, err := stack.QueueGroup(cfg, name)
+		group, err := cfg.Group(name)
 		if errors.Is(err, devconfig.ErrUnknownGroup) {
-			return nil, &NotFoundError{Advice: Advice{}, Err: err}
+			return nil, notFound(err)
 		}
 
 		if err != nil {
@@ -256,13 +287,6 @@ func (f *queueFlags) adHoc(flags *pflag.FlagSet) devconfig.Group {
 
 	return group
 }
-
-type queueClock struct {
-	now   func() time.Time
-	timer queue.Timer
-}
-
-var systemClock = queueClock{now: time.Now, timer: queue.SystemTimer}
 
 type repeatedError struct {
 	last string
@@ -346,6 +370,16 @@ func (o *queueOutput) statusLine(err error) {
 	o.status.Statusf("%s: %v", queueName, err)
 }
 
+// pacing is how often an idle group reads its backlog: on its own poll
+// interval, or stretched to queue.WakeIdlePoll while a wake source announces
+// pushes.
+type pacing int
+
+const (
+	pollOnInterval pacing = iota
+	pollStretched
+)
+
 type groupRun struct {
 	group    queue.Group
 	scaler   *queue.Scaler
@@ -364,7 +398,7 @@ func (r *groupRun) emitTo(out *queueOutput, idled chan<- struct{}) func(queue.Ev
 			return
 		}
 
-		idle := event.Status.Idle()
+		idle := event.Idle()
 		if r.idle.Swap(idle) == idle {
 			return
 		}
@@ -380,16 +414,16 @@ func (r *groupRun) partName() string {
 	return stack.QueuePartName(r.group.Name())
 }
 
-func (r *groupRun) interval(stretched bool) time.Duration {
-	if stretched && r.idle.Load() {
+func (r *groupRun) interval(pace pacing) time.Duration {
+	if pace == pollStretched && r.idle.Load() {
 		return max(queue.WakeIdlePoll, r.group.Poll())
 	}
 
 	return r.group.Poll()
 }
 
-func (r *groupRun) due(stretched bool) time.Time {
-	next := r.polled.Add(r.interval(stretched))
+func (r *groupRun) due(pace pacing) time.Time {
+	next := r.polled.Add(r.interval(pace))
 	if !r.nextDue.IsZero() && r.nextDue.Before(next) {
 		return r.nextDue
 	}
@@ -397,12 +431,12 @@ func (r *groupRun) due(stretched bool) time.Time {
 	return next
 }
 
-func (r *groupRun) polledAt(now time.Time, stretched bool, depths []queue.Depth) {
-	beat := r.polled.Add(r.interval(stretched))
+func (r *groupRun) polledAt(now time.Time, pace pacing, depths []queue.Depth) {
+	beat := r.polled.Add(r.interval(pace))
 	r.nextDue = earliestDue(depths, now)
 	r.polled = now
 
-	if !now.Before(beat) && now.Sub(beat) < r.interval(stretched) {
+	if !now.Before(beat) && now.Sub(beat) < r.interval(pace) {
 		r.polled = beat
 	}
 }
@@ -435,14 +469,14 @@ type poller struct {
 	runs    []*groupRun
 	timeout time.Duration
 	out     *queueOutput
-	clock   queueClock
+	clock   clock.Clock
 	idled   <-chan struct{}
 }
 
 func (p queuePlan) part() plannedPart {
-	parts := make([]runtime.Part, len(p.groups))
+	parts := make([]rundir.Part, len(p.groups))
 	for i, group := range p.groups {
-		parts[i] = runtime.Part{Name: stack.QueuePartName(group.Name()), State: runtime.PhaseStarting}
+		parts[i] = rundir.Starting(stack.QueuePartName(group.Name()))
 	}
 
 	return plannedPart{parts: parts, run: p.run}
@@ -451,7 +485,7 @@ func (p queuePlan) part() plannedPart {
 func (p queuePlan) run(ctx context.Context, outputs partOutputs, feed stack.Feed) error {
 	probe, err := queue.NewProbe(ctx, p.project, p.workers.Connection)
 	if err != nil {
-		return err
+		return fmt.Errorf("read the backlog of %s: %w", p.workers.Connection.Name(), err)
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -463,12 +497,15 @@ func (p queuePlan) run(ctx context.Context, outputs partOutputs, feed stack.Feed
 	errs := make([]error, len(runs))
 	feeds := pollFeeds{changes: feed.Changes, restarts: feed.Restarts, wakes: nil, ended: nil}
 
-	var wg sync.WaitGroup
+	var running sync.WaitGroup
 
-	for i, run := range runs {
-		wg.Go(func() {
-			errs[i] = errors.Join(run.scaler.Run(ctx, run.readings, run.drains), run.scaler.Shutdown(p.grace))
-			if errs[i] != nil {
+	for slot, run := range runs {
+		running.Go(func() {
+			errs[slot] = errors.Join(
+				run.scaler.Run(ctx, run.readings, run.drains),
+				run.scaler.Shutdown(context.WithoutCancel(ctx), p.grace),
+			)
+			if errs[slot] != nil {
 				cancel()
 			}
 		})
@@ -478,13 +515,13 @@ func (p queuePlan) run(ctx context.Context, outputs partOutputs, feed stack.Feed
 		ended := make(chan error, 1)
 		feeds.wakes, feeds.ended = wake.Wakes(), ended
 
-		wg.Go(func() { ended <- wake.Run(ctx) })
+		running.Go(func() { ended <- wake.Run(ctx) })
 	}
 
 	pollErr := p.poller(probe, runs, out, idled).run(ctx, feeds)
 
 	cancel()
-	wg.Wait()
+	running.Wait()
 
 	stopErrs := make([]error, len(runs))
 	for i, run := range runs {
@@ -499,13 +536,8 @@ func (p queuePlan) newWake(out *queueOutput) (*queue.Wake, bool) {
 		return nil, false
 	}
 
-	queues := make([]string, 0, len(p.groups))
-	for _, group := range p.groups {
-		queues = append(queues, group.Queues()...)
-	}
-
-	return queue.NewWake(p.project, p.workers.Connection, queues,
-		queue.WakeDeps{Timer: p.clock.timer, Lost: out.wakeLost})
+	return queue.NewWake(p.project, p.workers.Connection, queue.QueuesOf(p.groups),
+		queue.WakeDeps{Clock: p.clock, Lost: out.wakeLost})
 }
 
 func (p queuePlan) poller(probe queue.Probe, runs []*groupRun, out *queueOutput, idled <-chan struct{}) *poller {
@@ -528,37 +560,41 @@ func (p queuePlan) starter(spec procgroup.Spec) func([]string) (queue.Process, e
 }
 
 func (p queuePlan) groupRuns(out *queueOutput, idled chan<- struct{}) []*groupRun {
-	runs := make([]*groupRun, len(p.groups))
-
-	for i, group := range p.groups {
-		output := out.outputs(stack.QueuePartName(group.Name()))
-		spec := p.spec
-		spec.Stdout = output.ChildStdout()
-		spec.Stderr = output.ChildStderr()
-
-		run := &groupRun{
-			group:    group,
-			scaler:   nil,
-			readings: make(chan queue.Reading),
-			drains:   make(chan struct{}, 1),
-			idle:     atomic.Bool{},
-			polled:   time.Time{},
-			nextDue:  time.Time{},
-		}
-		run.scaler = queue.NewScaler(group, p.workers, queue.Deps{
-			Start: p.starter(spec),
-			Now:   p.clock.now,
-			Emit:  run.emitTo(out, idled),
-		})
-		runs[i] = run
+	runs := make([]*groupRun, 0, len(p.groups))
+	for _, group := range p.groups {
+		runs = append(runs, p.groupRun(group, out, idled))
 	}
 
 	return runs
 }
 
+func (p queuePlan) groupRun(group queue.Group, out *queueOutput, idled chan<- struct{}) *groupRun {
+	output := out.outputs(stack.QueuePartName(group.Name()))
+	spec := p.spec
+	spec.Stdout = output.ChildStdout()
+	spec.Stderr = output.ChildStderr()
+
+	run := &groupRun{
+		group:    group,
+		scaler:   nil,
+		readings: make(chan queue.Reading),
+		drains:   make(chan struct{}, 1),
+		idle:     atomic.Bool{},
+		polled:   time.Time{},
+		nextDue:  time.Time{},
+	}
+	run.scaler = queue.NewScaler(group, p.workers, queue.Deps{
+		Start: p.starter(spec),
+		Now:   p.clock.Now,
+		Emit:  run.emitTo(out, idled),
+	})
+
+	return run
+}
+
 func (p *poller) run(ctx context.Context, feeds pollFeeds) error {
 	for {
-		fired, stop := p.clock.timer(p.earliest(feeds.stretched()).Sub(p.clock.now()))
+		fired, stop := p.clock.Timer(p.earliest(feeds.pacing()).Sub(p.clock.Now()))
 
 		next, err := p.step(ctx, fired, feeds)
 
@@ -572,57 +608,75 @@ func (p *poller) run(ctx context.Context, feeds pollFeeds) error {
 	}
 }
 
-func (f pollFeeds) stretched() bool { return f.wakes != nil }
+func (f pollFeeds) pacing() pacing {
+	if f.wakes != nil {
+		return pollStretched
+	}
+
+	return pollOnInterval
+}
 
 func (p *poller) step(ctx context.Context, fired <-chan time.Time, feeds pollFeeds) (pollFeeds, error) {
-	stretched := feeds.stretched()
+	pace := feeds.pacing()
 
 	select {
 	case <-ctx.Done():
 	case <-fired:
-		now := p.clock.now()
-		p.poll(ctx, p.selectRuns(func(run *groupRun) bool { return !run.due(stretched).After(now) }), stretched)
+		now := p.clock.Now()
+		p.poll(ctx, p.selectRuns(func(run *groupRun) bool { return !run.due(pace).After(now) }), pace)
 	case queues := <-feeds.wakes:
 		p.out.wakeRecovered()
-		p.poll(ctx, p.selectRuns(func(run *groupRun) bool { return run.owns(queues) }), stretched)
+		p.poll(ctx, p.selectRuns(func(run *groupRun) bool { return run.owns(queues) }), pace)
 	case err := <-feeds.ended:
-		if err != nil {
-			p.out.wakeUnavailable(err)
-		}
-
-		feeds.wakes, feeds.ended = nil, nil
+		return p.wakeEnded(feeds, err), nil
 	case <-p.idled:
 	case restart := <-feeds.restarts:
-		p.drain(p.selectRuns(func(run *groupRun) bool { return run.partName() == restart.Name }))
+		drain(p.selectRuns(func(run *groupRun) bool { return run.partName() == restart.Name }))
 		close(restart.Done)
 	case batch, ok := <-feeds.changes:
 		if !ok {
 			feeds.changes = nil
 
-			break
+			return feeds, nil
 		}
 
-		if batch.Err != nil {
-			return feeds, fmt.Errorf("watch for changes: %w", batch.Err)
-		}
-
-		p.drain(p.runs)
+		return feeds, p.changed(batch)
 	}
 
 	return feeds, nil
 }
 
-func (p *poller) earliest(stretched bool) time.Time {
+func (p *poller) wakeEnded(feeds pollFeeds, err error) pollFeeds {
+	if err != nil {
+		p.out.wakeUnavailable(err)
+	}
+
+	feeds.wakes, feeds.ended = nil, nil
+
+	return feeds
+}
+
+func (p *poller) changed(batch watch.Batch) error {
+	if batch.Err != nil {
+		return fmt.Errorf("watch for changes: %w", batch.Err)
+	}
+
+	drain(p.runs)
+
+	return nil
+}
+
+func (p *poller) earliest(pace pacing) time.Time {
 	return slices.MinFunc(p.runs, func(a, b *groupRun) int {
-		return a.due(stretched).Compare(b.due(stretched))
-	}).due(stretched)
+		return a.due(pace).Compare(b.due(pace))
+	}).due(pace)
 }
 
 func (p *poller) selectRuns(keep func(*groupRun) bool) []*groupRun {
 	return slices.DeleteFunc(slices.Clone(p.runs), func(run *groupRun) bool { return !keep(run) })
 }
 
-func (p *poller) drain(runs []*groupRun) {
+func drain(runs []*groupRun) {
 	for _, run := range runs {
 		select {
 		case run.drains <- struct{}{}:
@@ -631,22 +685,18 @@ func (p *poller) drain(runs []*groupRun) {
 	}
 }
 
-func (p *poller) poll(ctx context.Context, runs []*groupRun, stretched bool) {
+func (p *poller) poll(ctx context.Context, runs []*groupRun, pace pacing) {
 	if len(runs) == 0 {
 		return
 	}
 
-	var names []string
-
-	for _, run := range runs {
-		for _, name := range run.group.Queues() {
-			if !slices.Contains(names, name) {
-				names = append(names, name)
-			}
-		}
+	groups := make([]queue.Group, len(runs))
+	for i, run := range runs {
+		groups[i] = run.group
 	}
 
-	now := p.clock.now()
+	names := queue.QueuesOf(groups)
+	now := p.clock.Now()
 	probeCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	depths, err := p.probe.Depths(probeCtx, names, now)
 
@@ -673,7 +723,7 @@ func (p *poller) poll(ctx context.Context, runs []*groupRun, stretched bool) {
 			reading.Depths = depthsOf(run.group.Queues(), byQueue)
 		}
 
-		run.polledAt(now, stretched, reading.Depths)
+		run.polledAt(now, pace, reading.Depths)
 
 		select {
 		case run.readings <- reading:

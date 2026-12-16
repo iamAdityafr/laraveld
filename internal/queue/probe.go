@@ -37,20 +37,28 @@ type Probe interface {
 	Close() error
 }
 
-// Driver is a queue driver laraveld supports, as config/queue.php names it.
+// Driver is a queue driver as config/queue.php names it.
 type Driver string
 
-// The supported queue drivers.
+// The queue drivers laraveld tells apart: it probes and runs workers for
+// redis and database; sync runs every job inline, so nothing is queued.
 const (
 	DriverRedis    Driver = "redis"
 	DriverDatabase Driver = "database"
+	DriverSync     Driver = "sync"
 )
 
+// DefaultConnectionKey is the config key of the app's default queue
+// connection.
+const DefaultConnectionKey = "queue.default"
+
 const (
-	keyDriver     = "driver"
-	keyConnection = "connection"
-	keyRetryAfter = "retry_after"
-	keyQueue      = "queue"
+	connectionEnv  = "QUEUE_CONNECTION"
+	connectionsKey = "queue.connections."
+	keyDriver      = "driver"
+	keyConnection  = "connection"
+	keyRetryAfter  = "retry_after"
+	keyQueue       = "queue"
 	// defaultQueue is the queue Laravel pushes to when a connection names
 	// none.
 	defaultQueue = "default"
@@ -85,24 +93,60 @@ type driverSpec struct {
 }
 
 func specOf(driver Driver) (driverSpec, bool) {
+	var unsupported driverSpec
+
 	switch driver {
 	case DriverRedis:
 		return driverSpec{
-			open:           openRedisProbe,
+			open: func(_ context.Context, p *laravel.Project, conn Connection) (Probe, error) {
+				return openRedisProbe(p, conn), nil
+			},
 			defaultMaxTime: 0,
 			workerQueues:   allQueues,
 			openWake:       openRedisWake,
 		}, true
 	case DriverDatabase:
 		return driverSpec{
-			open:           openDatabaseProbe,
+			open: func(ctx context.Context, p *laravel.Project, conn Connection) (Probe, error) {
+				probe, err := openDatabaseProbe(ctx, p, conn)
+				if err != nil {
+					return nil, err
+				}
+
+				return probe, nil
+			},
 			defaultMaxTime: databaseMaxTime,
 			workerQueues:   pendingQueues,
 			openWake:       nil,
 		}, true
+	case DriverSync:
+		return unsupported, false
 	}
 
-	return driverSpec{}, false
+	return unsupported, false
+}
+
+// ConnectionName is the app's queue connection: configured when set, such
+// as queue.connection of laraveld.json, else the app's DefaultConnectionKey,
+// else its QUEUE_CONNECTION; empty when none names one.
+func ConnectionName(p *laravel.Project, configured string) string {
+	return cmp.Or(configured, p.ConfigString(DefaultConnectionKey, p.Env(connectionEnv, "")))
+}
+
+// DriverOf is the driver of the app's queue connection called name; empty
+// when the app does not configure it.
+func DriverOf(p *laravel.Project, name string) Driver {
+	return Driver(laravel.ScalarString(connectionConfig(p, name)[keyDriver]))
+}
+
+// Queued reports whether a job pushed on the connection called name waits
+// for a worker: name is set and its driver is not sync.
+func Queued(p *laravel.Project, name string) bool {
+	return name != "" && DriverOf(p, name) != DriverSync
+}
+
+func connectionConfig(p *laravel.Project, name string) map[string]any {
+	return p.ConfigMap(connectionsKey + name)
 }
 
 // Connection is a queue connection of the app, as configured under
@@ -119,7 +163,7 @@ type Connection struct {
 // LoadConnection reads queue.connections.<name> and checks that laraveld
 // supports its driver.
 func LoadConnection(p *laravel.Project, name string) (Connection, error) {
-	cfg := p.ConfigMap("queue.connections." + name)
+	cfg := connectionConfig(p, name)
 	driver := Driver(laravel.ScalarString(cfg[keyDriver]))
 
 	spec, ok := specOf(driver)
@@ -156,6 +200,8 @@ func (c Connection) Queue() string { return c.queue }
 
 // NewProbe returns the probe for conn's driver. A redis probe connects lazily,
 // on the first Depths call.
+//
+//nolint:ireturn // the probe is chosen by the connection's driver at run time
 func NewProbe(ctx context.Context, p *laravel.Project, conn Connection) (Probe, error) {
 	return conn.spec.open(ctx, p, conn)
 }

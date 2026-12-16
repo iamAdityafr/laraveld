@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stubbedev/laraveld/internal/clock"
+	"github.com/stubbedev/laraveld/internal/clock/clocktest"
 	"github.com/stubbedev/laraveld/internal/resp"
 	"github.com/stubbedev/laraveld/internal/resp/resptest"
 )
@@ -20,44 +22,7 @@ const (
 	wakeAlways = "AKE"
 )
 
-var watched = []string{testQueue, testHashTagged}
-
-type fakeTimer struct {
-	d    time.Duration
-	fire chan time.Time
-}
-
-type fakeTimers struct {
-	requests chan fakeTimer
-}
-
-func newFakeTimers() *fakeTimers {
-	return &fakeTimers{requests: make(chan fakeTimer, burstSize)}
-}
-
-func (f *fakeTimers) timer(d time.Duration) (<-chan time.Time, func() bool) {
-	ft := fakeTimer{d: d, fire: make(chan time.Time, 1)}
-	f.requests <- ft
-
-	return ft.fire, func() bool { return true }
-}
-
-func (f *fakeTimers) next(t *testing.T, want time.Duration) fakeTimer {
-	t.Helper()
-
-	select {
-	case ft := <-f.requests:
-		if ft.d != want {
-			t.Fatalf("timer of %v, want %v", ft.d, want)
-		}
-
-		return ft
-	case <-time.After(testWait):
-		t.Fatalf("no timer of %v started", want)
-	}
-
-	return fakeTimer{}
-}
+func watchedQueues() []string { return []string{testQueue, testHashTagged} }
 
 type wakeRun struct {
 	wake *Wake
@@ -65,13 +30,13 @@ type wakeRun struct {
 	done chan error
 }
 
-func startWake(t *testing.T, addr string, timer Timer) wakeRun {
+func startWake(t *testing.T, addr string, clk clock.Clock) wakeRun {
 	t.Helper()
 
 	run := wakeRun{wake: nil, lost: make(chan error, burstSize), done: make(chan error, 1)}
 	target := resp.Target{Addr: addr, Username: "", Password: "", DB: 0}
-	deps := WakeDeps{Timer: timer, Lost: func(err error) { run.lost <- err }}
-	run.wake = newWake(target, RedisKeys{prefix: testRedisPrefix}, append(slices.Clone(watched), testQueue), deps)
+	deps := WakeDeps{Clock: clk, Lost: func(err error) { run.lost <- err }}
+	run.wake = wakeOn(target, RedisKeys{prefix: testRedisPrefix}, append(watchedQueues(), testQueue), deps)
 
 	ctx, cancel := context.WithCancel(t.Context())
 
@@ -80,7 +45,8 @@ func startWake(t *testing.T, addr string, timer Timer) wakeRun {
 	t.Cleanup(func() {
 		cancel()
 
-		if err := <-run.done; err != nil && !errors.Is(err, ErrWakeUnavailable) {
+		err := <-run.done
+		if err != nil && !errors.Is(err, ErrWakeUnavailable) {
 			t.Errorf("Run after cancel = %v, want nil", err)
 		}
 	})
@@ -88,13 +54,13 @@ func startWake(t *testing.T, addr string, timer Timer) wakeRun {
 	return run
 }
 
-func subscribed(t *testing.T, srv *resptest.Server, timer Timer) wakeRun {
+func subscribed(t *testing.T, srv *resptest.Server, clk clock.Clock) wakeRun {
 	t.Helper()
 
 	srv.SetConfig(resptest.NotifyKeyspaceEvents, wakeFlags)
 
-	run := startWake(t, srv.Addr(), timer)
-	run.wantWake(t, watched)
+	run := startWake(t, srv.Addr(), clk)
+	run.wantWake(t, watchedQueues())
 
 	return run
 }
@@ -128,7 +94,7 @@ func TestWakeTurnsKeyspaceNotificationsOn(t *testing.T) {
 	t.Parallel()
 
 	srv := resptest.Start(t)
-	subscribed(t, srv, SystemTimer)
+	subscribed(t, srv, clock.System{})
 
 	if got, want := srv.Config(resptest.NotifyKeyspaceEvents), wakeFlags+keyspaceFlag+classFlags; got != want {
 		t.Errorf("%s = %q, want %q", notifyKeyspaceEvents, got, want)
@@ -142,8 +108,8 @@ func TestWakeLeavesSufficientFlagsAlone(t *testing.T) {
 	srv.SetConfig(resptest.NotifyKeyspaceEvents, wakeAlways)
 	srv.RefuseConfigSet()
 
-	run := startWake(t, srv.Addr(), SystemTimer)
-	run.wantWake(t, watched)
+	run := startWake(t, srv.Addr(), clock.System{})
+	run.wantWake(t, watchedQueues())
 
 	if got := srv.Config(resptest.NotifyKeyspaceEvents); got != wakeAlways {
 		t.Errorf("%s = %q, want it left at %q", notifyKeyspaceEvents, got, wakeAlways)
@@ -154,15 +120,15 @@ func TestWakePushWakesItsQueueAfterTheWindow(t *testing.T) {
 	t.Parallel()
 
 	srv := resptest.Start(t)
-	timers := newFakeTimers()
-	run := subscribed(t, srv, timers.timer)
+	timers := clocktest.New(time.Time{})
+	run := subscribed(t, srv, timers)
 
 	srv.RPush(redisList(testQueue), "job")
-	timers.next(t, wakeCoalesce).fire <- time.Time{}
+	timers.Next(t, wakeCoalesce).Fire()
 	run.wantWake(t, []string{testQueue})
 
 	srv.ZAdd(redisList(testHashTagged)+redisDelayedSuffix, at(60), "later")
-	timers.next(t, wakeCoalesce).fire <- time.Time{}
+	timers.Next(t, wakeCoalesce).Fire()
 	run.wantWake(t, []string{testHashTagged})
 }
 
@@ -172,8 +138,8 @@ func TestWakeIgnoresUnwatchedKeysAndEvents(t *testing.T) {
 	srv := resptest.Start(t)
 	srv.ZAdd(redisList(testQueue)+redisDelayedSuffix, at(60), "later")
 
-	timers := newFakeTimers()
-	run := subscribed(t, srv, timers.timer)
+	timers := clocktest.New(time.Time{})
+	run := subscribed(t, srv, timers)
 
 	srv.SetConfig(resptest.NotifyKeyspaceEvents, wakeAlways)
 	srv.RPush(redisList(testOtherQueue), "job")
@@ -182,7 +148,7 @@ func TestWakeIgnoresUnwatchedKeysAndEvents(t *testing.T) {
 	srv.Del(redisList(testQueue) + redisDelayedSuffix)
 	srv.RPush(redisList(testHashTagged), "job")
 
-	timers.next(t, wakeCoalesce).fire <- time.Time{}
+	timers.Next(t, wakeCoalesce).Fire()
 	run.wantWake(t, []string{testHashTagged})
 }
 
@@ -190,7 +156,7 @@ func TestWakeCoalescesABurst(t *testing.T) {
 	t.Parallel()
 
 	srv := resptest.Start(t)
-	run := subscribed(t, srv, SystemTimer)
+	run := subscribed(t, srv, clock.System{})
 
 	for range burstSize {
 		srv.RPush(redisList(testQueue), "job")
@@ -206,7 +172,7 @@ func TestWakeUnavailableWhenConfigSetIsRefused(t *testing.T) {
 	srv := resptest.Start(t)
 	srv.RefuseConfigSet()
 
-	run := startWake(t, srv.Addr(), SystemTimer)
+	run := startWake(t, srv.Addr(), clock.System{})
 
 	var err error
 
@@ -222,7 +188,8 @@ func TestWakeUnavailableWhenConfigSetIsRefused(t *testing.T) {
 	}
 
 	msg := err.Error()
-	if strings.Contains(msg, "\n") || !strings.Contains(msg, notifyKeyspaceEvents) || !strings.Contains(msg, keyspaceFlag+classFlags) {
+	if strings.Contains(msg, "\n") || !strings.Contains(msg, notifyKeyspaceEvents) ||
+		!strings.Contains(msg, keyspaceFlag+classFlags) {
 		t.Errorf("message %q is not one line naming %s and %s", msg, notifyKeyspaceEvents, keyspaceFlag+classFlags)
 	}
 
@@ -235,23 +202,26 @@ func TestWakeResubscribesAndWakesEveryQueueOnce(t *testing.T) {
 	t.Parallel()
 
 	srv := resptest.Start(t)
-	timers := newFakeTimers()
-	run := subscribed(t, srv, timers.timer)
+	timers := clocktest.New(time.Time{})
+	run := subscribed(t, srv, timers)
 
 	srv.DropConnections()
 
 	select {
-	case <-run.lost:
+	case lostErr := <-run.lost:
+		if lostErr == nil {
+			t.Fatal("dropped subscription was reported without a reason")
+		}
 	case <-time.After(testWait):
 		t.Fatal("dropped subscription was not reported")
 	}
 
-	timers.next(t, wakeFirstBackoff).fire <- time.Time{}
-	run.wantWake(t, watched)
+	timers.Next(t, clock.Backoff(1)).Fire()
+	run.wantWake(t, watchedQueues())
 	run.wantNoWake(t, wakeCoalesce)
 
 	srv.RPush(redisList(testQueue), "job")
-	timers.next(t, wakeCoalesce).fire <- time.Time{}
+	timers.Next(t, wakeCoalesce).Fire()
 	run.wantWake(t, []string{testQueue})
 }
 
@@ -266,16 +236,24 @@ func TestWakeBacksOffUpToThirtySeconds(t *testing.T) {
 	addr := listener.Addr().String()
 	_ = listener.Close()
 
-	timers := newFakeTimers()
-	run := startWake(t, addr, timers.timer)
+	timers := clocktest.New(time.Time{})
+	run := startWake(t, addr, timers)
 
-	for _, want := range []time.Duration{1, 2, 4, 8, 16, 30, 30} {
-		timers.next(t, want*time.Second).fire <- time.Time{}
+	backoffs := []time.Duration{
+		time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second,
+		16 * time.Second, 30 * time.Second, 30 * time.Second,
+	}
+
+	for _, want := range backoffs {
+		timers.Next(t, want).Fire()
 
 		if len(run.lost) == 0 {
-			t.Fatalf("failure before the %v backoff was not reported", want*time.Second)
+			t.Fatalf("failure before the %v backoff was not reported", want)
 		}
 
-		<-run.lost
+		lostErr := <-run.lost
+		if lostErr == nil {
+			t.Fatalf("failure before the %v backoff was reported without a reason", want)
+		}
 	}
 }

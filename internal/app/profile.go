@@ -3,8 +3,8 @@ package app
 import (
 	"cmp"
 	"context"
-	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -116,9 +116,9 @@ func profile(ctx context.Context, req *mcp.CallToolRequest, args map[string]any)
 // Telescope, which records the same data in the database when installed.
 func detectProfileSource(proj *laravel.Project) string {
 	switch {
-	case hasProfileData(proj.Path("storage", sourceClockwork), clockworkKeep):
+	case hasProfileData(proj.Path(storageDir, sourceClockwork), clockworkKeep):
 		return sourceClockwork
-	case hasProfileData(proj.Path("storage", sourceDebugbar), debugbarKeep):
+	case hasProfileData(proj.Path(storageDir, sourceDebugbar), debugbarKeep):
 		return sourceDebugbar
 	default:
 		return sourceTelescope
@@ -129,13 +129,13 @@ func profileFileSourceFor(proj *laravel.Project, source string) (profileFileSour
 	switch source {
 	case sourceClockwork:
 		return profileFileSource{
-			dir:   proj.Path("storage", sourceClockwork),
+			dir:   proj.Path(storageDir, sourceClockwork),
 			keep:  clockworkKeep,
 			parse: parseClockwork,
 		}, true
 	case sourceDebugbar:
 		return profileFileSource{
-			dir:   proj.Path("storage", sourceDebugbar),
+			dir:   proj.Path(storageDir, sourceDebugbar),
 			keep:  debugbarKeep,
 			parse: parseDebugbar,
 		}, true
@@ -177,19 +177,18 @@ func profileResult(ctx context.Context, source string, reqs []profileReq) toolRe
 // telescope_entries (no Clockwork/Debugbar needed): the `request` entry gives
 // timing, and the `query` entries for that batch give the query breakdown + N+1.
 func profileTelescope(ctx context.Context, proj *laravel.Project, args map[string]any, limit int) (toolResult, error) {
-	dbConn, err := dbconn.OpenPinged(ctx, proj, telescopeConn(proj, args))
+	dbConn, err := openTelescope(ctx, proj, args)
+	if errors.Is(err, errTelescopeUnavailable) {
+		return telescopeUnavailable(proj), nil
+	}
+
 	if err != nil {
 		return toolResult{}, err
 	}
 
-	driver := dbConn.Driver
 	defer func() { _ = dbConn.Close() }()
 
-	if !telescopeAvailable(ctx, dbConn.DB) {
-		return telescopeUnavailable(proj), nil
-	}
-
-	reqs, err := telescopeRequestProfiles(ctx, dbConn.DB, driver, limit)
+	reqs, err := telescopeRequestProfiles(ctx, dbConn, limit)
 	if err != nil {
 		return toolResult{}, err
 	}
@@ -203,10 +202,8 @@ func profileTelescope(ctx context.Context, proj *laravel.Project, args map[strin
 
 // telescopeRequestProfiles reads the newest `request` entries and attaches each
 // one's query breakdown. Empty when Telescope has recorded no requests yet.
-func telescopeRequestProfiles(
-	ctx context.Context, dbConn *sql.DB, driver dbconn.Driver, limit int,
-) ([]profileReq, error) {
-	reqRows, err := queryRows(ctx, dbConn, driver.Rebind(
+func telescopeRequestProfiles(ctx context.Context, dbConn *dbconn.DB, limit int) ([]profileReq, error) {
+	reqRows, err := queryRows(ctx, dbConn, dbConn.Driver.Rebind(
 		"SELECT batch_id, content FROM telescope_entries WHERE type = 'request' ORDER BY sequence DESC LIMIT ?"), limit)
 	if err != nil {
 		return nil, err
@@ -221,7 +218,7 @@ func telescopeRequestProfiles(
 		batches[i] = fmt.Sprint(row[0])
 	}
 
-	raws, err := telescopeBatchQueries(ctx, dbConn, driver, batches)
+	raws, err := telescopeBatchQueries(ctx, dbConn, batches)
 	if err != nil {
 		return nil, err
 	}
@@ -246,16 +243,16 @@ func telescopeRequestProfiles(
 
 // telescopeBatchQueries pulls every query for the given batches in one go,
 // grouped per batch (= per request).
-func telescopeBatchQueries(
-	ctx context.Context, dbConn *sql.DB, driver dbconn.Driver, batches []string,
-) (map[string][]rawQuery, error) {
+func telescopeBatchQueries(ctx context.Context, dbConn *dbconn.DB, batches []string) (map[string][]rawQuery, error) {
 	qargs := make([]any, len(batches))
 	for i, batch := range batches {
 		qargs[i] = batch
 	}
 
-	qRows, err := queryRows(ctx, dbConn, driver.Rebind(
-		"SELECT batch_id, content FROM telescope_entries WHERE type = 'query' AND batch_id IN ("+dbconn.Placeholders(len(batches))+")",
+	qRows, err := queryRows(ctx, dbConn, dbConn.Driver.Rebind(
+		"SELECT batch_id, content FROM telescope_entries WHERE type = 'query' AND batch_id IN ("+dbconn.Placeholders(
+			len(batches),
+		)+")",
 	), qargs...)
 	if err != nil {
 		return nil, err
@@ -321,9 +318,7 @@ func newestFiles(dir string, keep func(string) bool, limit int) []string {
 
 	slices.SortFunc(files, func(a, b fileMod) int { return cmp.Compare(b.modNano, a.modNano) })
 
-	if len(files) > limit {
-		files = files[:limit]
-	}
+	files = files[:min(len(files), limit)]
 
 	out := make([]string, len(files))
 	for i, f := range files {

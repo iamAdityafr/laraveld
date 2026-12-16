@@ -11,38 +11,25 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/rundir"
 	"github.com/stubbedev/laraveld/internal/stack"
+	"github.com/stubbedev/laraveld/internal/testfs"
 )
 
 const (
 	devTestPart  = "serve"
 	devTestQueue = "queue:default"
 	devTestLine  = "listening"
+	devTestRoot  = "/app"
 )
 
-func devTestDir(t *testing.T) string {
+var errDevTestSyncDriver = errors.New("sync driver")
+
+func openDevSession(t *testing.T, dir string, parts ...rundir.Part) *rundir.Session {
 	t.Helper()
 
-	dir, err := os.MkdirTemp("", "ld")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(func() {
-		if err := os.RemoveAll(dir); err != nil {
-			t.Error(err)
-		}
-	})
-
-	return filepath.Join(dir, "app")
-}
-
-func openDevSession(t *testing.T, dir string, parts ...runtime.Part) *runtime.Session {
-	t.Helper()
-
-	session, err := runtime.Open(t.Context(), dir, runtime.State{
-		Root:      "/app",
+	session, err := rundir.Open(t.Context(), dir, rundir.State{
+		Root:      devTestRoot,
 		PID:       os.Getpid(),
 		Command:   "up",
 		StartedAt: time.Now().UTC(),
@@ -53,7 +40,8 @@ func openDevSession(t *testing.T, dir string, parts ...runtime.Part) *runtime.Se
 	}
 
 	t.Cleanup(func() {
-		if err := session.Close(); err != nil {
+		err := session.Close()
+		if err != nil {
 			t.Error(err)
 		}
 	})
@@ -74,7 +62,11 @@ func resultText(t *testing.T, result toolResult) string {
 func TestDevStatusWithNothingRunningSaysHowToStart(t *testing.T) {
 	t.Parallel()
 
-	result, err := devStatusOf(ctxWithFormat(t.Context(), formatJSON), devTestDir(t), "/app")
+	result, err := devStatusOf(
+		ctxWithFormat(t.Context(), formatJSON),
+		filepath.Join(testfs.ShortTempDir(t), "app"),
+		devTestRoot,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,28 +82,29 @@ func TestDevStatusWithNothingRunningSaysHowToStart(t *testing.T) {
 func TestDevStatusReportsEveryRunningPart(t *testing.T) {
 	t.Parallel()
 
-	dir := devTestDir(t)
-	session := openDevSession(t, dir,
-		runtime.Part{Name: devTestPart, State: runtime.PhaseStarting, Port: 8000, Host: "127.0.0.1"})
+	dir := filepath.Join(testfs.ShortTempDir(t), "app")
+	serve := rundir.Starting(devTestPart)
+	serve.Host, serve.Port = "127.0.0.1", 8000
+	session := openDevSession(t, dir, serve)
 
-	err := session.State().Update(devTestPart, func(part runtime.Part) runtime.Part { return part.Start(42) })
+	err := session.State().Update(devTestPart, func(part rundir.Part) rundir.Part { return part.Start(42) })
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	result, err := devStatusOf(ctxWithFormat(t.Context(), formatJSON), dir, "/app")
+	result, err := devStatusOf(ctxWithFormat(t.Context(), formatJSON), dir, devTestRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	var got runtime.Status
+	var got rundir.Status
 
 	err = json.Unmarshal([]byte(resultText(t, result)), &got)
 	if err != nil || !got.Running || len(got.Parts()) != 1 {
 		t.Fatalf("dev_status = %s (%v), want one running part", resultText(t, result), err)
 	}
 
-	if part := got.Parts()[0]; part.Name != devTestPart || part.State != runtime.PhaseRunning || part.PID != 42 ||
+	if part := got.Parts()[0]; part.Name != devTestPart || part.State != rundir.PhaseRunning || part.PID != 42 ||
 		part.Port != 8000 {
 		t.Fatalf("part %+v, want %s running as pid 42 on 8000", part, devTestPart)
 	}
@@ -120,7 +113,12 @@ func TestDevStatusReportsEveryRunningPart(t *testing.T) {
 func TestDevRestartWithNothingRunningIsAToolError(t *testing.T) {
 	t.Parallel()
 
-	result, err := devRestartOf(t.Context(), devTestDir(t), "/app", []string{devTestPart})
+	result, err := devRestartOf(
+		t.Context(),
+		filepath.Join(testfs.ShortTempDir(t), "app"),
+		devTestRoot,
+		[]string{devTestPart},
+	)
 	if err != nil || !result.IsError || !strings.Contains(resultText(t, result), "laraveld") {
 		t.Fatalf("dev_restart = %+v, %v; want a tool error naming the start command", result, err)
 	}
@@ -129,10 +127,8 @@ func TestDevRestartWithNothingRunningIsAToolError(t *testing.T) {
 func TestDevLogShowsEachPartPrefixedOrOneAlone(t *testing.T) {
 	t.Parallel()
 
-	dir := devTestDir(t)
-	session := openDevSession(t, dir,
-		runtime.Part{Name: devTestPart, State: runtime.PhaseStarting},
-		runtime.Part{Name: devTestQueue, State: runtime.PhaseStarting})
+	dir := filepath.Join(testfs.ShortTempDir(t), "app")
+	session := openDevSession(t, dir, rundir.Starting(devTestPart), rundir.Starting(devTestQueue))
 
 	for name, log := range session.Logs() {
 		_, err := io.WriteString(log, name+" "+devTestLine+"\n")
@@ -161,15 +157,15 @@ func TestDevLogShowsEachPartPrefixedOrOneAlone(t *testing.T) {
 func TestQueueWorkersCheck(t *testing.T) {
 	t.Parallel()
 
-	running := runtime.Status{Root: "/app", Running: true, Commands: []runtime.State{{
-		Root: "/app", PID: 1, Command: "up", StartedAt: time.Time{},
-		Parts: []runtime.Part{{Name: devTestQueue, State: runtime.PhaseRunning}},
+	running := rundir.Status{Root: devTestRoot, Running: true, Commands: []rundir.State{{
+		Root: devTestRoot, PID: 1, Command: "up", StartedAt: time.Time{},
+		Parts: []rundir.Part{rundir.Starting(devTestQueue).Start(1)},
 	}}}
-	stopped := runtime.Status{Root: "/app", Running: false, Commands: nil}
+	stopped := rundir.Status{Root: devTestRoot, Running: false, Commands: nil}
 	unread := func(context.Context) (queueBacklog, error) {
 		t.Error("the backlog was read while a worker group runs")
 
-		return queueBacklog{}, nil
+		return queueBacklog{connection: "", pending: 0}, nil
 	}
 	backlog := func(pending int64, err error) backlogReader {
 		return func(context.Context) (queueBacklog, error) {
@@ -179,14 +175,19 @@ func TestQueueWorkersCheck(t *testing.T) {
 
 	cases := []struct {
 		name   string
-		status runtime.Status
+		status rundir.Status
 		read   backlogReader
 		want   string
 	}{
 		{name: "a group runs", status: running, read: unread, want: statusOK},
 		{name: "jobs wait for no worker", status: stopped, read: backlog(3, nil), want: statusWarn},
 		{name: "nothing waits", status: stopped, read: backlog(0, nil), want: statusOK},
-		{name: "the queue is unreadable", status: stopped, read: backlog(0, errors.New("sync driver")), want: statusSkip},
+		{
+			name:   "the queue is unreadable",
+			status: stopped,
+			read:   backlog(0, errDevTestSyncDriver),
+			want:   statusSkip,
+		},
 	}
 
 	for _, tc := range cases {

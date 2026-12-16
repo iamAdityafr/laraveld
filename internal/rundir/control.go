@@ -1,6 +1,6 @@
 //go:build unix
 
-package runtime
+package rundir
 
 import (
 	"context"
@@ -13,8 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -57,14 +55,16 @@ var (
 
 	errFailed   = errors.New("control request failed")
 	errLongPath = errors.New("is longer than a unix socket path may be")
+)
 
-	codes = []codedError{
+func protocolCodes() []codedError {
+	return []codedError{
 		{code: CodeNotFound, err: ErrUnknownPart},
 		{code: CodeBadRequest, err: ErrBadRequest},
 		{code: CodeTimeout, err: context.DeadlineExceeded},
 		{code: CodeFailed, err: errFailed},
 	}
-)
+}
 
 type codedError struct {
 	code Code
@@ -77,56 +77,54 @@ type Request struct {
 	Names []string `json:"names,omitempty"`
 }
 
-// Failure is why a control request failed.
-type Failure struct {
+// RequestError is why a control request failed.
+type RequestError struct {
 	Code    Code   `json:"code"`
 	Message string `json:"message"`
 }
 
 // Error is the failure's message.
-func (f *Failure) Error() string { return f.Message }
+func (e *RequestError) Error() string { return e.Message }
 
 // Unwrap is the error of the failure's code: ErrUnknownPart for
 // CodeNotFound, ErrBadRequest for CodeBadRequest, context.DeadlineExceeded
 // for CodeTimeout.
-func (f *Failure) Unwrap() error {
-	i := slices.IndexFunc(codes, func(c codedError) bool {
-		return c.code == f.Code
-	})
-	if i < 0 {
+func (e *RequestError) Unwrap() error {
+	codes := protocolCodes()
+
+	found := slices.IndexFunc(codes, func(c codedError) bool { return c.code == e.Code })
+	if found < 0 {
 		return errFailed
 	}
 
-	return codes[i].err
+	return codes[found].err
 }
 
 // Response answers one Request: one JSON object on one line.
 type Response struct {
-	OK    bool     `json:"ok,omitempty"`
-	Parts []Part   `json:"parts,omitempty"`
-	Error *Failure `json:"error,omitempty"`
+	OK    bool          `json:"ok,omitempty"`
+	Parts []Part        `json:"parts,omitempty"`
+	Error *RequestError `json:"error,omitempty"`
 }
 
 // Failed is the response to a request that failed with err, with the code
 // of the first error of the protocol err wraps.
 func Failed(err error) Response {
-	i := slices.IndexFunc(codes, func(c codedError) bool {
-		return errors.Is(err, c.err)
-	})
+	codes := protocolCodes()
 
 	code := CodeFailed
-	if i >= 0 {
-		code = codes[i].code
+	if found := slices.IndexFunc(codes, func(c codedError) bool { return errors.Is(err, c.err) }); found >= 0 {
+		code = codes[found].code
 	}
 
-	return Response{OK: false, Parts: nil, Error: &Failure{Code: code, Message: err.Error()}}
+	return Response{OK: false, Parts: nil, Error: &RequestError{Code: code, Message: err.Error()}}
 }
 
 // Handler answers control requests.
 type Handler func(ctx context.Context, req Request) Response
 
 func socketPath(dir string, pid int) string {
-	return filepath.Join(dir, socketPrefix+strconv.Itoa(pid)+socketSuffix)
+	return filepath.Join(dir, pidFileName(socketPrefix, pid, socketSuffix))
 }
 
 func listen(ctx context.Context, dir string, pid int) (net.Listener, error) {
@@ -177,13 +175,8 @@ func serve(ctx context.Context, listener net.Listener, handle Handler) error {
 }
 
 func serveConn(ctx context.Context, conn net.Conn, handle Handler) {
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-
-	defer func() {
-		stop()
-
-		_ = conn.Close()
-	}()
+	closeConn := closeOnDone(ctx, conn)
+	defer closeConn()
 
 	decoder := json.NewDecoder(conn)
 	encoder := json.NewEncoder(conn)
@@ -207,21 +200,28 @@ func serveConn(ctx context.Context, conn net.Conn, handle Handler) {
 	}
 }
 
-// Call sends req to the control socket at path and returns the answer; a
-// failed request is an error wrapping the *Failure.
-func Call(ctx context.Context, path string, req Request) ([]Part, error) {
+// closeOnDone closes conn once ctx ends; the returned func closes it at
+// once and stops watching ctx.
+func closeOnDone(ctx context.Context, conn net.Conn) func() {
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+
+	return func() {
+		stop()
+
+		_ = conn.Close()
+	}
+}
+
+// call sends req to the control socket at path and returns the answer; a
+// failed request is an error wrapping the *RequestError.
+func call(ctx context.Context, path string, req Request) ([]Part, error) {
 	conn, err := new(net.Dialer).DialContext(ctx, unixNetwork, path)
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s: %w", path, err)
 	}
 
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-
-	defer func() {
-		stop()
-
-		_ = conn.Close()
-	}()
+	closeConn := closeOnDone(ctx, conn)
+	defer closeConn()
 
 	err = json.NewEncoder(conn).Encode(req)
 	if err != nil {
@@ -254,22 +254,22 @@ func Restart(ctx context.Context, dir string, names []string) ([]Part, error) {
 	owned := make([][]string, len(states))
 
 	for _, name := range names {
-		i := slices.IndexFunc(states, func(state State) bool { _, ok := state.Find(name); return ok })
-		if i < 0 {
-			return nil, fmt.Errorf("%w %q; parts: %s", ErrUnknownPart, name, strings.Join(namesOf(states), ", "))
+		owner := slices.IndexFunc(states, func(state State) bool { return state.index(name) >= 0 })
+		if owner < 0 {
+			return nil, unknownPart(name, namesOf(states))
 		}
 
-		owned[i] = append(owned[i], name)
+		owned[owner] = append(owned[owner], name)
 	}
 
 	var parts []Part
 
-	for i, state := range states {
-		if len(names) > 0 && len(owned[i]) == 0 {
+	for owner, state := range states {
+		if len(names) > 0 && len(owned[owner]) == 0 {
 			continue
 		}
 
-		restarted, err := Call(ctx, socketPath(dir, state.PID), Request{Op: OpRestart, Names: owned[i]})
+		restarted, err := call(ctx, socketPath(dir, state.PID), Request{Op: OpRestart, Names: owned[owner]})
 		if err != nil {
 			return nil, err
 		}
@@ -289,7 +289,7 @@ func Stop(ctx context.Context, dir string) error {
 	}
 
 	for _, state := range states {
-		_, err = Call(ctx, socketPath(dir, state.PID), Request{Op: OpStop, Names: nil})
+		_, err = call(ctx, socketPath(dir, state.PID), Request{Op: OpStop, Names: nil})
 		if err != nil {
 			return err
 		}
@@ -321,7 +321,7 @@ func Stop(ctx context.Context, dir string) error {
 }
 
 func running(dir string) ([]State, error) {
-	states, err := Commands(dir)
+	states, err := commands(dir)
 	if err != nil {
 		return nil, err
 	}

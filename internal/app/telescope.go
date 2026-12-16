@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -30,7 +31,13 @@ const (
 	telescopeTypeRedis      = "redis"
 )
 
-var errTelescopeUnknownType = errors.New("unknown telescope type")
+// telescopePackage is Telescope's composer package.
+const telescopePackage = "laravel/telescope"
+
+var (
+	errTelescopeUnknownType = errors.New("unknown telescope type")
+	errTelescopeUnavailable = errors.New("telescope_entries table not found")
+)
 
 // telescopeTypes maps the tool's friendly type names to Telescope's `type`
 // column values.
@@ -77,26 +84,25 @@ func telescope(ctx context.Context, req *mcp.CallToolRequest, args map[string]an
 		return toolResult{}, err
 	}
 
-	dbConn, err := dbconn.OpenPinged(ctx, proj, telescopeConn(proj, args))
+	dbConn, err := openTelescope(ctx, proj, args)
+	if errors.Is(err, errTelescopeUnavailable) {
+		return telescopeUnavailable(proj), nil
+	}
+
 	if err != nil {
 		return toolResult{}, err
 	}
 
-	driver := dbConn.Driver
 	defer func() { _ = dbConn.Close() }()
-
-	if !telescopeAvailable(ctx, dbConn.DB) {
-		return telescopeUnavailable(proj), nil
-	}
 
 	entryID := argString(args, "id")
 	if entryID != "" {
-		return telescopeEntryByID(ctx, dbConn.DB, driver, entryID)
+		return telescopeEntryByID(ctx, dbConn, entryID)
 	}
 
 	query, qargs := buildTelescopeQuery(etype, args, appNow(proj))
 
-	res, err := queryRows(ctx, dbConn, driver.Rebind(query), qargs...)
+	res, err := queryRows(ctx, dbConn, dbConn.Driver.Rebind(query), qargs...)
 	if err != nil {
 		return toolResult{}, err
 	}
@@ -109,11 +115,11 @@ func telescope(ctx context.Context, req *mcp.CallToolRequest, args map[string]an
 	return jsonResult(ctx, entries), nil
 }
 
-func telescopeEntryByID(ctx context.Context, dbConn *sql.DB, driver dbconn.Driver, entryID string) (toolResult, error) {
+func telescopeEntryByID(ctx context.Context, dbConn *dbconn.DB, entryID string) (toolResult, error) {
 	res, err := queryRows(
 		ctx,
 		dbConn,
-		driver.Rebind("SELECT uuid, batch_id, content, created_at FROM telescope_entries WHERE uuid = ?"),
+		dbConn.Driver.Rebind("SELECT uuid, batch_id, content, created_at FROM telescope_entries WHERE uuid = ?"),
 		entryID,
 	)
 	if err != nil {
@@ -197,22 +203,32 @@ func buildTelescopeQuery(etype string, args map[string]any, now time.Time) (stri
 	return query, append(qargs, argClampInt(args, "limit", telescopeDefaultLimit, telescopeMaxLimit))
 }
 
-// telescopeAvailable reports whether the telescope_entries table is queryable.
-func telescopeAvailable(ctx context.Context, db *sql.DB) bool {
-	var x int
+// openTelescope opens the database Telescope writes to, as the connection
+// argument or config/telescope.php name it. It returns an error wrapping
+// errTelescopeUnavailable when that database has no telescope_entries table.
+func openTelescope(ctx context.Context, proj *laravel.Project, args map[string]any) (*dbconn.DB, error) {
+	dbConn, err := dbconn.OpenPinged(ctx, proj, telescopeConn(proj, args))
+	if err != nil {
+		return nil, fmt.Errorf("open the telescope database: %w", err)
+	}
 
-	err := db.QueryRowContext(ctx, "SELECT 1 FROM telescope_entries LIMIT 1").Scan(&x)
+	var one int
 
-	return err == nil || errors.Is(err, sql.ErrNoRows)
+	err = dbConn.QueryRowContext(ctx, "SELECT 1 FROM telescope_entries LIMIT 1").Scan(&one)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, errors.Join(fmt.Errorf("%w: %w", errTelescopeUnavailable, err), dbConn.Close())
+	}
+
+	return dbConn, nil
 }
 
 func telescopeUnavailable(p *laravel.Project) toolResult {
 	msg := "Telescope is not available: the telescope_entries table was not found. "
-	if p.HasPackage("laravel/telescope") {
-		msg += "laravel/telescope is installed — run `php artisan migrate` and ensure TELESCOPE_ENABLED is on " +
+	if p.HasPackage(telescopePackage) {
+		msg += telescopePackage + " is installed — run `php artisan migrate` and ensure TELESCOPE_ENABLED is on " +
 			"and the storage driver is 'database'."
 	} else {
-		msg += "laravel/telescope is not installed. Install it (composer require laravel/telescope) to use this " +
+		msg += telescopePackage + " is not installed. Install it (composer require " + telescopePackage + ") to use this " +
 			"tool. The other tools (db_query, logs, etc.) work without it."
 	}
 
@@ -266,17 +282,7 @@ func isSlowQuery(content any) bool {
 // telescopeConn resolves which DB connection holds Telescope's entries: the
 // explicit arg, else config/telescope.php's storage connection (null = default).
 func telescopeConn(p *laravel.Project, args map[string]any) string {
-	if conn := argString(args, keyConnection); conn != "" {
-		return conn
-	}
-
-	if cv, _ := p.Config("telescope.storage.database.connection"); cv.Found {
-		if s, ok := cv.Value.(string); ok {
-			return s
-		}
-	}
-
-	return ""
+	return cmp.Or(argString(args, keyConnection), p.ConfigString("telescope.storage.database.connection", ""))
 }
 
 func telescopePrune(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (toolResult, error) {
@@ -285,24 +291,26 @@ func telescopePrune(ctx context.Context, req *mcp.CallToolRequest, args map[stri
 		return toolResult{}, err
 	}
 
-	dbConn, err := dbconn.OpenPinged(ctx, proj, telescopeConn(proj, args))
+	dbConn, err := openTelescope(ctx, proj, args)
+	if errors.Is(err, errTelescopeUnavailable) {
+		return telescopeUnavailable(proj), nil
+	}
+
 	if err != nil {
 		return toolResult{}, err
 	}
 
-	driver := dbConn.Driver
-
 	defer func() { _ = dbConn.Close() }()
-
-	if !telescopeAvailable(ctx, dbConn.DB) {
-		return telescopeUnavailable(proj), nil
-	}
 
 	hours := argClampInt(args, "hours", telescopePruneDefaultHours, 0)
 	cutoff := appNow(proj).Add(-time.Duration(hours) * time.Hour).Format(telescopeTimeLayout)
 	// telescope_entries_tags has an ON DELETE CASCADE FK on entry_uuid, so
 	// deleting the entries clears their tags too.
-	res, err := dbConn.ExecContext(ctx, driver.Rebind("DELETE FROM telescope_entries WHERE created_at < ?"), cutoff)
+	res, err := dbConn.ExecContext(
+		ctx,
+		dbConn.Driver.Rebind("DELETE FROM telescope_entries WHERE created_at < ?"),
+		cutoff,
+	)
 	if err != nil {
 		return toolResult{}, fmt.Errorf("pruning telescope entries: %w", err)
 	}

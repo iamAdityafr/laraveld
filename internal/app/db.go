@@ -208,14 +208,14 @@ func readOnlyPragma(body string) (bool, string) {
 // always rolled back, so the database itself backs up isReadOnlyQuery: MySQL and
 // Postgres reject writes in a READ ONLY transaction, and SQLite (whose driver
 // ignores TxOptions.ReadOnly) gets query_only set on the connection instead.
-func queryReadOnly(ctx context.Context, db *sql.DB, driver dbconn.Driver, query string) (*queryResult, error) {
-	conn, err := db.Conn(ctx)
+func queryReadOnly(ctx context.Context, sqlDB *dbconn.DB, query string) (*queryResult, error) {
+	conn, err := sqlDB.Conn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("acquire database connection: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
 
-	if driver == dbconn.SQLite {
+	if sqlDB.Driver == dbconn.SQLite {
 		_, err = conn.ExecContext(ctx, "PRAGMA query_only = ON")
 		if err != nil {
 			return nil, fmt.Errorf("make sqlite connection read-only: %w", err)
@@ -269,8 +269,8 @@ func listTablesQuery(driver dbconn.Driver, schema string) schemaQuery {
 }
 
 // listTables returns table names for the connection's schema.
-func listTables(ctx context.Context, sqlDB *sql.DB, driver dbconn.Driver, schema string) ([]string, error) {
-	query := listTablesQuery(driver, schema)
+func listTables(ctx context.Context, sqlDB *dbconn.DB) ([]string, error) {
+	query := listTablesQuery(sqlDB.Driver, sqlDB.Schema)
 
 	res, err := queryRows(ctx, sqlDB, query.text, query.args...)
 	if err != nil {
@@ -375,13 +375,8 @@ func describeTableQueries(driver dbconn.Driver, schema, table string) tableQueri
 }
 
 // describeTable returns columns, indexes, and foreign keys for one table.
-func describeTable(
-	ctx context.Context,
-	sqlDB *sql.DB,
-	driver dbconn.Driver,
-	schema, table string,
-) (*tableDetail, error) {
-	queries := describeTableQueries(driver, schema, table)
+func describeTable(ctx context.Context, sqlDB *dbconn.DB, table string) (*tableDetail, error) {
+	queries := describeTableQueries(sqlDB.Driver, sqlDB.Schema, table)
 
 	cols, err := queryRows(ctx, sqlDB, queries.columns.text, queries.columns.args...)
 	if err != nil {

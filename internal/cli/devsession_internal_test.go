@@ -2,19 +2,23 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/rundir"
 	"github.com/stubbedev/laraveld/internal/serve"
 	"github.com/stubbedev/laraveld/internal/stack"
 	"github.com/stubbedev/laraveld/internal/supervise"
 	"github.com/stubbedev/laraveld/internal/testfs"
+	"github.com/stubbedev/laraveld/version"
 )
 
 const pidOfNoProcess = 1 << 30
@@ -28,7 +32,7 @@ func (a fakeApp) run(t *testing.T, args ...string) runResult {
 func (a fakeApp) runtimeDir(t *testing.T) string {
 	t.Helper()
 
-	dir, err := runtime.Dir(a.environ[runtime.StateHomeEnv], a.root)
+	dir, err := rundir.Dir(a.environ[rundir.StateHomeEnv], a.root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,17 +40,36 @@ func (a fakeApp) runtimeDir(t *testing.T) string {
 	return dir
 }
 
+func (a fakeApp) restart(t *testing.T, names ...string) []rundir.Part {
+	t.Helper()
+
+	got := a.run(t, slices.Concat([]string{jsonArg, restartName}, names)...)
+	if got.exit != exitOK {
+		t.Fatalf("restart exit = %d, want %d; stderr: %s", got.exit, exitOK, got.stderr)
+	}
+
+	var parts []rundir.Part
+
+	err := json.Unmarshal([]byte(got.stdout), &parts)
+	if err != nil {
+		t.Fatalf("decode the restarted parts %q: %v", got.stdout, err)
+	}
+
+	return parts
+}
+
 func TestWhatAKilledUpLeftIsNotRunningAndTheNextUpStarts(t *testing.T) {
 	t.Parallel()
 
 	app := stackApp(t, plainLockJSON)
 	dir := app.runtimeDir(t)
-	left, err := json.Marshal(runtime.State{
+
+	left, err := json.Marshal(rundir.State{
 		Root:      app.root,
 		PID:       pidOfNoProcess,
 		Command:   upName,
 		StartedAt: time.Now().UTC(),
-		Parts:     []runtime.Part{{Name: partA, State: runtime.PhaseRunning, PID: pidOfNoProcess}},
+		Parts:     []rundir.Part{rundir.Starting(partA).Start(pidOfNoProcess)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +82,7 @@ func TestWhatAKilledUpLeftIsNotRunningAndTheNextUpStarts(t *testing.T) {
 		t.Fatalf("status exit = %d, want %d; stderr: %s", got.exit, exitNotFound, got.stderr)
 	}
 
-	live := app.up(t, "--json", "--"+onlyFlag, partA)
+	live := app.up(t, jsonArg, "--"+onlyFlag, partA)
 	awaitEvents(t, live, supervise.Started, partA)
 
 	if got := app.run(t, statusName); got.exit != exitOK || !strings.Contains(got.stdout, partA) {
@@ -71,7 +94,8 @@ func TestWhatAKilledUpLeftIsNotRunningAndTheNextUpStarts(t *testing.T) {
 		t.Fatalf("exit = %d, want %d; stderr: %s", exit, exitOK, live.stderr)
 	}
 
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+	_, err = os.Stat(dir)
+	if !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("the runtime dir is left after a clean exit: %v", err)
 	}
 }
@@ -80,20 +104,13 @@ func TestRestartServeRestartsOnlyServe(t *testing.T) {
 	t.Parallel()
 
 	app := stackApp(t, plainLockJSON)
-	live := app.up(t, "--json")
+	live := app.up(t, jsonArg)
 	started := awaitEvents(t, live, supervise.Started, serveName, partA, partB)
 
-	got := app.run(t, "--json", restartName, serveName)
-	if got.exit != exitOK {
-		t.Fatalf("restart exit = %d, want %d; stderr: %s", got.exit, exitOK, got.stderr)
-	}
-
-	var parts []runtime.Part
-
-	err := json.Unmarshal([]byte(got.stdout), &parts)
-	if err != nil || len(parts) != 1 || parts[0].Name != serveName || parts[0].State != runtime.PhaseRunning ||
+	parts := app.restart(t, serveName)
+	if len(parts) != 1 || parts[0].Name != serveName || !isRunning(parts[0]) ||
 		parts[0].PID == started[serveName].PID {
-		t.Fatalf("restart printed %q (%v), want %s running with a new pid", got.stdout, err, serveName)
+		t.Fatalf("restart printed %+v, want %s running with a new pid", parts, serveName)
 	}
 
 	restarted := awaitEvents(t, live, supervise.Restarted, serveName)
@@ -101,7 +118,7 @@ func TestRestartServeRestartsOnlyServe(t *testing.T) {
 		t.Fatalf("restart reason %q, want %q", restarted[serveName].Why, supervise.ReasonRequest)
 	}
 
-	got = app.run(t, restartName, "nope")
+	got := app.run(t, restartName, "nope")
 	if got.exit != exitNotFound || !strings.Contains(got.stderr, partA) {
 		t.Fatalf("restart nope exit = %d, stderr = %q; want %d listing the parts", got.exit, got.stderr, exitNotFound)
 	}
@@ -115,11 +132,16 @@ func TestStatusWaitsForTheServerToAcceptConnections(t *testing.T) {
 	t.Parallel()
 
 	app := stackApp(t, plainLockJSON)
-	live := app.up(t, "--json", "--"+onlyFlag, serveName)
+	live := app.up(t, jsonArg, "--"+onlyFlag, serveName)
 	awaitEvents(t, live, supervise.Started, serveName)
 
 	if got := app.run(t, statusName, "--"+waitFlag, "--"+timeoutFlag, "300ms"); got.exit != exitTimeout {
-		t.Fatalf("status --wait exit = %d, want %d while nothing listens; stderr: %s", got.exit, exitTimeout, got.stderr)
+		t.Fatalf(
+			"status --wait exit = %d, want %d while nothing listens; stderr: %s",
+			got.exit,
+			exitTimeout,
+			got.stderr,
+		)
 	}
 
 	go func() {
@@ -153,7 +175,7 @@ func TestStopEndsTheRunningUp(t *testing.T) {
 	t.Parallel()
 
 	app := stackApp(t, plainLockJSON)
-	live := app.up(t, "--json", "--"+onlyFlag, partA)
+	live := app.up(t, jsonArg, "--"+onlyFlag, partA)
 	awaitEvents(t, live, supervise.Started, partA)
 
 	if got := app.run(t, stopName); got.exit != exitOK {
@@ -174,10 +196,11 @@ func TestLogsShowEachPartsOutput(t *testing.T) {
 		t.Fatalf("logs exit = %d with nothing run, want %d", got.exit, exitNotFound)
 	}
 
-	live := app.up(t, "--json", "--"+onlyFlag, partA+","+partB)
+	live := app.up(t, jsonArg, "--"+onlyFlag, partA+","+partB)
 	awaitEvents(t, live, supervise.Started, partA, partB)
+
 	for _, name := range []string{partA, partB} {
-		awaitStderr(t, live, name+strings.Repeat(" ", len(programName)-len(name))+" | "+partOutput)
+		awaitStderr(t, live, name+strings.Repeat(" ", len(version.Name)-len(name))+" | "+partOutput)
 	}
 
 	got := app.run(t, logsName)

@@ -14,10 +14,12 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/stubbedev/laraveld/version"
 )
 
 func logf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "laraveld: "+format+"\n", args...)
+	fmt.Fprintf(os.Stderr, version.Name+": "+format+"\n", args...)
 }
 
 // Transport is how RunMCP talks to its clients: Stdio or HTTP.
@@ -100,7 +102,7 @@ func (env toolEnv) dispatchCall(ctx context.Context, req *mcp.CallToolRequest) (
 }
 
 func toolErr(msg string) *mcp.CallToolResult {
-	return toCallResult(toolResult{Content: []contentBlock{{Type: contentText, Text: msg}}, IsError: true})
+	return toCallResult(toolErrResult(msg))
 }
 
 func toCallResult(result toolResult) *mcp.CallToolResult {

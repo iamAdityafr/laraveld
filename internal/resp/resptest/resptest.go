@@ -19,11 +19,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/stubbedev/laraveld/internal/resp"
 )
 
 // Server is a running fake Redis. Its methods are safe for concurrent use.
 type Server struct {
 	listener net.Listener
+	commands map[string]command
 
 	mu         sync.Mutex
 	strs       map[string]string
@@ -38,14 +41,26 @@ type Server struct {
 
 type handler func(s *Server, args []string) string
 
+type command struct {
+	handle  handler
+	minArgs int
+	maxArgs int
+}
+
 const (
-	replyOK        = "+OK\r\n"
-	replyQueued    = "+QUEUED\r\n"
-	replyWrongType = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
-	replySyntax    = "-ERR syntax error\r\n"
+	crlf           = "\r\n"
+	replyOK        = "+OK" + crlf
+	replyQueued    = "+QUEUED" + crlf
+	replyNil       = "$-1" + crlf
+	replyWrongType = "-WRONGTYPE Operation against a key holding the wrong kind of value" + crlf
 	cmdMulti       = "MULTI"
 	cmdExec        = "EXEC"
-	cmdPSubscribe  = "PSUBSCRIBE"
+	cmdGet         = "GET"
+	cmdSet         = "SET"
+	keyArg         = 1
+	keyValueArgs   = 2
+	keyRangeArgs   = 3
+	limitArgs      = 3
 	// NotifyKeyspaceEvents is the server setting that selects the keyspace
 	// notifications published; it starts empty, as in Redis.
 	NotifyKeyspaceEvents = "notify-keyspace-events"
@@ -56,10 +71,11 @@ const (
 	classString          = '$'
 	classList            = 'l'
 	classZSet            = 'z'
-	replyNoPerm          = "-NOPERM this user has no permissions to run the 'config|set' command\r\n"
+	replyNoPerm          = "-NOPERM this user has no permissions to run the 'config|set' command" + crlf
 	optWithScores        = "WITHSCORES"
 	optLimit             = "LIMIT"
 	exclusivePre         = "("
+	syntaxError          = "syntax error"
 )
 
 var (
@@ -67,47 +83,57 @@ var (
 	errNotFloat   = errors.New("min or max is not a float")
 )
 
-var handlers = map[string]handler{
-	"PING":   func(*Server, []string) string { return "+PONG\r\n" },
-	"AUTH":   func(*Server, []string) string { return replyOK },
-	"SELECT": func(*Server, []string) string { return replyOK },
-	"SET":    (*Server).set,
-	"GET":    (*Server).get,
-	"DBSIZE": (*Server).dbsize,
-	"LLEN":   (*Server).llen,
-	"LRANGE": (*Server).lrange,
-	"ZCARD":  (*Server).zcard,
-	"ZCOUNT": (*Server).zcount,
-	"CONFIG": (*Server).configCmd,
+func commands() map[string]command {
+	ok := func(*Server, []string) string { return replyOK }
 
-	"ZRANGEBYSCORE": (*Server).zrangebyscore,
+	return map[string]command{
+		"PING":          exactly(0, func(*Server, []string) string { return "+PONG" + crlf }),
+		"AUTH":          atLeast(keyArg, ok),
+		"SELECT":        exactly(keyArg, ok),
+		cmdSet:          exactly(keyValueArgs, (*Server).setCmd),
+		cmdGet:          exactly(keyArg, (*Server).getCmd),
+		"DBSIZE":        exactly(0, (*Server).dbsize),
+		"LLEN":          exactly(keyArg, (*Server).llen),
+		"LRANGE":        exactly(keyRangeArgs, (*Server).lrange),
+		"ZCARD":         exactly(keyArg, (*Server).zcard),
+		"ZCOUNT":        exactly(keyRangeArgs, (*Server).zcount),
+		"CONFIG":        atLeast(1, (*Server).configCmd),
+		"ZRANGEBYSCORE": atLeast(keyRangeArgs, (*Server).zrangebyscore),
+	}
 }
 
-var arity = map[string]int{
-	"PING": 0, "SELECT": 1, "SET": 2, "GET": 1, "DBSIZE": 0,
-	"LLEN": 1, "LRANGE": 3, "ZCARD": 1, "ZCOUNT": 3,
+func exactly(args int, handle handler) command {
+	return command{handle: handle, minArgs: args, maxArgs: args}
+}
+
+func atLeast(args int, handle handler) command {
+	return command{handle: handle, minArgs: args, maxArgs: math.MaxInt}
 }
 
 // Start runs a server until the test ends.
-func Start(t testing.TB) *Server {
-	t.Helper()
+func Start(tb testing.TB) *Server {
+	tb.Helper()
 
-	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	listener, err := new(net.ListenConfig).Listen(tb.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("resptest: listen: %v", err)
+		tb.Fatalf("resptest: listen: %v", err)
 	}
 
 	srv := &Server{
-		listener: listener,
-		strs:     map[string]string{},
-		lists:    map[string][]string{},
-		zsets:    map[string]map[string]float64{},
-		conns:    map[net.Conn]struct{}{},
-		subs:     map[net.Conn][]string{},
-		config:   map[string]string{NotifyKeyspaceEvents: ""},
+		listener:   listener,
+		commands:   commands(),
+		mu:         sync.Mutex{},
+		strs:       map[string]string{},
+		lists:      map[string][]string{},
+		zsets:      map[string]map[string]float64{},
+		conns:      map[net.Conn]struct{}{},
+		subs:       map[net.Conn][]string{},
+		config:     map[string]string{NotifyKeyspaceEvents: ""},
+		refuseSet:  false,
+		roundTrips: 0,
 	}
 
-	t.Cleanup(func() {
+	tb.Cleanup(func() {
 		_ = listener.Close()
 
 		srv.DropConnections()
@@ -241,7 +267,7 @@ func (s *Server) notify(class rune, event, key string) {
 				continue
 			}
 
-			_, _ = io.WriteString(conn, array(bulk("pmessage"), bulk(pattern), bulk(channel), bulk(event)))
+			_, _ = io.WriteString(conn, array(bulk(resp.KindPMessage), bulk(pattern), bulk(channel), bulk(event)))
 		}
 	}
 }
@@ -272,10 +298,7 @@ func (s *Server) serve(conn net.Conn) {
 
 	reader := bufio.NewReader(conn)
 	writer := bufio.NewWriter(conn)
-
-	var queued [][]string
-
-	inMulti := false
+	client := &client{conn: conn, writer: writer, multi: false, queued: nil}
 
 	for {
 		args, err := readCommand(reader)
@@ -283,27 +306,7 @@ func (s *Server) serve(conn net.Conn) {
 			return
 		}
 
-		name := strings.ToUpper(args[0])
-
-		switch {
-		case name == cmdMulti:
-			inMulti, queued = true, nil
-			_, _ = writer.WriteString(replyOK)
-		case name == cmdExec:
-			_, _ = writer.WriteString(s.exec(queued))
-			inMulti, queued = false, nil
-		case name == cmdPSubscribe:
-			s.psubscribe(conn, writer, args[1:])
-
-			continue
-		case inMulti:
-			queued = append(queued, args)
-			_, _ = writer.WriteString(replyQueued)
-		default:
-			_, _ = writer.WriteString(s.run(args))
-		}
-
-		if reader.Buffered() > 0 {
+		if !s.answer(client, args) || reader.Buffered() > 0 {
 			continue
 		}
 
@@ -318,31 +321,61 @@ func (s *Server) serve(conn net.Conn) {
 	}
 }
 
-func (s *Server) psubscribe(conn net.Conn, writer *bufio.Writer, patterns []string) {
+// client is one connection's state between its commands.
+type client struct {
+	conn   net.Conn
+	writer *bufio.Writer
+	multi  bool
+	queued [][]string
+}
+
+// answer writes the reply to args, and reports whether the reply waits for
+// the end of the round trip to be flushed.
+func (s *Server) answer(client *client, args []string) bool {
+	switch name := strings.ToUpper(args[0]); {
+	case name == cmdMulti:
+		client.multi, client.queued = true, nil
+		_, _ = client.writer.WriteString(replyOK)
+	case name == cmdExec:
+		_, _ = client.writer.WriteString(s.exec(client.queued))
+		client.multi, client.queued = false, nil
+	case name == resp.CommandPSubscribe:
+		s.psubscribe(client, args[1:])
+
+		return false
+	case client.multi:
+		client.queued = append(client.queued, args)
+		_, _ = client.writer.WriteString(replyQueued)
+	default:
+		_, _ = client.writer.WriteString(s.run(args))
+	}
+
+	return true
+}
+
+func (s *Server) psubscribe(client *client, patterns []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	for _, pattern := range patterns {
-		s.subs[conn] = append(s.subs[conn], pattern)
-		_, _ = writer.WriteString(array(bulk("psubscribe"), bulk(pattern), integer(len(s.subs[conn]))))
+		s.subs[client.conn] = append(s.subs[client.conn], pattern)
+		_, _ = client.writer.WriteString(
+			array(bulk(resp.KindPSubscribe), bulk(pattern), integer(len(s.subs[client.conn]))))
 	}
 
-	_ = writer.Flush()
+	_ = client.writer.Flush()
 }
 
 func (s *Server) exec(cmds [][]string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var out strings.Builder
-
-	fmt.Fprintf(&out, "*%d\r\n", len(cmds))
-
+	replies := make([]string, 0, len(cmds))
 	for _, args := range cmds {
-		out.WriteString(s.runLocked(args))
+		replies = append(replies, s.runLocked(args))
 	}
 
-	return out.String()
+	return array(replies...)
 }
 
 func (s *Server) run(args []string) string {
@@ -355,16 +388,16 @@ func (s *Server) run(args []string) string {
 func (s *Server) runLocked(args []string) string {
 	name := strings.ToUpper(args[0])
 
-	handle, ok := handlers[name]
-	if !ok {
-		return fmt.Sprintf("-ERR unknown command '%s'\r\n", args[0])
+	cmd, known := s.commands[name]
+	if !known {
+		return errReply(fmt.Sprintf("unknown command '%s'", args[0]))
 	}
 
-	if want, fixed := arity[name]; fixed && len(args)-1 != want {
-		return fmt.Sprintf("-ERR wrong number of arguments for '%s' command\r\n", args[0])
+	if given := len(args) - 1; given < cmd.minArgs || given > cmd.maxArgs {
+		return errReply(fmt.Sprintf("wrong number of arguments for '%s' command", strings.ToLower(args[0])))
 	}
 
-	return handle(s, args[1:])
+	return cmd.handle(s, args[1:])
 }
 
 type kind int
@@ -398,7 +431,7 @@ func (s *Server) wrongType(key string, want kind) bool {
 	return got != kindNone && got != want
 }
 
-func (s *Server) set(args []string) string {
+func (s *Server) setCmd(args []string) string {
 	delete(s.lists, args[0])
 	delete(s.zsets, args[0])
 
@@ -407,14 +440,14 @@ func (s *Server) set(args []string) string {
 	return replyOK
 }
 
-func (s *Server) get(args []string) string {
+func (s *Server) getCmd(args []string) string {
 	if s.wrongType(args[0], kindString) {
 		return replyWrongType
 	}
 
 	val, ok := s.strs[args[0]]
 	if !ok {
-		return "$-1\r\n"
+		return replyNil
 	}
 
 	return bulk(val)
@@ -443,7 +476,7 @@ func (s *Server) lrange(args []string) string {
 	stop, errStop := strconv.Atoi(args[2])
 
 	if errStart != nil || errStop != nil {
-		return "-ERR value is not an integer or out of range\r\n"
+		return errReply("value is not an integer or out of range")
 	}
 
 	start, stop = listIndex(start, len(list)), listIndex(stop, len(list))
@@ -452,18 +485,15 @@ func (s *Server) lrange(args []string) string {
 	}
 
 	if start > stop {
-		return "*0\r\n"
+		return array()
 	}
 
-	var out strings.Builder
-
-	fmt.Fprintf(&out, "*%d\r\n", stop-start+1)
-
+	items := make([]string, 0, stop-start+1)
 	for _, item := range list[start : stop+1] {
-		out.WriteString(bulk(item))
+		items = append(items, bulk(item))
 	}
 
-	return out.String()
+	return array(items...)
 }
 
 func listIndex(idx, length int) int {
@@ -487,20 +517,15 @@ func (s *Server) zcount(args []string) string {
 		return replyWrongType
 	}
 
-	low, err := parseBound(args[1])
+	scores, err := parseScores(args[1], args[2])
 	if err != nil {
-		return "-ERR " + err.Error() + "\r\n"
-	}
-
-	high, err := parseBound(args[2])
-	if err != nil {
-		return "-ERR " + err.Error() + "\r\n"
+		return errReply(err.Error())
 	}
 
 	count := 0
 
 	for _, score := range s.zsets[args[0]] {
-		if low.below(score) && high.above(score) {
+		if scores.contain(score) {
 			count++
 		}
 	}
@@ -509,19 +534,15 @@ func (s *Server) zcount(args []string) string {
 }
 
 func (s *Server) configCmd(args []string) string {
-	if len(args) == 0 {
-		return "-ERR wrong number of arguments for 'config' command\r\n"
-	}
-
 	switch sub, params := strings.ToUpper(args[0]), args[1:]; {
-	case sub == "GET" && len(params) == 1:
+	case sub == cmdGet && len(params) == 1:
 		value, ok := s.config[params[0]]
 		if !ok {
 			return array()
 		}
 
 		return array(bulk(params[0]), bulk(value))
-	case sub == "SET" && len(params) == 2:
+	case sub == cmdSet && len(params) == keyValueArgs:
 		if s.refuseSet {
 			return replyNoPerm
 		}
@@ -530,7 +551,7 @@ func (s *Server) configCmd(args []string) string {
 
 		return replyOK
 	default:
-		return replySyntax
+		return errReply(syntaxError)
 	}
 }
 
@@ -540,30 +561,24 @@ type scored struct {
 }
 
 func (s *Server) zrangebyscore(args []string) string {
-	if len(args) < 3 {
-		return "-ERR wrong number of arguments for 'zrangebyscore' command\r\n"
-	}
-
 	if s.wrongType(args[0], kindZSet) {
 		return replyWrongType
 	}
 
-	low, errLow := parseBound(args[1])
-	high, errHigh := parseBound(args[2])
-
-	if err := errors.Join(errLow, errHigh); err != nil {
-		return "-ERR " + err.Error() + "\r\n"
+	scores, err := parseScores(args[1], args[2])
+	if err != nil {
+		return errReply(err.Error())
 	}
 
-	withScores, offset, count, ok := rangeOptions(args[3:])
-	if !ok {
-		return replySyntax
+	opts, valid := parseRangeOptions(args[keyRangeArgs:])
+	if !valid {
+		return errReply(syntaxError)
 	}
 
 	var hits []scored
 
 	for member, score := range s.zsets[args[0]] {
-		if low.below(score) && high.above(score) {
+		if scores.contain(score) {
 			hits = append(hits, scored{member: member, score: score})
 		}
 	}
@@ -572,51 +587,75 @@ func (s *Server) zrangebyscore(args []string) string {
 		return cmp.Or(cmp.Compare(a.score, b.score), strings.Compare(a.member, b.member))
 	})
 
-	hits = hits[min(offset, len(hits)):]
-	if count >= 0 {
-		hits = hits[:min(count, len(hits))]
+	return array(opts.reply(hits)...)
+}
+
+type rangeOptions struct {
+	withScores bool
+	offset     int
+	count      int
+}
+
+func parseRangeOptions(args []string) (rangeOptions, bool) {
+	opts := rangeOptions{withScores: false, offset: 0, count: -1}
+
+	for len(args) > 0 {
+		switch strings.ToUpper(args[0]) {
+		case optWithScores:
+			opts.withScores, args = true, args[1:]
+		case optLimit:
+			if len(args) < limitArgs {
+				return opts, false
+			}
+
+			offset, errOffset := strconv.Atoi(args[1])
+			count, errCount := strconv.Atoi(args[2])
+
+			if errOffset != nil || errCount != nil || offset < 0 {
+				return opts, false
+			}
+
+			opts.offset, opts.count, args = offset, count, args[limitArgs:]
+		default:
+			return opts, false
+		}
 	}
 
-	var items []string
+	return opts, true
+}
+
+func (o rangeOptions) reply(hits []scored) []string {
+	hits = hits[min(o.offset, len(hits)):]
+	if o.count >= 0 {
+		hits = hits[:min(o.count, len(hits))]
+	}
+
+	items := make([]string, 0, len(hits))
 
 	for _, hit := range hits {
 		items = append(items, bulk(hit.member))
-		if withScores {
+		if o.withScores {
 			items = append(items, bulk(strconv.FormatFloat(hit.score, 'g', 17, 64)))
 		}
 	}
 
-	return array(items...)
+	return items
 }
 
-func rangeOptions(opts []string) (withScores bool, offset, count int, ok bool) {
-	count = -1
+type scoreRange struct {
+	low  bound
+	high bound
+}
 
-	for len(opts) > 0 {
-		switch strings.ToUpper(opts[0]) {
-		case optWithScores:
-			withScores, opts = true, opts[1:]
-		case optLimit:
-			if len(opts) < 3 {
-				return false, 0, 0, false
-			}
+func parseScores(low, high string) (scoreRange, error) {
+	lowBound, errLow := parseBound(low)
+	highBound, errHigh := parseBound(high)
 
-			var errOffset, errCount error
+	return scoreRange{low: lowBound, high: highBound}, errors.Join(errLow, errHigh)
+}
 
-			offset, errOffset = strconv.Atoi(opts[1])
-			count, errCount = strconv.Atoi(opts[2])
-
-			if errOffset != nil || errCount != nil || offset < 0 {
-				return false, 0, 0, false
-			}
-
-			opts = opts[3:]
-		default:
-			return false, 0, 0, false
-		}
-	}
-
-	return withScores, offset, count, true
+func (r scoreRange) contain(score float64) bool {
+	return r.low.below(score) && r.high.above(score)
 }
 
 type bound struct {
@@ -659,12 +698,14 @@ func (b bound) above(score float64) bool {
 }
 
 func array(items ...string) string {
-	return "*" + strconv.Itoa(len(items)) + "\r\n" + strings.Join(items, "")
+	return "*" + strconv.Itoa(len(items)) + crlf + strings.Join(items, "")
 }
 
-func integer(n int) string { return ":" + strconv.Itoa(n) + "\r\n" }
+func integer(n int) string { return ":" + strconv.Itoa(n) + crlf }
 
-func bulk(s string) string { return "$" + strconv.Itoa(len(s)) + "\r\n" + s + "\r\n" }
+func bulk(s string) string { return "$" + strconv.Itoa(len(s)) + crlf + s + crlf }
+
+func errReply(message string) string { return "-ERR " + message + crlf }
 
 // readCommand reads one client command: an array of bulk strings.
 func readCommand(reader *bufio.Reader) ([]string, error) {
@@ -678,20 +719,20 @@ func readCommand(reader *bufio.Reader) ([]string, error) {
 	}
 
 	args := make([]string, count)
-	for i := range args {
+	for nth := range args {
 		size, err := readHeader(reader, '$')
 		if err != nil {
 			return nil, err
 		}
 
-		buf := make([]byte, size+len("\r\n"))
+		buf := make([]byte, size+len(crlf))
 
 		_, err = io.ReadFull(reader, buf)
 		if err != nil {
 			return nil, fmt.Errorf("read RESP bulk string: %w", err)
 		}
 
-		args[i] = string(buf[:size])
+		args[nth] = string(buf[:size])
 	}
 
 	return args, nil
@@ -703,7 +744,7 @@ func readHeader(reader *bufio.Reader, typ byte) (int, error) {
 		return 0, fmt.Errorf("read RESP header: %w", err)
 	}
 
-	body, ok := strings.CutPrefix(strings.TrimRight(line, "\r\n"), string(typ))
+	body, ok := strings.CutPrefix(strings.TrimRight(line, crlf), string(typ))
 	if !ok {
 		return 0, fmt.Errorf("%w: want %q header, got %q", errBadRequest, typ, line)
 	}

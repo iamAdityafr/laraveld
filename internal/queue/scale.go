@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -16,8 +17,6 @@ import (
 )
 
 const (
-	// crashWindow is how soon after its start an exit counts as a crash.
-	crashWindow = 15 * time.Second
 	// crashLimit is how many crashes in a row pause a group.
 	crashLimit = 3
 	// crashPause is how long a paused group starts no worker.
@@ -98,6 +97,15 @@ func NewGroup(name string, cfg devconfig.Group, conn Connection) (Group, error) 
 	return group, nil
 }
 
+// Name is the group's name.
+func (g Group) Name() string { return g.name }
+
+// Queues is the group's queues, in priority order.
+func (g Group) Queues() []string { return g.queues }
+
+// Poll is how often the group wants its backlog read.
+func (g Group) Poll() time.Duration { return g.poll }
+
 func (g Group) check() []error {
 	var errs []error
 
@@ -110,14 +118,20 @@ func (g Group) check() []error {
 	return errs
 }
 
-// Name is the group's name.
-func (g Group) Name() string { return g.name }
+// QueuesOf is every queue of groups once, in the order the groups list them.
+func QueuesOf(groups []Group) []string {
+	var queues []string
 
-// Queues is the group's queues, in priority order.
-func (g Group) Queues() []string { return g.queues }
+	for _, group := range groups {
+		for _, name := range group.queues {
+			if !slices.Contains(queues, name) {
+				queues = append(queues, name)
+			}
+		}
+	}
 
-// Poll is how often the group wants its backlog read.
-func (g Group) Poll() time.Duration { return g.poll }
+	return queues
+}
 
 // Totals is a group's backlog summed over its queues.
 type Totals struct {
@@ -139,22 +153,22 @@ func TotalsOf(depths []Depth) Totals {
 	return totals
 }
 
-// Target is how many workers g should have for backlog d while live workers
+// Target is how many workers group should have for backlog while live workers
 // run: one per jobs_per_worker pending jobs, never fewer than the jobs in
 // flight that live workers hold, clamped to [min, max]. Jobs in flight alone
 // never add a worker: a job reserved by a dead worker stays reserved until
 // retry_after, and a new worker could not take it.
-func Target(d Totals, live int, g Group) int {
-	perWorker := int64(g.jobsPerWorker)
-	want := min(d.Pending/perWorker, int64(g.max))
+func Target(backlog Totals, live int, group Group) int {
+	perWorker := int64(group.jobsPerWorker)
+	want := min(backlog.Pending/perWorker, int64(group.max))
 
-	if d.Pending%perWorker != 0 {
+	if backlog.Pending%perWorker != 0 {
 		want++
 	}
 
-	want = max(want, min(d.Reserved, int64(live)))
+	want = max(want, min(backlog.Reserved, int64(live)))
 
-	return min(max(int(want), g.min), g.max)
+	return min(max(int(want), group.min), group.max)
 }
 
 // Process is a started worker; *procgroup.Group is one.
@@ -219,7 +233,7 @@ func NewScaler(group Group, workers Workers, deps Deps) *Scaler {
 		below:       0,
 		crashes:     0,
 		pausedUntil: time.Time{},
-		totals:      Totals{},
+		totals:      Totals{Pending: 0, Reserved: 0, Delayed: 0},
 		measured:    false,
 		reported:    nil,
 		exited:      make(chan struct{}, 1),
@@ -305,20 +319,25 @@ func (s *Scaler) DrainAll() error {
 }
 
 // Shutdown sends SIGTERM to every worker not draining yet, waits up to grace
-// for all of them, then kills what is left.
-func (s *Scaler) Shutdown(grace time.Duration) error {
+// for all of them or until ctx ends, then kills what is left.
+func (s *Scaler) Shutdown(ctx context.Context, grace time.Duration) error {
 	errs := make([]error, len(s.live))
 
-	var wg sync.WaitGroup
+	var stopping sync.WaitGroup
 
-	for i, w := range s.live {
-		signalled := w.draining
-		w.draining = true
+	for index, live := range s.live {
+		if live.draining {
+			stopping.Go(func() { errs[index] = killAfter(ctx, live.proc, grace) })
 
-		wg.Go(func() { errs[i] = stop(w.proc, signalled, grace) })
+			continue
+		}
+
+		live.draining = true
+
+		stopping.Go(func() { errs[index] = stopProcess(ctx, live.proc, grace) })
 	}
 
-	wg.Wait()
+	stopping.Wait()
 	s.reap()
 	s.report()
 
@@ -330,11 +349,18 @@ func (s *Scaler) Shutdown(grace time.Duration) error {
 	return nil
 }
 
-func stop(proc Process, signalled bool, grace time.Duration) error {
-	if !signalled {
-		return proc.Stop(context.Background(), grace)
+func stopProcess(ctx context.Context, proc Process, grace time.Duration) error {
+	err := proc.Stop(ctx, grace)
+	if err != nil {
+		return fmt.Errorf("stop worker pid %d: %w", proc.PID(), err)
 	}
 
+	return nil
+}
+
+// killAfter kills proc, which was asked to exit already, unless it exits
+// within grace or before ctx ends.
+func killAfter(ctx context.Context, proc Process, grace time.Duration) error {
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
 
@@ -342,11 +368,12 @@ func stop(proc Process, signalled bool, grace time.Duration) error {
 	case <-proc.Done():
 		return nil
 	case <-timer.C:
+	case <-ctx.Done():
 	}
 
 	err := proc.Signal(syscall.SIGKILL)
 	if err != nil && !errors.Is(err, syscall.ESRCH) {
-		return err
+		return fmt.Errorf("kill worker pid %d: %w", proc.PID(), err)
 	}
 
 	<-proc.Done()
@@ -390,32 +417,33 @@ func (s *Scaler) notifyExit(proc Process) {
 }
 
 func (s *Scaler) drainNewest() error {
-	for i := len(s.live) - 1; i >= 0; i-- {
-		if !s.live[i].draining {
-			return s.drain(s.live[i])
+	for _, live := range slices.Backward(s.live) {
+		if !live.draining {
+			return s.drain(live)
 		}
 	}
 
 	return nil
 }
 
-func (s *Scaler) drain(w *worker) error {
-	err := w.proc.Signal(syscall.SIGTERM)
+func (s *Scaler) drain(target *worker) error {
+	err := target.proc.Signal(syscall.SIGTERM)
 	if err != nil && !errors.Is(err, syscall.ESRCH) {
 		return fmt.Errorf("drain a worker of queue group %q: %w", s.group.name, err)
 	}
 
-	w.draining = true
+	target.draining = true
 
 	event := s.event(EventWorkerDraining, s.deps.Now())
-	event.PID = w.proc.PID()
+	event.PID = target.proc.PID()
 	s.deps.Emit(event)
 
 	return nil
 }
 
 // reap drops the workers that have exited and counts crashes: exits of
-// workers that were not draining, within crashWindow of their start.
+// workers that were not draining, within supervise.HealthyUptime of their
+// start.
 func (s *Scaler) reap() {
 	now := s.deps.Now()
 	kept := s.live[:0]
@@ -433,22 +461,18 @@ func (s *Scaler) reap() {
 	s.live = kept
 }
 
-func (s *Scaler) exit(w *worker, now time.Time) {
-	uptime := now.Sub(w.started)
+func (s *Scaler) exit(gone *worker, now time.Time) {
+	uptime := now.Sub(gone.started)
 
 	exited := s.event(EventWorkerExited, now)
-	exited.PID = w.proc.PID()
-	exited.Exit = &supervise.Exit{
-		Code:   w.proc.ExitCode(),
-		Uptime: supervise.Millis(uptime),
-		Error:  errorText(w.proc.Err()),
-	}
+	exited.PID = gone.proc.PID()
+	exited.Exit = supervise.ExitOf(gone.proc, uptime)
 	s.deps.Emit(exited)
 
 	switch {
-	case w.draining:
+	case gone.draining:
 		return
-	case uptime >= crashWindow:
+	case uptime >= supervise.HealthyUptime:
 		s.crashes = 0
 
 		return
@@ -505,12 +529,4 @@ func (s *Scaler) report() {
 
 func (s *Scaler) event(kind EventKind, at time.Time) Event {
 	return Event{Status: nil, Exit: nil, At: at, Kind: kind, Group: s.group.name, PID: 0, Delay: 0}
-}
-
-func errorText(err error) string {
-	if err == nil {
-		return ""
-	}
-
-	return err.Error()
 }

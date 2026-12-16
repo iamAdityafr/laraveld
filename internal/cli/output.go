@@ -9,9 +9,10 @@ import (
 	"strings"
 
 	"github.com/stubbedev/laraveld/internal/stack"
+	"github.com/stubbedev/laraveld/version"
 )
 
-const statusPrefix = programName + ": "
+const statusPrefix = version.Name + ": "
 
 type outputMode int
 
@@ -88,23 +89,6 @@ func (o Output) Line(item fmt.Stringer) error {
 	return nil
 }
 
-// observedBy is o with every event also given to observe.
-func (o Output) observedBy(observe func(fmt.Stringer) error) Output {
-	o.observe = observe
-
-	return o
-}
-
-// teeingChildren is o with its children's output also written to w.
-func (o Output) teeingChildren(w io.Writer) Output {
-	o.childStdout = io.MultiWriter(w, o.childStdout)
-	o.childStderr = io.MultiWriter(w, o.childStderr)
-
-	return o
-}
-
-func unobserved(fmt.Stringer) error { return nil }
-
 // ChildStdout is where a long-running command passes its children's stdout
 // through: stdout, or stderr with --json, where stdout carries the events.
 func (o Output) ChildStdout() io.Writer {
@@ -124,9 +108,9 @@ type stackOutput struct {
 }
 
 func (o Output) forStack(names []string) *stackOutput {
-	console := stack.NewConsole(slices.Concat([]string{programName}, names), o.paint)
+	console := stack.NewConsole(slices.Concat([]string{version.Name}, names), o.paint)
 
-	status := console.Lines(o.status, programName)
+	status := console.Lines(o.status, version.Name)
 
 	lifecycle := o
 	lifecycle.stdout = console.Whole(o.stdout)
@@ -229,6 +213,7 @@ func (r *errorRenderer) labelled(indent, label, sgr, text string) {
 			r.out.WriteString(indent + r.paint(sgr, label) + " ")
 		case line != "":
 			r.out.WriteString(pad)
+		default:
 		}
 
 		r.out.WriteString(line)
@@ -253,3 +238,20 @@ func (r *errorRenderer) alternatives(alternatives []string) {
 		r.out.WriteString(itemIndent + alternativeShift + r.paint(sgrAlternative, alternative) + "\n")
 	}
 }
+
+// observedBy is o with every event also given to observe.
+func (o Output) observedBy(observe func(fmt.Stringer) error) Output {
+	o.observe = observe
+
+	return o
+}
+
+// teeingChildren is o with its children's output also written to w.
+func (o Output) teeingChildren(w io.Writer) Output {
+	o.childStdout = io.MultiWriter(w, o.childStdout)
+	o.childStderr = io.MultiWriter(w, o.childStderr)
+
+	return o
+}
+
+func unobserved(fmt.Stringer) error { return nil }

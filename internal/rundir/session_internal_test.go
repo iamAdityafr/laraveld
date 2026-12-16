@@ -1,6 +1,6 @@
 //go:build unix
 
-package runtime
+package rundir
 
 import (
 	"context"
@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stubbedev/laraveld/internal/testfs"
 )
 
 const (
@@ -29,7 +31,7 @@ const (
 func testState(pid int, names ...string) State {
 	parts := make([]Part, len(names))
 	for i, name := range names {
-		parts[i] = Part{Name: name, State: PhaseStarting}
+		parts[i] = Starting(name)
 	}
 
 	return State{Root: "/src/shop", PID: pid, Command: "up", StartedAt: time.Unix(1_800_000_000, 0).UTC(), Parts: parts}
@@ -49,49 +51,26 @@ func openSession(t *testing.T, dir string, state State) *Session {
 func TestEveryStateFileReadIsComplete(t *testing.T) {
 	t.Parallel()
 
-	dir := shortTempDir(t)
+	dir := filepath.Join(testfs.ShortTempDir(t), "app")
 	session := openSession(t, dir, testState(os.Getpid(), testServe, testQueue))
 
-	var (
-		wg   sync.WaitGroup
-		done = make(chan struct{})
-	)
+	var reader sync.WaitGroup
 
-	wg.Go(func() {
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
+	done := make(chan struct{})
 
-			raw, err := os.ReadFile(statePath(dir, os.Getpid()))
-			if err != nil {
-				t.Errorf("read: %v", err)
+	reader.Go(func() { readWholeStates(t, statePath(dir, os.Getpid()), done) })
 
-				return
-			}
+	for update := range testUpdates {
+		counts := QueueCounts{Workers: 0, Draining: 0, Pending: int64(update), Reserved: 0, Delayed: 0}
 
-			var state State
-
-			err = json.Unmarshal(raw, &state)
-			if err != nil || len(state.Parts) != 2 {
-				t.Errorf("read %q: %v, want a whole state", raw, err)
-
-				return
-			}
-		}
-	})
-
-	for i := range testUpdates {
-		err := session.State().Update(testQueue, func(p Part) Part { return p.Measure(QueueCounts{Pending: int64(i)}) })
+		err := session.State().Update(testQueue, func(p Part) Part { return p.Measure(counts) })
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	close(done)
-	wg.Wait()
+	reader.Wait()
 
 	part, _ := session.State().State().Find(testQueue)
 	if part.State != PhaseRunning || part.Pending != testUpdates-1 {
@@ -103,15 +82,44 @@ func TestEveryStateFileReadIsComplete(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+	_, err = os.Stat(dir)
+	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("runtime directory after a clean close: %v, want it removed", err)
+	}
+}
+
+func readWholeStates(t *testing.T, path string, done <-chan struct{}) {
+	t.Helper()
+
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+
+		raw, err := os.ReadFile(path) //nolint:gosec // G304: the test's own state file
+		if err != nil {
+			t.Errorf("read: %v", err)
+
+			return
+		}
+
+		var state State
+
+		err = json.Unmarshal(raw, &state)
+		if err != nil || len(state.Parts) != 2 {
+			t.Errorf("read %q: %v, want a whole state", raw, err)
+
+			return
+		}
 	}
 }
 
 func TestWhatADeadCommandLeftIsNotRunningAndRemoved(t *testing.T) {
 	t.Parallel()
 
-	dir := shortTempDir(t)
+	dir := filepath.Join(testfs.ShortTempDir(t), "app")
 	session := openSession(t, dir, testState(pidOfNoProcess, testServe))
 
 	for _, file := range session.locks.files {
@@ -121,12 +129,13 @@ func TestWhatADeadCommandLeftIsNotRunningAndRemoved(t *testing.T) {
 		}
 	}
 
-	states, err := Commands(dir)
+	states, err := commands(dir)
 	if err != nil || len(states) != 0 {
 		t.Fatalf("commands after the owner died: %v, %v; want none", states, err)
 	}
 
-	if _, err := os.Stat(statePath(dir, session.State().State().PID)); !errors.Is(err, os.ErrNotExist) {
+	_, err = os.Stat(statePath(dir, session.State().State().PID))
+	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("state file of the dead command: %v, want it removed", err)
 	}
 
@@ -141,10 +150,10 @@ func TestWhatADeadCommandLeftIsNotRunningAndRemoved(t *testing.T) {
 func TestALiveCommandWithADeadPIDButHeldLocksIsRunning(t *testing.T) {
 	t.Parallel()
 
-	dir := shortTempDir(t)
+	dir := filepath.Join(testfs.ShortTempDir(t), "app")
 	session := openSession(t, dir, testState(pidOfNoProcess, testServe))
 
-	states, err := Commands(dir)
+	states, err := commands(dir)
 	if err != nil || len(states) != 1 {
 		t.Fatalf("commands: %v, %v; want the one holding its locks", states, err)
 	}
@@ -158,7 +167,7 @@ func TestALiveCommandWithADeadPIDButHeldLocksIsRunning(t *testing.T) {
 func TestRestartRoutesNamesToTheirCommands(t *testing.T) {
 	t.Parallel()
 
-	dir := shortTempDir(t)
+	dir := filepath.Join(testfs.ShortTempDir(t), "app")
 	asked := make(chan Request, 2)
 
 	serveSession := openSession(t, dir, testState(os.Getpid(), testServe))
@@ -169,7 +178,8 @@ func TestRestartRoutesNamesToTheirCommands(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		if err := serveSession.Close(); err != nil {
+		err := serveSession.Close()
+		if err != nil {
 			t.Error(err)
 		}
 	})
@@ -200,21 +210,22 @@ func TestRestartRoutesNamesToTheirCommands(t *testing.T) {
 func TestAFailedRequestCarriesItsCode(t *testing.T) {
 	t.Parallel()
 
-	dir := shortTempDir(t)
+	dir := filepath.Join(testfs.ShortTempDir(t), "app")
 	session := openSession(t, dir, testState(os.Getpid(), testServe))
 	session.Serve(t.Context(), func(context.Context, Request) Response {
 		return Failed(fmt.Errorf("restart x: %w", ErrUnknownPart))
 	})
 
 	t.Cleanup(func() {
-		if err := session.Close(); err != nil {
+		err := session.Close()
+		if err != nil {
 			t.Error(err)
 		}
 	})
 
-	_, err := Call(t.Context(), socketPath(dir, os.Getpid()), Request{Op: OpRestart, Names: []string{"x"}})
+	_, err := call(t.Context(), socketPath(dir, os.Getpid()), Request{Op: OpRestart, Names: []string{"x"}})
 
-	var failure *Failure
+	var failure *RequestError
 	if !errors.As(err, &failure) || failure.Code != CodeNotFound || !errors.Is(err, ErrUnknownPart) {
 		t.Fatalf("call: %v, want a not_found failure", err)
 	}
@@ -223,23 +234,24 @@ func TestAFailedRequestCarriesItsCode(t *testing.T) {
 func TestTheRingLogKeepsTheNewestLinesWithinItsSize(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
 	const limit = 1000
+
+	dir := t.TempDir()
 
 	log, err := openLog(dir, testQueue, limit)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	for i := range 1000 {
-		_, err = log.Write([]byte("line " + strconv.Itoa(i) + "\n"))
+	for line := range 1000 {
+		_, err = log.Write([]byte("line " + strconv.Itoa(line) + "\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
 
 		size := fileSize(t, logPath(dir, testQueue)) + fileSize(t, logPath(dir, testQueue)+rotatedSuffix)
 		if size > 2*limit {
-			t.Fatalf("log of %d bytes after line %d, want at most %d", size, i, 2*limit)
+			t.Fatalf("log of %d bytes after line %d, want at most %d", size, line, 2*limit)
 		}
 	}
 
@@ -285,7 +297,11 @@ func TestFollowSeesLinesAcrossARotation(t *testing.T) {
 	got := make(chan string, len(want))
 
 	go func() {
-		_ = tail.Follow(ctx, time.Millisecond, func(line string) error { got <- line; return nil })
+		_ = tail.Follow(ctx, time.Millisecond, func(line string) error {
+			got <- line
+
+			return nil
+		})
 	}()
 
 	for _, line := range want {
@@ -327,21 +343,4 @@ func fileSize(t *testing.T, path string) int64 {
 	}
 
 	return info.Size()
-}
-
-func shortTempDir(t *testing.T) string {
-	t.Helper()
-
-	dir, err := os.MkdirTemp("", "ld")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(func() {
-		if err := os.RemoveAll(dir); err != nil {
-			t.Error(err)
-		}
-	})
-
-	return filepath.Join(dir, "app")
 }

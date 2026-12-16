@@ -18,7 +18,7 @@ import (
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/laravel/dbconn"
-	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/rundir"
 )
 
 // doctor.go runs cheap, local "why isn't this working" checks: missing
@@ -48,10 +48,19 @@ func doctor(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) 
 		return toolResult{}, err
 	}
 
+	cfg, files, cfgErr := devconfig.Load(proj.Root(), "")
+
+	backlog := probeBacklog(proj, cfg.Queue)
+	if cfgErr != nil {
+		backlog = func(context.Context) (queueBacklog, error) {
+			return queueBacklog{}, fmt.Errorf("load the queue config: %w", cfgErr)
+		}
+	}
+
 	checks := doctorEnvChecks(proj)
-	checks = append(checks, configFileCheck(proj))
+	checks = append(checks, configFileCheck(files, cfgErr))
 	checks = append(checks, doctorCacheChecks(proj)...)
-	checks = append(checks, doctorSlowChecks(ctx, proj, args)...)
+	checks = append(checks, doctorSlowChecks(ctx, proj, backlog, args)...)
 
 	return jsonResult(ctx, struct {
 		Root   string        `json:"root"`
@@ -64,7 +73,7 @@ func doctor(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) 
 func doctorEnvChecks(proj *laravel.Project) []doctorCheck {
 	var checks []doctorCheck
 
-	_, err := os.Stat(proj.Path(".env"))
+	_, err := os.Stat(proj.Path(laravel.DotEnv))
 	if err != nil {
 		checks = append(checks, doctorCheck{
 			doctorCheckEnvFile, statusError, ".env missing — copy .env.example, then `php artisan key:generate`",
@@ -89,12 +98,12 @@ func doctorEnvChecks(proj *laravel.Project) []doctorCheck {
 // classic "pulled a branch that added a config var" trap. No check when there
 // is no .env.example to compare against.
 func envKeysCheck(proj *laravel.Project) []doctorCheck {
-	example := proj.EnvFile(".env.example")
+	example := proj.EnvFile(laravel.EnvExample)
 	if len(example) == 0 {
 		return nil
 	}
 
-	env := proj.EnvFile(".env")
+	env := proj.EnvFile(laravel.DotEnv)
 
 	var missing []string
 
@@ -117,14 +126,17 @@ func envKeysCheck(proj *laravel.Project) []doctorCheck {
 
 // configFileCheck validates laraveld.json and laraveld.local.json, the files
 // every laraveld command reads.
-func configFileCheck(proj *laravel.Project) doctorCheck {
-	_, files, err := devconfig.Load(proj.Root(), "")
+func configFileCheck(files []string, err error) doctorCheck {
 	if err != nil {
 		return doctorCheck{doctorCheckConfigFile, statusError, err.Error()}
 	}
 
 	if len(files) == 0 {
-		return doctorCheck{doctorCheckConfigFile, statusOK, "no " + devconfig.FileName + "; detection and defaults apply"}
+		return doctorCheck{
+			doctorCheckConfigFile,
+			statusOK,
+			"no " + devconfig.FileName + "; detection and defaults apply",
+		}
 	}
 
 	return doctorCheck{doctorCheckConfigFile, statusOK, "valid: " + strings.Join(files, ", ")}
@@ -149,7 +161,12 @@ func doctorCacheChecks(proj *laravel.Project) []doctorCheck {
 
 // doctorSlowChecks runs the checks that wait on the network or boot PHP
 // concurrently; each writes only its own slot, keeping the report order.
-func doctorSlowChecks(ctx context.Context, proj *laravel.Project, args map[string]any) []doctorCheck {
+func doctorSlowChecks(
+	ctx context.Context,
+	proj *laravel.Project,
+	backlog backlogReader,
+	args map[string]any,
+) []doctorCheck {
 	runAudit := !has(args, "audit") || argBool(args, "audit")
 
 	var (
@@ -168,37 +185,33 @@ func doctorSlowChecks(ctx context.Context, proj *laravel.Project, args map[strin
 
 		slow[2] = auditCheck(ctx, proj)
 	})
-	group.Go(func() { slow[3] = doctorWorkersCheck(ctx, proj) })
+	group.Go(func() { slow[3] = doctorWorkersCheck(ctx, proj, backlog) })
 	group.Wait()
 
 	return slow[:]
 }
 
-func doctorWorkersCheck(ctx context.Context, proj *laravel.Project) doctorCheck {
+func doctorWorkersCheck(ctx context.Context, proj *laravel.Project, backlog backlogReader) doctorCheck {
 	dir, err := runtimeDirOf(ctx, proj)
 	if err != nil {
 		return doctorCheck{doctorCheckWorkers, statusError, err.Error()}
 	}
 
-	status, err := runtime.ReadStatus(dir, proj.Root())
+	status, err := rundir.ReadStatus(dir, proj.Root())
 	if err != nil {
 		return doctorCheck{doctorCheckWorkers, statusError, err.Error()}
 	}
 
-	return queueWorkersCheck(ctx, status, probeBacklog(proj))
+	return queueWorkersCheck(ctx, status, backlog)
 }
 
 func databaseCheck(ctx context.Context, proj *laravel.Project) doctorCheck {
-	dbConn, err := dbconn.Open(ctx, proj, "")
+	dbConn, err := dbconn.OpenPinged(ctx, proj, "")
 	if err != nil {
-		return doctorCheck{keyDatabase, statusError, "could not open connection: " + err.Error()}
+		return doctorCheck{keyDatabase, statusError, err.Error()}
 	}
-	defer func() { _ = dbConn.Close() }()
 
-	err = dbConn.PingContext(ctx)
-	if err != nil {
-		return doctorCheck{keyDatabase, statusError, "ping failed: " + err.Error()}
-	}
+	_ = dbConn.Close()
 
 	return doctorCheck{keyDatabase, statusOK, ""}
 }
@@ -264,7 +277,7 @@ func auditCheck(ctx context.Context, proj *laravel.Project) doctorCheck {
 		return doctorCheck{doctorCheckAudit, statusSkip, "composer not on PATH"}
 	}
 
-	_, err = os.Stat(proj.Path("composer.lock"))
+	_, err = os.Stat(proj.Path(laravel.ComposerLockFile))
 	if err != nil {
 		return doctorCheck{doctorCheckAudit, statusSkip, "no composer.lock"}
 	}

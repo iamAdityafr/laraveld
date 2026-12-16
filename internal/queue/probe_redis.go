@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/stubbedev/laraveld/internal/laravel"
@@ -27,12 +26,19 @@ const (
 	// redisCmdsPerQueue is how many commands redisCommands sends for each
 	// queue.
 	redisCmdsPerQueue = redisCounts + 1
+	// redisTransactionCmds is MULTI and EXEC around the per-queue commands.
+	redisTransactionCmds = 2
+
+	cmdMulti         = "MULTI"
+	cmdExec          = "EXEC"
+	cmdLLen          = "LLEN"
+	cmdZCount        = "ZCOUNT"
+	cmdZRangeByScore = "ZRANGEBYSCORE"
+	argLimit         = "LIMIT"
+	argWithScores    = "WITHSCORES"
 )
 
-var (
-	errRedisReply = errors.New("unexpected redis reply")
-	globEscaper   = strings.NewReplacer(`\`, `\\`, "*", `\*`, "?", `\?`, "[", `\[`, "]", `\]`)
-)
+var errRedisReply = errors.New("unexpected redis reply")
 
 // redisProbe counts Laravel's three per-queue structures: the ready list
 // queues:<q>, the delayed sorted set queues:<q>:delayed scored by the time a
@@ -50,11 +56,9 @@ type RedisKeys struct {
 	prefix string
 }
 
-// NewRedisKeys returns the key names under the project's
-// database.redis.options.prefix, which Laravel's redis client puts in front
-// of every key.
+// NewRedisKeys returns the key names under the project's dbconn.RedisPrefix.
 func NewRedisKeys(p *laravel.Project) RedisKeys {
-	return RedisKeys{prefix: p.ConfigString("database.redis.options.prefix", "")}
+	return RedisKeys{prefix: dbconn.RedisPrefix(p)}
 }
 
 // List is the full key of queue's ready list; the delayed and reserved sets
@@ -72,20 +76,21 @@ func (k RedisKeys) Delayed(queue string) string {
 // ListPattern is a glob that matches every queue key: the ready lists and the
 // sets that share their stem.
 func (k RedisKeys) ListPattern() string {
-	return globEscaper.Replace(k.List("")) + "*"
+	return resp.GlobEscape(k.List("")) + "*"
 }
 
-func redisTarget(p *laravel.Project, conn Connection) resp.Target {
-	return dbconn.RedisTarget(p, cmp.Or(laravel.ScalarString(conn.config[keyConnection]), defaultRedisConnection))
+// RedisTarget is the redis server a redis queue's lists live on.
+func (c Connection) RedisTarget(p *laravel.Project) resp.Target {
+	return dbconn.RedisTarget(p, cmp.Or(laravel.ScalarString(c.config[keyConnection]), defaultRedisConnection))
 }
 
-func openRedisProbe(_ context.Context, p *laravel.Project, conn Connection) (Probe, error) {
+func openRedisProbe(p *laravel.Project, conn Connection) *redisProbe {
 	return &redisProbe{
-		target: redisTarget(p, conn),
+		target: conn.RedisTarget(p),
 		keys:   NewRedisKeys(p),
 		cut:    conn.cut,
 		conn:   nil,
-	}, nil
+	}
 }
 
 // Depths sends every queue's counts in one MULTI/EXEC transaction, pipelined
@@ -112,7 +117,11 @@ func (r *redisProbe) Close() error {
 	err := r.conn.Close()
 	r.conn = nil
 
-	return err
+	if err != nil {
+		return fmt.Errorf("close the redis queue connection (%s): %w", r.target.Addr, err)
+	}
+
+	return nil
 }
 
 // do runs cmds on the open connection, dialing when there is none. A broken
@@ -161,24 +170,34 @@ func redisCommands(keys RedisKeys, queues []string, cut cutoffs, now time.Time) 
 	nowScore := strconv.FormatInt(now.Unix(), 10)
 	liveScore := strconv.FormatInt(cut.liveAfter(now)+int64(cut.retryAfter/time.Second), 10)
 
-	cmds := make([][]string, 0, len(queues)*redisCmdsPerQueue+2)
-	cmds = append(cmds, []string{"MULTI"})
+	cmds := make([][]string, 0, len(queues)*redisCmdsPerQueue+redisTransactionCmds)
+	cmds = append(cmds, []string{cmdMulti})
 
 	for _, queue := range queues {
 		list, delayed := keys.List(queue), keys.Delayed(queue)
 		reserved := list + redisReservedSuffix
 
-		cmds = append(cmds,
-			[]string{"LLEN", list},
-			[]string{"ZCOUNT", delayed, redisNegInf, nowScore},
-			[]string{"ZCOUNT", delayed, redisExclusive + nowScore, redisPosInf},
-			[]string{"ZCOUNT", reserved, redisNegInf, nowScore},
-			[]string{"ZCOUNT", reserved, redisExclusive + liveScore, redisPosInf},
-			[]string{"ZRANGEBYSCORE", delayed, redisExclusive + nowScore, redisPosInf, "LIMIT", "0", "1", "WITHSCORES"},
+		cmds = append(
+			cmds,
+			[]string{cmdLLen, list},
+			[]string{cmdZCount, delayed, redisNegInf, nowScore},
+			[]string{cmdZCount, delayed, redisExclusive + nowScore, redisPosInf},
+			[]string{cmdZCount, reserved, redisNegInf, nowScore},
+			[]string{cmdZCount, reserved, redisExclusive + liveScore, redisPosInf},
+			[]string{
+				cmdZRangeByScore,
+				delayed,
+				redisExclusive + nowScore,
+				redisPosInf,
+				argLimit,
+				"0",
+				"1",
+				argWithScores,
+			},
 		)
 	}
 
-	return append(cmds, []string{"EXEC"})
+	return append(cmds, []string{cmdExec})
 }
 
 // redisDepths reads the replies to redisCommands.
@@ -195,28 +214,28 @@ func redisDepths(queues []string, replies []resp.Reply) ([]Depth, error) {
 	}
 
 	out := make([]Depth, len(queues))
-	for i, queue := range queues {
-		depth, err := redisDepth(queue, results[i*redisCmdsPerQueue:(i+1)*redisCmdsPerQueue])
+	for index, queue := range queues {
+		depth, err := redisDepth(queue, results[index*redisCmdsPerQueue:(index+1)*redisCmdsPerQueue])
 		if err != nil {
 			return nil, err
 		}
 
-		out[i] = depth
+		out[index] = depth
 	}
 
 	return out, nil
 }
 
 func redisDepth(queue string, results []any) (Depth, error) {
-	var n [redisCounts]int64
+	var counts [redisCounts]int64
 
-	for i := range n {
-		num, isInt := results[i].(int64)
+	for index := range counts {
+		num, isInt := results[index].(int64)
 		if !isInt {
-			return Depth{}, fmt.Errorf("%w %v, want an integer", errRedisReply, results[i])
+			return Depth{}, fmt.Errorf("%w %v, want an integer", errRedisReply, results[index])
 		}
 
-		n[i] = num
+		counts[index] = num
 	}
 
 	nextDue, err := redisNextDue(results[redisCounts])
@@ -224,7 +243,15 @@ func redisDepth(queue string, results []any) (Depth, error) {
 		return Depth{}, err
 	}
 
-	return Depth{Queue: queue, Pending: n[0] + n[1] + n[3], Reserved: n[4], Delayed: n[2], NextDue: nextDue}, nil
+	ready, due, notDue, expired, inFlight := counts[0], counts[1], counts[2], counts[3], counts[4]
+
+	return Depth{
+		Queue:    queue,
+		Pending:  ready + due + expired,
+		Reserved: inFlight,
+		Delayed:  notDue,
+		NextDue:  nextDue,
+	}, nil
 }
 
 func redisNextDue(result any) (time.Time, error) {

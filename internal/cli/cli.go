@@ -42,6 +42,7 @@ type host struct {
 func Main(args []string, stdin io.ReadCloser, stdout, stderr io.Writer) int {
 	signals := make(chan os.Signal, signalBuffer)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+
 	defer signal.Stop(signals)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -97,7 +98,7 @@ func escalate(signals <-chan os.Signal, done <-chan struct{}, steps ...func()) {
 func run(ctx context.Context, args []string, process host) int {
 	env := newEnv(process)
 
-	root := newRootCmd(env)
+	root := newRootCmd(env) //nolint:contextcheck // commands take ctx from ExecuteContext below via cmd.Context()
 	root.SetArgs(args)
 	root.SetIn(process.stdin)
 	root.SetOut(process.stdout)
@@ -145,7 +146,7 @@ func (s *groupSet) start(spec procgroup.Spec) (*procgroup.Group, error) {
 
 	group, err := procgroup.Start(spec)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("run a child process: %w", err)
 	}
 
 	s.live[group] = struct{}{}

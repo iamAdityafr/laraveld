@@ -10,15 +10,18 @@ import (
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
+	"github.com/stubbedev/laraveld/version"
 )
 
 const (
 	noColorEnv = "NO_COLOR"
 	envFlag    = "env"
+	jsonFlag   = "json"
+	plainFlag  = "plain"
 )
 
 var (
-	errJSONAndPlain = errors.New("--json and --plain cannot be combined")
+	errJSONAndPlain = errors.New("--" + jsonFlag + " and --" + plainFlag + " cannot be combined")
 	errNotDirectory = errors.New("not a directory")
 )
 
@@ -38,29 +41,6 @@ func newEnv(process host) *Env {
 	return &Env{process: process, dir: "", envName: "", json: false, plain: false, quiet: false}
 }
 
-func (e *Env) registerFlags(flags *pflag.FlagSet) {
-	flags.StringVarP(&e.dir, "dir", "C", e.dir,
-		"the Laravel app to act on; default: the nearest ancestor with an artisan file")
-	flags.StringVar(&e.envName, envFlag, e.envName,
-		"overlay .env.<name> (and phpunit.xml for testing) on the app's .env")
-	flags.BoolVar(&e.json, "json", e.json, "machine-readable JSON output")
-	flags.BoolVar(&e.plain, "plain", e.plain, "plain text without colour; the default when stdout is not a terminal")
-	flags.BoolVarP(&e.quiet, "quiet", "q", e.quiet, "no status lines on stderr")
-}
-
-func (e *Env) validate() error {
-	if e.json && e.plain {
-		return &UsageError{Advice: Advice{}, Err: errJSONAndPlain}
-	}
-
-	err := devconfig.CheckEnvName(e.envName)
-	if err != nil {
-		return &UsageError{Advice: Advice{}, Err: fmt.Errorf("--%s: %w", envFlag, err)}
-	}
-
-	return nil
-}
-
 // EnvName is the environment --env selects; empty is the app's own .env.
 func (e *Env) EnvName() string { return e.envName }
 
@@ -71,7 +51,7 @@ func (e *Env) Root() (string, error) {
 
 	info, err := os.Stat(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", &NotFoundError{Advice: Advice{}, Err: fmt.Errorf("-C: %w", err)}
+		return "", notFound(fmt.Errorf("-C: %w", err))
 	}
 
 	if err != nil {
@@ -79,17 +59,15 @@ func (e *Env) Root() (string, error) {
 	}
 
 	if !info.IsDir() {
-		return "", &UsageError{Advice: Advice{}, Err: fmt.Errorf("-C %s: %w", dir, errNotDirectory)}
+		return "", invalid(fmt.Errorf("-C %s: %w", dir, errNotDirectory))
 	}
 
 	root, err := laravel.FindRoot(dir)
 	if errors.Is(err, laravel.ErrNoRoot) {
 		return "", &NotFoundError{
-			Advice: Advice{
-				Alternatives: nil,
-				Hints:        []string{"run " + programName + " inside a Laravel app, or name one with -C <dir>"},
-			},
-			Err: err,
+			Alternatives: nil,
+			Hints:        []string{"run " + version.Name + " inside a Laravel app, or name one with -C <dir>"},
+			Err:          err,
 		}
 	}
 
@@ -110,46 +88,10 @@ type loadedApp struct {
 	env     func(string) string
 }
 
-func (e *Env) loadApp() (loadedApp, error) {
-	root, err := e.Root()
-	if err != nil {
-		return loadedApp{}, err
-	}
-
-	cfg, files, err := devconfig.Load(root, e.envName)
-	if err != nil {
-		return loadedApp{}, fmt.Errorf("load %s: %w", devconfig.FileName, err)
-	}
-
-	php, err := phpCommand(e.process.getenv, cfg.PHP)
-	if err != nil {
-		return loadedApp{}, err
-	}
-
-	project := laravel.New(root, laravel.Options{EnvName: e.envName, PHPBin: "", Cache: nil})
-
-	return loadedApp{
-		root:    root,
-		cfg:     cfg,
-		files:   files,
-		php:     php,
-		project: project,
-		include: withEnvOverlay(cfg.Watch.Include, e.envName),
-		env:     appEnv(e.process.getenv, project),
-	}, nil
-}
-
 // Output is where the command writes, as the global flags and the process's
 // terminals ask.
 func (e *Env) Output() Output {
-	mode := modePlain
-
-	switch {
-	case e.json:
-		mode = modeJSON
-	case !e.plain && e.process.stdoutTerminal:
-		mode = modeStyled
-	}
+	mode := e.outputMode()
 
 	paint := uncolored
 	if mode == modeStyled && e.process.stderrTerminal && e.process.getenv(noColorEnv) == "" {
@@ -177,4 +119,81 @@ func (e *Env) Output() Output {
 
 func (a loadedApp) watching() watchSet {
 	return watchSet{include: a.include, exclude: a.cfg.Watch.Exclude}
+}
+
+func (e *Env) registerFlags(flags *pflag.FlagSet) {
+	flags.StringVarP(&e.dir, "dir", "C", e.dir,
+		"the Laravel app to act on; default: the nearest ancestor with an artisan file")
+	flags.StringVar(&e.envName, envFlag, e.envName,
+		"overlay .env.<name> (and phpunit.xml for testing) on the app's .env")
+	flags.BoolVar(&e.json, jsonFlag, e.json, "machine-readable JSON output")
+	flags.BoolVar(&e.plain, plainFlag, e.plain, "plain text without colour; the default when stdout is not a terminal")
+	flags.BoolVarP(&e.quiet, "quiet", "q", e.quiet, "no status lines on stderr")
+}
+
+func (e *Env) validate() error {
+	if e.json && e.plain {
+		return invalid(errJSONAndPlain)
+	}
+
+	err := devconfig.CheckEnvName(e.envName)
+	if err != nil {
+		return invalid(fmt.Errorf("--%s: %w", envFlag, err))
+	}
+
+	return nil
+}
+
+func (e *Env) loadApp() (loadedApp, error) {
+	root, err := e.Root()
+	if err != nil {
+		return loadedApp{}, err
+	}
+
+	cfg, files, err := devconfig.Load(root, e.envName)
+	if err != nil {
+		return loadedApp{}, fmt.Errorf("load %s: %w", devconfig.FileName, err)
+	}
+
+	php, err := devconfig.PHPCommand(e.process.getenv, cfg.PHP)
+	if err != nil {
+		return loadedApp{}, fmt.Errorf("choose the PHP command: %w", err)
+	}
+
+	project := laravel.New(root, laravel.Options{EnvName: e.envName, PHP: php, Cache: nil})
+
+	return loadedApp{
+		root:    root,
+		cfg:     cfg,
+		files:   files,
+		php:     php,
+		project: project,
+		include: withEnvOverlay(cfg.Watch.Include, e.envName),
+		env:     appEnv(e.process.getenv, project),
+	}, nil
+}
+
+func (e *Env) appRuntime() (appRuntime, error) {
+	root, err := e.Root()
+	if err != nil {
+		return appRuntime{}, err
+	}
+
+	dir, err := runtimeDir(e, root)
+	if err != nil {
+		return appRuntime{}, err
+	}
+
+	return appRuntime{root: root, dir: dir}, nil
+}
+
+func (e *Env) outputMode() outputMode {
+	switch {
+	case e.json:
+		return modeJSON
+	case !e.plain && e.process.stdoutTerminal:
+		return modeStyled
+	default:
+		return modePlain
+	}
 }

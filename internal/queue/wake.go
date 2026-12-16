@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/stubbedev/laraveld/internal/clock"
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/resp"
 )
@@ -19,8 +20,6 @@ const (
 	// while the subscription was down.
 	WakeIdlePoll          = 30 * time.Second
 	wakeCoalesce          = 200 * time.Millisecond
-	wakeFirstBackoff      = time.Second
-	wakeMaxBackoff        = 30 * time.Second
 	notifyKeyspaceEvents  = "notify-keyspace-events"
 	keyspaceFlag          = "K"
 	classFlags            = "lz"
@@ -30,6 +29,8 @@ const (
 	configSet             = "SET"
 	configPairLen         = 2
 	keyspaceChannelFormat = "__keyspace@%d__:"
+	// channelsPerQueue are a queue's list and its delayed set.
+	channelsPerQueue = 2
 )
 
 var (
@@ -40,22 +41,10 @@ var (
 	errListened        = errors.New("redis subscription lost")
 )
 
-var pushEvents = []string{"rpush", "lpush", "zadd"}
-
-// Timer starts a timer that fires once after d; the returned func stops it.
-type Timer func(d time.Duration) (<-chan time.Time, func() bool)
-
-// SystemTimer is Timer on the wall clock.
-func SystemTimer(d time.Duration) (<-chan time.Time, func() bool) {
-	t := time.NewTimer(d)
-
-	return t.C, t.Stop
-}
-
 // WakeDeps are a Wake's effects.
 type WakeDeps struct {
-	// Timer times the coalescing window and the reconnect backoff.
-	Timer Timer
+	// Clock times the coalescing window and the reconnect backoff.
+	Clock clock.Clock
 	// Lost is told why the subscription was lost or could not be made,
 	// before each wait to subscribe again.
 	Lost func(error)
@@ -84,13 +73,13 @@ func NewWake(p *laravel.Project, conn Connection, queues []string, deps WakeDeps
 }
 
 func openRedisWake(p *laravel.Project, conn Connection, queues []string, deps WakeDeps) *Wake {
-	return newWake(redisTarget(p, conn), NewRedisKeys(p), queues, deps)
+	return wakeOn(conn.RedisTarget(p), NewRedisKeys(p), queues, deps)
 }
 
-func newWake(target resp.Target, keys RedisKeys, queues []string, deps WakeDeps) *Wake {
+func wakeOn(target resp.Target, keys RedisKeys, queues []string, deps WakeDeps) *Wake {
 	channel := fmt.Sprintf(keyspaceChannelFormat, target.DB)
 	unique := make([]string, 0, len(queues))
-	byChannel := make(map[string]int, 2*len(queues))
+	byChannel := make(map[string]int, channelsPerQueue*len(queues))
 
 	for _, queue := range queues {
 		if slices.Contains(unique, queue) {
@@ -121,11 +110,12 @@ func (w *Wake) Wakes() <-chan []string { return w.wakes }
 
 // Run turns keyspace notifications on where the server allows it, subscribes,
 // and delivers wakes until ctx ends; then it returns nil. A lost subscription
-// is made again after a backoff from one second, doubling to thirty. When the
-// server refuses to turn the notifications on, Run returns an error wrapping
-// ErrWakeUnavailable whose message names the setting to enable.
+// is made again after clock.Backoff, counted afresh once a subscription was
+// made. When the server refuses to turn the notifications on, Run returns an
+// error wrapping ErrWakeUnavailable whose message names the setting to
+// enable.
 func (w *Wake) Run(ctx context.Context) error {
-	backoff := wakeFirstBackoff
+	failures := 0
 
 	for {
 		err := w.subscribe(ctx)
@@ -133,17 +123,21 @@ func (w *Wake) Run(ctx context.Context) error {
 			return err
 		}
 
-		if ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
 			return nil
+		default:
 		}
 
 		if errors.Is(err, errListened) {
-			backoff = wakeFirstBackoff
+			failures = 0
 		}
+
+		failures++
 
 		w.deps.Lost(err)
 
-		fired, stop := w.deps.Timer(backoff)
+		fired, stop := w.deps.Clock.Timer(clock.Backoff(failures))
 
 		select {
 		case <-ctx.Done():
@@ -152,8 +146,6 @@ func (w *Wake) Run(ctx context.Context) error {
 			return nil
 		case <-fired:
 		}
-
-		backoff = min(2*backoff, wakeMaxBackoff)
 	}
 }
 
@@ -165,7 +157,7 @@ func (w *Wake) subscribe(ctx context.Context) error {
 
 	sub, err := resp.PSubscribe(ctx, w.target, w.pattern)
 	if err != nil {
-		return err
+		return fmt.Errorf("subscribe to queue pushes: %w", err)
 	}
 
 	w.publish(w.queues)
@@ -186,55 +178,74 @@ func (w *Wake) listen(ctx context.Context, sub *resp.Subscription) error {
 	messages := make(chan resp.Message)
 	failed := make(chan error, 1)
 
-	receiving.Go(func() {
-		for {
-			msg, err := sub.Receive(ctx)
-			if err != nil {
-				failed <- err
+	receiving.Go(func() { receive(ctx, sub, messages, failed) })
 
-				return
-			}
-
-			select {
-			case messages <- msg:
-			case <-ctx.Done():
-				return
-			}
-		}
-	})
-
-	pushed := make([]bool, len(w.queues))
-
-	var window <-chan time.Time
-
-	stop := func() bool { return false }
-	defer func() { stop() }()
+	window := pushWindow{pushed: make([]bool, len(w.queues)), fire: nil, stop: func() bool { return false }}
+	defer func() { window.stop() }()
 
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return fmt.Errorf("listen for queue pushes: %w", ctx.Err())
 		case err := <-failed:
-			w.publish(w.selected(pushed))
+			w.publish(w.selected(window.pushed))
 
 			return err
 		case msg := <-messages:
 			queue, watched := w.byChannel[msg.Channel]
-			if !watched || !slices.Contains(pushEvents, msg.Payload) {
-				continue
+			if watched && isPush(msg.Payload) {
+				window.note(queue, w.deps.Clock)
 			}
-
-			pushed[queue] = true
-
-			if window == nil {
-				window, stop = w.deps.Timer(wakeCoalesce)
-			}
-		case <-window:
-			w.publish(w.selected(pushed))
-			clear(pushed)
-
-			window = nil
+		case <-window.fire:
+			w.publish(w.selected(window.pushed))
+			window.close()
 		}
+	}
+}
+
+// pushWindow collects the queues pushed to until its timer fires.
+type pushWindow struct {
+	pushed []bool
+	fire   <-chan time.Time
+	stop   func() bool
+}
+
+func (p *pushWindow) note(queue int, clk clock.Clock) {
+	p.pushed[queue] = true
+
+	if p.fire == nil {
+		p.fire, p.stop = clk.Timer(wakeCoalesce)
+	}
+}
+
+func (p *pushWindow) close() {
+	clear(p.pushed)
+	p.fire = nil
+}
+
+func receive(ctx context.Context, sub *resp.Subscription, messages chan<- resp.Message, failed chan<- error) {
+	for {
+		msg, err := sub.Receive(ctx)
+		if err != nil {
+			failed <- err
+
+			return
+		}
+
+		select {
+		case messages <- msg:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func isPush(event string) bool {
+	switch event {
+	case "rpush", "lpush", "zadd":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -275,7 +286,7 @@ func (w *Wake) publish(queues []string) {
 func (w *Wake) enableNotifications(ctx context.Context) (err error) {
 	conn, err := resp.Dial(ctx, w.target)
 	if err != nil {
-		return err
+		return fmt.Errorf("connect to turn keyspace notifications on: %w", err)
 	}
 
 	defer func() { err = errors.Join(err, conn.Close()) }()
@@ -304,8 +315,7 @@ func (w *Wake) enableNotifications(ctx context.Context) (err error) {
 }
 
 func (w *Wake) configFailed(subcommand string, err error) error {
-	var refused *resp.ReplyError
-	if !errors.As(err, &refused) {
+	if _, refused := errors.AsType[*resp.ReplyError](err); !refused {
 		return fmt.Errorf("%s %s %s (%s): %w", cmdConfig, subcommand, notifyKeyspaceEvents, w.target.Addr, err)
 	}
 
@@ -315,13 +325,13 @@ func (w *Wake) configFailed(subcommand string, err error) error {
 }
 
 func configValue(reply any) (string, error) {
-	pair, ok := reply.([]any)
-	if !ok || len(pair) != configPairLen {
+	pair, isPair := reply.([]any)
+	if !isPair || len(pair) != configPairLen {
 		return "", fmt.Errorf("%w: %v", errConfigReply, reply)
 	}
 
-	value, ok := pair[1].(string)
-	if !ok {
+	value, isString := pair[1].(string)
+	if !isString {
 		return "", fmt.Errorf("%w: %v", errConfigReply, reply)
 	}
 

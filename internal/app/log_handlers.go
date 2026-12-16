@@ -17,6 +17,7 @@ import (
 const (
 	logDefaultLimit = 50
 	logMaxLimit     = 200
+	browserLogFile  = "browser.log"
 )
 
 // isErrorLevel reports whether a Monolog level is error-or-worse.
@@ -33,14 +34,14 @@ func isErrorLevel(level string) bool {
 // config/logging.php to honor a custom LOG_CHANNEL / path (including a `stack`
 // that fans out to single/daily channels); if that can't be resolved it falls
 // back to the default storage/logs/laravel*.log glob.
-func appLogPath(p *laravel.Project) string {
-	if globs := configuredLogGlobs(p); len(globs) > 0 {
+func appLogPath(proj *laravel.Project) string {
+	if globs := configuredLogGlobs(proj); len(globs) > 0 {
 		if path := newestMatch(globs); path != "" {
 			return path
 		}
 	}
 
-	return newestMatch([]string{p.Path("storage", "logs", "laravel*.log")})
+	return newestMatch([]string{proj.Path(logsDir, "laravel*.log")})
 }
 
 // configuredLogGlobs resolves the default channel from config/logging.php into
@@ -77,14 +78,14 @@ func channelLogPaths(channels map[string]any, name string, seen map[string]bool)
 		return nil
 	}
 
-	switch laravel.ScalarString(channel[keyDriver]) {
-	case driverSingle, driverDaily:
+	switch logDriver(laravel.ScalarString(channel[keyDriver])) {
+	case logSingle, logDaily:
 		if path, ok := channel[keyPath].(string); ok && path != "" {
 			return []string{path}
 		}
 
 		return nil
-	case driverStack:
+	case logStack:
 		return stackChannelPaths(channels, channel, seen)
 	default:
 		return nil
@@ -213,23 +214,18 @@ func filterLogLevel(entries []logEntry, level string) []logEntry {
 		return entries
 	}
 
-	filtered := entries[:0]
-	for _, entry := range entries {
-		if entry.Level == level {
-			filtered = append(filtered, entry)
-		}
-	}
-
-	return filtered
+	return slices.DeleteFunc(entries, func(entry logEntry) bool { return entry.Level != level })
 }
 
 func browserLog(proj *laravel.Project, args map[string]any) (toolResult, error) {
-	path := proj.Path("storage", "logs", "browser.log")
+	path := proj.Path(logsDir, browserLogFile)
 
 	raw, err := tailBytes(path, maxLogTail)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return textResult("No browser log at storage/logs/browser.log. Frontend logging is not set up."), nil
+			return textResult(
+				"No browser log at " + logsDir + "/" + browserLogFile + ". Frontend logging is not set up.",
+			), nil
 		}
 
 		return toolResult{}, err

@@ -13,11 +13,12 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
-	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/rundir"
 	"github.com/stubbedev/laraveld/internal/serve"
 	"github.com/stubbedev/laraveld/internal/stack"
 	"github.com/stubbedev/laraveld/internal/supervise"
 	"github.com/stubbedev/laraveld/internal/watch"
+	"github.com/stubbedev/laraveld/version"
 )
 
 const (
@@ -27,7 +28,6 @@ const (
 	portFlag     = "port"
 	workersFlag  = "workers"
 	onChangeFlag = "on-change"
-	phpEnv       = "LARAVELD_PHP"
 	enumSep      = "|"
 	httpScheme   = "http://"
 )
@@ -36,9 +36,6 @@ var (
 	errExtraBeforeDash = errors.New("extra server arguments go after --")
 	errNotApplicable   = errors.New("does not apply")
 	errInvalidValue    = errors.New("invalid value")
-
-	externalServerFlags = []string{hostFlag, portFlag, workersFlag, noWatchFlag}
-	serveFlagPointers   = map[string]string{devconfig.PointerWorkers: workersFlag}
 )
 
 type serveFlags struct {
@@ -47,7 +44,7 @@ type serveFlags struct {
 	port     int
 	workers  int
 	onChange devconfig.OnChange
-	noWatch  bool
+	noWatch  watchSwitch
 }
 
 type serveRequest struct {
@@ -77,12 +74,12 @@ func newServeCmd(env *Env) *cobra.Command {
 		"--" + serverFlag + " auto picks serve.run from " + devconfig.FileName + ", Octane when laravel/octane is " +
 		"installed, FrankenPHP when the app has a Caddyfile or frankenphp is on PATH, else php artisan serve.\n" +
 		"The port is --" + portFlag + ", else $" + serve.PortVar + ", else the server's .env key " +
-		"(such as OCTANE_PORT), else the server's default. " + phpEnv + " overrides the PHP command.\n" +
+		"(such as OCTANE_PORT), else the server's default. " + devconfig.PHPEnv + " overrides the PHP command.\n" +
 		"With serve.reload and no serve.run, serve runs no server and only runs serve.reload on change."
-	cmd.Example = "  " + programName + " serve\n" +
-		"  " + programName + " serve --" + portFlag + " 8080 --" + workersFlag + " 4\n" +
-		"  " + programName + " serve --" + serverFlag + " octane --" + onChangeFlag + " reload\n" +
-		"  " + programName + " serve -- --log-level=debug"
+	cmd.Example = "  " + version.Name + " serve\n" +
+		"  " + version.Name + " serve --" + portFlag + " 8080 --" + workersFlag + " 4\n" +
+		"  " + version.Name + " serve --" + serverFlag + " octane --" + onChangeFlag + " reload\n" +
+		"  " + version.Name + " serve -- --log-level=debug"
 	cmd.Args = extraServerArgs
 	cmd.RunE = func(cmd *cobra.Command, args []string) error { return flags.run(cmd, env, args) }
 
@@ -99,12 +96,17 @@ func (f *serveFlags) register(flags *pflag.FlagSet) {
 	flags.Var(&enumFlag[devconfig.Server]{value: &f.server, allowed: devconfig.Servers()}, serverFlag,
 		"the server to run; when unset, serve.server from "+devconfig.FileName)
 	flags.StringVar(&f.host, hostFlag, defaultHost, "the address to listen on")
-	flags.IntVar(&f.port, portFlag, 0, "the port to listen on; when unset, $"+serve.PortVar+", the server's .env key, else its default")
+	flags.IntVar(
+		&f.port,
+		portFlag,
+		0,
+		"the port to listen on; when unset, $"+serve.PortVar+", the server's .env key, else its default",
+	)
 	flags.IntVar(&f.workers, workersFlag, defaults.Workers,
 		"workers of an Octane server; when unset, serve.workers from "+devconfig.FileName)
 	flags.Var(&enumFlag[devconfig.OnChange]{value: &f.onChange, allowed: devconfig.OnChanges()}, onChangeFlag,
 		"the reaction to a code change; when unset, serve.on_change from "+devconfig.FileName)
-	flags.BoolVar(&f.noWatch, noWatchFlag, false, noWatchUsage)
+	f.noWatch.register(flags, noWatchUsage)
 }
 
 func extraServerArgs(cmd *cobra.Command, args []string) error {
@@ -123,20 +125,19 @@ func (f *serveFlags) run(cmd *cobra.Command, env *Env, extra []string) error {
 
 	plan, err := planServe(env, app, f.request(cmd.Flags(), app.cfg.Serve, extra))
 	if err != nil {
-		return flagError(cmd, err, serveFlagPointers)
+		return flagError(cmd, err, map[string]string{devconfig.PointerWorkers: workersFlag})
 	}
 
-	err = f.check(cmd, plan, extra)
+	err = checkServeFlags(cmd, plan, extra)
 	if err != nil {
 		return err
 	}
 
-	watching := app.watching()
-	if f.noWatch {
-		watching = watchSet{include: nil, exclude: nil}
-	}
-
-	return runPart(cmd.Context(), env, partRun{root: app.root, command: serveName, watching: watching, part: plan.part()})
+	return runPart(
+		cmd.Context(),
+		env,
+		partRun{root: app.root, command: serveName, watching: f.noWatch.of(app), part: plan.part()},
+	)
 }
 
 func (f *serveFlags) request(flags *pflag.FlagSet, file devconfig.Serve, extra []string) serveRequest {
@@ -151,7 +152,7 @@ func (f *serveFlags) request(flags *pflag.FlagSet, file devconfig.Serve, extra [
 	}
 }
 
-func (f *serveFlags) check(cmd *cobra.Command, plan servePlan, extra []string) error {
+func checkServeFlags(cmd *cobra.Command, plan servePlan, extra []string) error {
 	flags := cmd.Flags()
 
 	if plan.profile.Managed() {
@@ -162,7 +163,7 @@ func (f *serveFlags) check(cmd *cobra.Command, plan servePlan, extra []string) e
 		return nil
 	}
 
-	for _, name := range externalServerFlags {
+	for _, name := range [...]string{hostFlag, portFlag, workersFlag, noWatchFlag} {
 		if flags.Changed(name) {
 			return usageError(cmd, fmt.Errorf("--%s %w without serve.run", name, errNotApplicable))
 		}
@@ -182,7 +183,7 @@ func configuredServe(cfg devconfig.Serve) serveRequest {
 func planServe(env *Env, app loadedApp, req serveRequest) (servePlan, error) {
 	err := req.settings.Validate()
 	if err != nil {
-		return servePlan{}, err
+		return servePlan{}, fmt.Errorf("check the serve settings: %w", err)
 	}
 
 	profile, reason, err := serve.Detect(app.project, req.settings, exec.LookPath)
@@ -197,14 +198,14 @@ func planServe(env *Env, app loadedApp, req serveRequest) (servePlan, error) {
 
 	port := 0
 	if profile.Managed() {
-		port, err = ResolvePort(req.port, app.env,
-			slices.Concat([]string{serve.PortVar}, profile.PortEnv), profile.DefaultPort)
+		port, err = resolvePort(req.port, app.env,
+			slices.Concat([]string{serve.PortVar}, profile.PortEnv), serve.DefaultPort)
 		if err != nil {
 			return servePlan{}, invalid(err)
 		}
 	}
 
-	options := serve.Options{PHP: app.php, Host: req.host, Port: port, Workers: req.settings.Workers}
+	options := serve.Options{Host: req.host, Port: port, PHP: app.php, Workers: req.settings.Workers}
 
 	var argv []string
 	if profile.Managed() {
@@ -254,28 +255,16 @@ func configSource(server devconfig.Server) string {
 		return ""
 	}
 
-	return "serve.server in " + devconfig.FileName
-}
-
-func phpCommand(getenv func(string) string, configured devconfig.Command) (devconfig.Command, error) {
-	value := getenv(phpEnv)
-	if value == "" {
-		return configured, nil
-	}
-
-	php, err := devconfig.ParseCommand(value)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", phpEnv, err)
-	}
-
-	return php, nil
+	return serve.InConfig("serve.server")
 }
 
 func (p servePlan) part() plannedPart {
-	state := runtime.Part{Name: serveName, State: runtime.PhaseStarting, Profile: p.profile.Name}
+	state := rundir.Starting(serveName)
+	state.Profile = p.profile.Name
+
 	if !p.profile.Managed() {
 		return plannedPart{
-			parts: []runtime.Part{state},
+			parts: []rundir.Part{state},
 			run: func(ctx context.Context, outputs partOutputs, feed stack.Feed) error {
 				return p.reloadOnChange(ctx, outputs(serveName), feed)
 			},
@@ -285,7 +274,7 @@ func (p servePlan) part() plannedPart {
 	state.Host, state.Port, state.URL = p.options.Host, p.options.Port, httpScheme+p.options.Address()
 
 	return plannedPart{
-		parts: []runtime.Part{state},
+		parts: []rundir.Part{state},
 		run: func(ctx context.Context, outputs partOutputs, feed stack.Feed) error {
 			return p.serve(ctx, outputs(serveName), feed)
 		},
@@ -302,7 +291,7 @@ func (p servePlan) serve(ctx context.Context, out Output, feed stack.Feed) error
 		changePhrase(p.profile.OnChange(watch.Code)), p.reason)
 
 	command := p.command
-	command.onChange = serve.OnChange(p.profile.OnChange, p.reloader(out, func(err error) {
+	command.onChange = serve.OnChange(p.reloader(out, func(err error) {
 		out.Statusf("%s: reload failed, restarting instead: %v", serveName, err)
 	}))
 
@@ -322,7 +311,7 @@ func (p servePlan) reloadOnChange(ctx context.Context, out Output, feed stack.Fe
 	}()
 
 	startErr := out.Event(partEvent(supervise.Started, serveName))
-	err := serve.WatchReload(ctx, feed.Changes, restarts, p.profile.OnChange, p.reloader(out, func(err error) {
+	err := serve.WatchReload(ctx, feed.Changes, restarts, p.reloader(out, func(err error) {
 		out.Statusf("%s: reload failed: %v", serveName, err)
 	}))
 
@@ -341,8 +330,9 @@ func (p servePlan) reloader(out Output, failed func(error)) serve.Reloader {
 	spec.Stderr = out.ChildStderr()
 
 	return serve.Reloader{
-		Argv: argv,
-		Run:  serve.GroupRunner(spec, defaultGrace),
+		React: p.profile.OnChange,
+		Argv:  argv,
+		Run:   serve.GroupRunner(spec, defaultGrace),
 		Report: func(paths []string, err error) {
 			if err != nil {
 				failed(err)

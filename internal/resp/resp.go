@@ -59,11 +59,16 @@ const (
 	minLineLen = 1 + crlfLen
 	// scanBatch is the COUNT hint each SCAN step sends.
 	scanBatch = "200"
+	// scanStart is the cursor that starts a SCAN walk and ends it when
+	// the server returns it.
+	scanStart    = "0"
+	scanReplyLen = 2
 )
 
 var (
 	errShortReply  = errors.New("short RESP reply")
 	errUnknownType = errors.New("unknown RESP type")
+	errReplyType   = errors.New("unexpected redis reply")
 )
 
 // Dial connects, authenticates and selects the target database. Every failure
@@ -95,30 +100,6 @@ func (c *Conn) Close() error {
 	err := c.conn.Close()
 	if err != nil {
 		return fmt.Errorf("close redis connection: %w", err)
-	}
-
-	return nil
-}
-
-// handshake authenticates and selects the target database, as needed.
-func (c *Conn) handshake(ctx context.Context, target Target) error {
-	if target.Password != "" {
-		auth := []string{"AUTH", target.Password}
-		if target.Username != "" {
-			auth = []string{"AUTH", target.Username, target.Password}
-		}
-
-		_, err := c.Cmd(ctx, auth...)
-		if err != nil {
-			return err
-		}
-	}
-
-	if target.DB != 0 {
-		_, err := c.Cmd(ctx, "SELECT", strconv.Itoa(target.DB))
-		if err != nil {
-			return err
-		}
 	}
 
 	return nil
@@ -164,35 +145,16 @@ func (c *Conn) Do(ctx context.Context, cmds ...[]string) ([]Reply, error) {
 	}
 
 	replies := make([]Reply, len(cmds))
-	for i := range replies {
+	for nth := range replies {
 		val, err := readReply(c.r)
-
-		var replyErr *ReplyError
-		if err != nil && !errors.As(err, &replyErr) {
+		if _, isReply := errors.AsType[*ReplyError](err); err != nil && !isReply {
 			return nil, err
 		}
 
-		replies[i] = Reply{Value: val, Err: err}
+		replies[nth] = Reply{Value: val, Err: err}
 	}
 
 	return replies, nil
-}
-
-// bind sets the socket deadline for one call, where the zero time means
-// none, and interrupts blocked I/O when ctx is cancelled. The returned func
-// undoes the interruption hook.
-func (c *Conn) bind(ctx context.Context, deadline time.Time) (func() bool, error) {
-	err := ctx.Err()
-	if err != nil {
-		return nil, fmt.Errorf("redis call: %w", err)
-	}
-
-	err = c.conn.SetDeadline(deadline)
-	if err != nil {
-		return nil, fmt.Errorf("set redis deadline: %w", err)
-	}
-
-	return context.AfterFunc(ctx, func() { _ = c.conn.SetDeadline(time.Unix(1, 0)) }), nil
 }
 
 // writeCommand appends one command to wire as a RESP array of bulk strings.
@@ -250,7 +212,7 @@ func readBulk(reader *bufio.Reader, header string) (any, error) {
 		return nil, nil //nolint:nilnil // a null bulk string is a valid reply (missing key), not an error
 	}
 
-	buf := make([]byte, size+crlfLen) // value + trailing CRLF
+	buf := make([]byte, size+crlfLen)
 
 	_, err = io.ReadFull(reader, buf)
 	if err != nil {
@@ -282,8 +244,8 @@ func readArray(reader *bufio.Reader, header string) (any, error) {
 			continue
 		}
 
-		var replyErr *ReplyError
-		if !errors.As(err, &replyErr) {
+		replyErr, isReply := errors.AsType[*ReplyError](err)
+		if !isReply {
 			return nil, err
 		}
 
@@ -299,8 +261,6 @@ func readArray(reader *bufio.Reader, header string) (any, error) {
 	return arr, nil
 }
 
-// ── typed helpers ────────────────────────────────────────────────────────────
-
 // Get returns a string key's value and whether the key exists.
 func (c *Conn) Get(ctx context.Context, key string) (string, bool, error) {
 	reply, err := c.Cmd(ctx, "GET", key)
@@ -312,28 +272,39 @@ func (c *Conn) Get(ctx context.Context, key string) (string, bool, error) {
 		return "", false, nil
 	}
 
-	return fmt.Sprint(reply), true, nil
+	value, isString := reply.(string)
+	if !isString {
+		return "", false, fmt.Errorf("%w: GET %s replied %T, want a string", errReplyType, key, reply)
+	}
+
+	return value, true, nil
 }
 
-// Int sends a command whose reply is an integer; a reply of any other type
-// reads as 0.
+// Int sends a command whose reply is an integer; a reply of any other type is
+// an error.
 func (c *Conn) Int(ctx context.Context, args ...string) (int64, error) {
-	v, err := c.Cmd(ctx, args...)
+	reply, err := c.Cmd(ctx, args...)
 	if err != nil {
 		return 0, err
 	}
 
-	num, ok := v.(int64)
-	if !ok {
-		return 0, nil
+	num, isInt := reply.(int64)
+	if !isInt {
+		return 0, fmt.Errorf("%w: %s replied %T, want an integer", errReplyType, strings.Join(args, " "), reply)
 	}
 
 	return num, nil
 }
 
+// GlobEscape escapes the glob metacharacters of literal, so a pattern built
+// on it, as by SCAN MATCH or PSUBSCRIBE, matches it only as it is.
+func GlobEscape(literal string) string {
+	return strings.NewReplacer(`\`, `\\`, "*", `\*`, "?", `\?`, "[", `\[`, "]", `\]`).Replace(literal)
+}
+
 // Scan returns up to limit keys matching pattern via a bounded SCAN walk.
 func (c *Conn) Scan(ctx context.Context, pattern string, limit int) ([]string, error) {
-	cursor := "0"
+	cursor := scanStart
 
 	var keys []string
 
@@ -343,43 +314,89 @@ func (c *Conn) Scan(ctx context.Context, pattern string, limit int) ([]string, e
 			return nil, err
 		}
 
-		arr, ok := reply.([]any)
-		if !ok || len(arr) != 2 {
-			return keys, nil
+		next, batch, err := parseScanReply(reply)
+		if err != nil {
+			return nil, err
 		}
 
-		cursor = fmt.Sprint(arr[0])
-		if batch, ok := arr[1].([]any); ok {
-			for _, k := range batch {
-				keys = append(keys, fmt.Sprint(k))
-				if len(keys) >= limit {
-					return keys, nil
-				}
+		for _, key := range batch {
+			keys = append(keys, key)
+			if len(keys) >= limit {
+				return keys, nil
 			}
 		}
 
-		if cursor == "0" {
+		cursor = next
+		if cursor == scanStart {
 			return keys, nil
 		}
 	}
 }
 
-// LRange returns up to limit elements from the head of a list.
-func (c *Conn) LRange(ctx context.Context, key string, limit int) ([]string, error) {
-	reply, err := c.Cmd(ctx, "LRANGE", key, "0", strconv.Itoa(limit-1))
+// handshake authenticates and selects the target database, as needed.
+func (c *Conn) handshake(ctx context.Context, target Target) error {
+	if target.Password != "" {
+		auth := []string{"AUTH", target.Password}
+		if target.Username != "" {
+			auth = []string{"AUTH", target.Username, target.Password}
+		}
+
+		_, err := c.Cmd(ctx, auth...)
+		if err != nil {
+			return err
+		}
+	}
+
+	if target.DB != 0 {
+		_, err := c.Cmd(ctx, "SELECT", strconv.Itoa(target.DB))
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// bind sets the socket deadline for one call, where the zero time means
+// none, and interrupts blocked I/O when ctx is cancelled. The returned func
+// undoes the interruption hook.
+func (c *Conn) bind(ctx context.Context, deadline time.Time) (func() bool, error) {
+	err := ctx.Err()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("redis call: %w", err)
 	}
 
-	arr, ok := reply.([]any)
-	if !ok {
-		return []string{}, nil
+	err = c.conn.SetDeadline(deadline)
+	if err != nil {
+		return nil, fmt.Errorf("set redis deadline: %w", err)
 	}
 
-	out := make([]string, 0, len(arr))
-	for _, v := range arr {
-		out = append(out, fmt.Sprint(v))
+	return context.AfterFunc(ctx, func() { _ = c.conn.SetDeadline(time.Unix(1, 0)) }), nil
+}
+
+func parseScanReply(reply any) (string, []string, error) {
+	arr, isArray := reply.([]any)
+	if !isArray || len(arr) != scanReplyLen {
+		return "", nil, fmt.Errorf("%w: SCAN replied %v, want a cursor and keys", errReplyType, reply)
 	}
 
-	return out, nil
+	cursor, isString := arr[0].(string)
+	batch, isBatch := arr[1].([]any)
+
+	if !isString || !isBatch {
+		return "", nil, fmt.Errorf("%w: SCAN replied %v, want a cursor and keys", errReplyType, reply)
+	}
+
+	keys := make([]string, 0, len(batch))
+
+	for _, key := range batch {
+		text, isText := key.(string)
+		if !isText {
+			return "", nil, fmt.Errorf("%w: SCAN key %v, want a string", errReplyType, key)
+		}
+
+		keys = append(keys, text)
+	}
+
+	return cursor, keys, nil
 }

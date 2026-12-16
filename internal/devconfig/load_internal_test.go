@@ -12,6 +12,8 @@ import (
 	"github.com/stubbedev/laraveld/internal/testfs"
 )
 
+const mediaGroup = "media"
+
 func writeConfig(t *testing.T, root, name, content string) string {
 	t.Helper()
 
@@ -73,7 +75,7 @@ func TestLoadIssueExample(t *testing.T) {
 	want.Queue.Connection = "redis"
 
 	defaultGroup := DefaultGroup()
-	defaultGroup.Queues = []string{"default", "mail"}
+	defaultGroup.Queues = []string{DefaultGroupName, "mail"}
 	defaultGroup.Max = 2
 
 	media := DefaultGroup()
@@ -83,7 +85,7 @@ func TestLoadIssueExample(t *testing.T) {
 	media.Memory = 512
 	media.Timeout = Duration(time.Hour)
 
-	want.Queue.Groups = map[string]Group{"default": defaultGroup, "media": media}
+	want.Queue.Groups = map[string]Group{DefaultGroupName: defaultGroup, mediaGroup: media}
 	want.Processes = map[string]Process{
 		"vite": {Run: Command{"npm", "run", "dev"}, Watch: false, Cwd: "", Env: nil},
 		"scheduler": {
@@ -152,7 +154,7 @@ func TestLoadMergeOrder(t *testing.T) {
 	wantMedia := DefaultGroup()
 	wantMedia.Max = 4
 
-	want := map[string]Group{"default": wantDefault, "media": wantMedia}
+	want := map[string]Group{DefaultGroupName: wantDefault, mediaGroup: wantMedia}
 	if !reflect.DeepEqual(cfg.Queue.Groups, want) {
 		t.Errorf("queue.groups = %+v, want %+v", cfg.Queue.Groups, want)
 	}
@@ -187,181 +189,92 @@ func TestLoadRejectsEnvWithPathSeparator(t *testing.T) {
 	}
 }
 
+type invalidFile struct {
+	name    string
+	content string
+	pointer string
+	message []string
+}
+
+func invalid(name, content, pointer string, message ...string) invalidFile {
+	return invalidFile{name: name, content: content, pointer: pointer, message: message}
+}
+
+func invalidGroup(name, group, key string, message ...string) invalidFile {
+	content := `{"queue": {"groups": {"` + DefaultGroupName + `": ` + group + `}}}`
+
+	return invalid(name, content, groupsPointer+"/"+DefaultGroupName+"/"+key, message...)
+}
+
+func invalidKeys() []invalidFile {
+	return []invalidFile{
+		invalid("unknown top-level key", `{"serv": {}}`, "/serv",
+			`unknown key "serv"`, "valid keys: $schema, php, processes, queue, serve, watch, ws"),
+		invalid("unknown nested key", `{"serve": {"workers": 2, "servr": "octane"}}`, "/serve/servr",
+			`unknown key "servr"`, "valid keys: on_change, reload, run, server, workers"),
+		invalid("unknown key in a queue group", `{"queue": {"groups": {"media": {"maxx": 1}}}}`,
+			"/queue/groups/media/maxx", `unknown key "maxx"`, "jobs_per_worker"),
+		invalid("unknown key in a process", `{"processes": {"a/b": {"run": "x", "restart": true}}}`,
+			"/processes/a~1b/restart", `unknown key "restart"`, "valid keys: cwd, env, run, watch"),
+		invalid("missing required key", `{"processes": {"vite": {"watch": true}}}`, "/processes/vite", "run"),
+		invalid("not an object", `[]`, "", `want "object"`),
+		invalid("syntax error", "{\n  \"serve\": {,}\n}", "", "line 2, column 13"),
+	}
+}
+
+func invalidValues() []invalidFile {
+	return []invalidFile{
+		invalid("wrong type", `{"serve": {"workers": "two"}}`, "/serve/workers", `want "integer"`),
+		invalid("wrong type of an object", `{"queue": {"groups": {"default": []}}}`, "/queue/groups/default",
+			`want "object"`),
+		invalid("wrong type in an array", `{"watch": {"include": ["app", 3]}}`, "/watch/include/1", `want "string"`),
+		invalid("enum", `{"serve": {"server": "octan"}}`, "/serve/server", "octan", "frankenphp"),
+		invalid("unterminated quote in a command", `{"processes": {"vite": {"run": "npm run 'dev"}}}`,
+			"/processes/vite/run", errUnterminatedQuote.Error()),
+		invalid("empty command array", `{"ws": {"run": []}}`, "/ws/run", "minItems"),
+		invalid("null list", `{"watch": {"include": null}}`, "/watch/include", `want "array"`),
+		invalid("serve workers below 1", `{"serve": {"workers": 0}}`, "/serve/workers", minimumTag),
+	}
+}
+
+func invalidGroups() []invalidFile {
+	return []invalidFile{
+		invalidGroup("bad duration", `{"poll": "5 seconds"}`, "poll", "duration"),
+		invalidGroup("negative duration", `{"sleep": "-1s"}`, "sleep", errNegativeDuration.Error()),
+		invalidGroup("null queue list", `{"queues": null}`, "queues", `want "array"`),
+		invalidGroup("null max_time", `{"max_time": null}`, "max_time", `want "string"`),
+		invalidGroup("group max below 1", `{"max": 0}`, "max", minimumTag),
+		invalidGroup("negative tries", `{"tries": -1}`, "tries", minimumTag),
+		invalidGroup("min above the default max", `{"min": 2}`, "min", errMinAboveMax.Error()),
+		invalidGroup("zero poll", `{"poll": "0s"}`, "poll", errNotPositive.Error()),
+		invalid("min above max", `{"queue": {"groups": {"a~b": {"min": 3, "max": 2}}}}`, "/queue/groups/a~0b/min",
+			"3: "+errMinAboveMax.Error()+" 2"),
+	}
+}
+
 func TestLoadInvalidFileNamesFileAndPointer(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
-		name    string
-		content string
-		pointer string
-		message []string
-	}{
-		{
-			name:    "unknown top-level key",
-			content: `{"serv": {}}`,
-			pointer: "/serv",
-			message: []string{`unknown key "serv"`, "valid keys: $schema, php, processes, queue, serve, watch, ws"},
-		},
-		{
-			name:    "unknown nested key",
-			content: `{"serve": {"workers": 2, "servr": "octane"}}`,
-			pointer: "/serve/servr",
-			message: []string{`unknown key "servr"`, "valid keys: on_change, reload, run, server, workers"},
-		},
-		{
-			name:    "unknown key in a queue group",
-			content: `{"queue": {"groups": {"media": {"maxx": 1}}}}`,
-			pointer: "/queue/groups/media/maxx",
-			message: []string{`unknown key "maxx"`, "jobs_per_worker"},
-		},
-		{
-			name:    "unknown key in a process",
-			content: `{"processes": {"a/b": {"run": "x", "restart": true}}}`,
-			pointer: "/processes/a~1b/restart",
-			message: []string{`unknown key "restart"`, "valid keys: cwd, env, run, watch"},
-		},
-		{
-			name:    "wrong type",
-			content: `{"serve": {"workers": "two"}}`,
-			pointer: "/serve/workers",
-			message: []string{`want "integer"`},
-		},
-		{
-			name:    "wrong type of an object",
-			content: `{"queue": {"groups": {"default": []}}}`,
-			pointer: "/queue/groups/default",
-			message: []string{`want "object"`},
-		},
-		{
-			name:    "wrong type in an array",
-			content: `{"watch": {"include": ["app", 3]}}`,
-			pointer: "/watch/include/1",
-			message: []string{`want "string"`},
-		},
-		{
-			name:    "enum",
-			content: `{"serve": {"server": "octan"}}`,
-			pointer: "/serve/server",
-			message: []string{"octan", "frankenphp"},
-		},
-		{
-			name:    "unterminated quote in a command",
-			content: `{"processes": {"vite": {"run": "npm run 'dev"}}}`,
-			pointer: "/processes/vite/run",
-			message: []string{errUnterminatedQuote.Error()},
-		},
-		{
-			name:    "empty command array",
-			content: `{"ws": {"run": []}}`,
-			pointer: "/ws/run",
-			message: []string{"minItems"},
-		},
-		{
-			name:    "bad duration",
-			content: `{"queue": {"groups": {"default": {"poll": "5 seconds"}}}}`,
-			pointer: "/queue/groups/default/poll",
-			message: []string{"duration"},
-		},
-		{
-			name:    "negative duration",
-			content: `{"queue": {"groups": {"default": {"sleep": "-1s"}}}}`,
-			pointer: "/queue/groups/default/sleep",
-			message: []string{errNegativeDuration.Error()},
-		},
-		{
-			name:    "missing required key",
-			content: `{"processes": {"vite": {"watch": true}}}`,
-			pointer: "/processes/vite",
-			message: []string{"run"},
-		},
-		{
-			name:    "null list",
-			content: `{"watch": {"include": null}}`,
-			pointer: "/watch/include",
-			message: []string{`want "array"`},
-		},
-		{
-			name:    "null queue list",
-			content: `{"queue": {"groups": {"default": {"queues": null}}}}`,
-			pointer: "/queue/groups/default/queues",
-			message: []string{`want "array"`},
-		},
-		{
-			name:    "null max_time",
-			content: `{"queue": {"groups": {"default": {"max_time": null}}}}`,
-			pointer: "/queue/groups/default/max_time",
-			message: []string{`want "string"`},
-		},
-		{
-			name:    "serve workers below 1",
-			content: `{"serve": {"workers": 0}}`,
-			pointer: "/serve/workers",
-			message: []string{"minimum"},
-		},
-		{
-			name:    "group max below 1",
-			content: `{"queue": {"groups": {"default": {"max": 0}}}}`,
-			pointer: "/queue/groups/default/max",
-			message: []string{"minimum"},
-		},
-		{
-			name:    "negative tries",
-			content: `{"queue": {"groups": {"default": {"tries": -1}}}}`,
-			pointer: "/queue/groups/default/tries",
-			message: []string{"minimum"},
-		},
-		{
-			name:    "min above max",
-			content: `{"queue": {"groups": {"a~b": {"min": 3, "max": 2}}}}`,
-			pointer: "/queue/groups/a~0b/min",
-			message: []string{"3: " + errMinAboveMax.Error() + " 2"},
-		},
-		{
-			name:    "min above the default max",
-			content: `{"queue": {"groups": {"default": {"min": 2}}}}`,
-			pointer: "/queue/groups/default/min",
-			message: []string{errMinAboveMax.Error()},
-		},
-		{
-			name:    "zero poll",
-			content: `{"queue": {"groups": {"default": {"poll": "0s"}}}}`,
-			pointer: "/queue/groups/default/poll",
-			message: []string{errNotPositive.Error()},
-		},
-		{
-			name:    "not an object",
-			content: `[]`,
-			pointer: "",
-			message: []string{`want "object"`},
-		},
-		{
-			name:    "syntax error",
-			content: "{\n  \"serve\": {,}\n}",
-			pointer: "",
-			message: []string{"line 2, column 13"},
-		},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
+	for _, test := range slices.Concat(invalidKeys(), invalidValues(), invalidGroups()) {
+		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
 			root := t.TempDir()
-			path := writeConfig(t, root, FileName, c.content)
+			path := writeConfig(t, root, FileName, test.content)
 
 			_, _, err := Load(root, "")
 
-			var cfgErr *Error
-			if !errors.As(err, &cfgErr) {
+			cfgErr, ok := errors.AsType[*Error](err)
+			if !ok {
 				t.Fatalf("got %v, want a *Error", err)
 			}
 
-			if cfgErr.File != path || cfgErr.Pointer != c.pointer {
-				t.Errorf("at %s %q, want %s %q", cfgErr.File, cfgErr.Pointer, path, c.pointer)
+			if cfgErr.File != path || cfgErr.Pointer != test.pointer {
+				t.Errorf("at %s %q, want %s %q", cfgErr.File, cfgErr.Pointer, path, test.pointer)
 			}
 
 			text := err.Error()
-			for _, want := range append([]string{path + ": " + c.pointer}, c.message...) {
+			for _, want := range append([]string{path + ": " + test.pointer}, test.message...) {
 				if !strings.Contains(text, want) {
 					t.Errorf("error %q does not contain %q", text, want)
 				}
@@ -379,8 +292,8 @@ func TestLoadNamesTheOverlayThatIsInvalid(t *testing.T) {
 
 	_, _, err := Load(root, "")
 
-	var cfgErr *Error
-	if !errors.As(err, &cfgErr) || cfgErr.File != local || cfgErr.Pointer != "/serve/wrokers" {
+	cfgErr, ok := errors.AsType[*Error](err)
+	if !ok || cfgErr.File != local || cfgErr.Pointer != "/serve/wrokers" {
 		t.Errorf("got %v, want an error at %s /serve/wrokers", err, local)
 	}
 }
@@ -394,8 +307,8 @@ func TestLoadNamesTheOverlayThatPutsMinAboveMax(t *testing.T) {
 
 	_, _, err := Load(root, "staging")
 
-	var cfgErr *Error
-	if !errors.As(err, &cfgErr) || cfgErr.File != env || cfgErr.Pointer != "/queue/groups/default/min" {
+	cfgErr, ok := errors.AsType[*Error](err)
+	if !ok || cfgErr.File != env || cfgErr.Pointer != "/queue/groups/default/min" {
 		t.Errorf("got %v, want an error at %s /queue/groups/default/min", err, env)
 	}
 }
@@ -413,14 +326,14 @@ func TestGroupValidate(t *testing.T) {
 		group   Group
 		pointer string
 	}{
-		"default":              {group: DefaultGroup(), pointer: ""},
+		DefaultGroupName:       {group: DefaultGroup(), pointer: ""},
 		"jobs_per_worker of 0": {group: jobs, pointer: "/jobs_per_worker"},
 		"min above max":        {group: minAboveMax, pointer: PointerMin},
 	}
 
-	for name, c := range cases {
-		err := c.group.Validate()
-		if c.pointer == "" {
+	for name, test := range cases {
+		err := test.group.Validate()
+		if test.pointer == "" {
 			if err != nil {
 				t.Errorf("%s: Validate = %v, want nil", name, err)
 			}
@@ -428,12 +341,12 @@ func TestGroupValidate(t *testing.T) {
 			continue
 		}
 
-		var cfgErr *Error
-		if !errors.As(err, &cfgErr) || cfgErr.Pointer != c.pointer || cfgErr.File != "" {
-			t.Errorf("%s: Validate = %v, want an error at %s", name, err, c.pointer)
+		cfgErr, ok := errors.AsType[*Error](err)
+		if !ok || cfgErr.Pointer != test.pointer || cfgErr.File != "" {
+			t.Errorf("%s: Validate = %v, want an error at %s", name, err, test.pointer)
 		}
 
-		if !strings.HasPrefix(err.Error(), c.pointer+": ") {
+		if !strings.HasPrefix(err.Error(), test.pointer+": ") {
 			t.Errorf("%s: error %q does not start with its pointer", name, err)
 		}
 	}
@@ -453,15 +366,15 @@ func TestDurationShortestForm(t *testing.T) {
 		time.Minute + 1500*time.Millisecond: "1m1.5s",
 	}
 
-	for d, want := range cases {
-		got := Duration(d).String()
+	for duration, want := range cases {
+		got := Duration(duration).String()
 		if got != want {
-			t.Errorf("Duration(%v).String() = %q, want %q", d, got, want)
+			t.Errorf("Duration(%v).String() = %q, want %q", duration, got, want)
 		}
 
 		parsed, err := time.ParseDuration(got)
-		if err != nil || parsed != d {
-			t.Errorf("%q parses to %v, %v; want %v", got, parsed, err, d)
+		if err != nil || parsed != duration {
+			t.Errorf("%q parses to %v, %v; want %v", got, parsed, err, duration)
 		}
 	}
 }
@@ -469,14 +382,14 @@ func TestDurationShortestForm(t *testing.T) {
 func TestQueueGroupUnknownReference(t *testing.T) {
 	t.Parallel()
 
-	q := Queue{
+	queue := Queue{
 		Connection: "",
 		Worker:     nil,
 		Wake:       true,
-		Groups:     map[string]Group{"media": DefaultGroup(), "default": DefaultGroup()},
+		Groups:     map[string]Group{mediaGroup: DefaultGroup(), DefaultGroupName: DefaultGroup()},
 	}
 
-	_, err := q.Group("mail")
+	_, err := queue.Group("mail")
 	if !errors.Is(err, ErrUnknownGroup) {
 		t.Fatalf("got %v, want %v", err, ErrUnknownGroup)
 	}
@@ -487,7 +400,7 @@ func TestQueueGroupUnknownReference(t *testing.T) {
 		}
 	}
 
-	got, err := q.Group("media")
+	got, err := queue.Group(mediaGroup)
 	if err != nil || !reflect.DeepEqual(got, DefaultGroup()) {
 		t.Errorf("Group(media) = %+v, %v", got, err)
 	}
@@ -497,14 +410,18 @@ func TestServeValidateNamesTheSetting(t *testing.T) {
 	t.Parallel()
 
 	serve := Defaults().Serve
-	if err := serve.Validate(); err != nil {
+
+	err := serve.Validate()
+	if err != nil {
 		t.Fatalf("defaults: %v", err)
 	}
 
 	serve.Workers = 0
 
-	var invalid *Error
-	if err := serve.Validate(); !errors.As(err, &invalid) || invalid.Pointer != PointerWorkers || invalid.File != "" {
+	err = serve.Validate()
+
+	cfgErr, ok := errors.AsType[*Error](err)
+	if !ok || cfgErr.Pointer != PointerWorkers || cfgErr.File != "" {
 		t.Fatalf("workers 0: %v, want an Error at %s", err, PointerWorkers)
 	}
 }
@@ -513,7 +430,8 @@ func TestCheckEnvName(t *testing.T) {
 	t.Parallel()
 
 	for name, valid := range map[string]bool{"": true, "testing": true, "../x": false, "a/b": false} {
-		if err := CheckEnvName(name); (err == nil) != valid || (err != nil && !errors.Is(err, ErrInvalidEnv)) {
+		err := CheckEnvName(name)
+		if (err == nil) != valid || (err != nil && !errors.Is(err, ErrInvalidEnv)) {
 			t.Errorf("%q: %v, want valid=%v", name, err, valid)
 		}
 	}

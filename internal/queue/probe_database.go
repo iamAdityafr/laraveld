@@ -14,10 +14,21 @@ import (
 
 const (
 	keyTable = "table"
-	// DefaultJobsTable is the table Laravel's database queue uses when the
+	// defaultJobsTable is the table Laravel's database queue uses when the
 	// connection names none.
-	DefaultJobsTable = "jobs"
+	defaultJobsTable = "jobs"
 )
+
+// DatabaseConnection is the database connection a database queue's table
+// lives on; empty means the app's default connection.
+func (c Connection) DatabaseConnection() string {
+	return laravel.ScalarString(c.config[keyConnection])
+}
+
+// JobsTable is a database queue's table, without the connection's prefix.
+func (c Connection) JobsTable() string {
+	return cmp.Or(laravel.ScalarString(c.config[keyTable]), defaultJobsTable)
+}
 
 // queryCloser is the slice of a database handle the probe uses.
 type queryCloser interface {
@@ -34,15 +45,15 @@ type databaseProbe struct {
 	cut    cutoffs
 }
 
-func openDatabaseProbe(ctx context.Context, p *laravel.Project, conn Connection) (Probe, error) {
-	db, err := dbconn.Open(ctx, p, laravel.ScalarString(conn.config[keyConnection]))
+func openDatabaseProbe(ctx context.Context, p *laravel.Project, conn Connection) (*databaseProbe, error) {
+	handle, err := dbconn.Open(ctx, p, conn.DatabaseConnection())
 	if err != nil {
 		return nil, fmt.Errorf("open queue database: %w", err)
 	}
 
-	table := db.Prefix + cmp.Or(laravel.ScalarString(conn.config[keyTable]), DefaultJobsTable)
+	table := handle.Prefix + conn.JobsTable()
 
-	return &databaseProbe{db: db, driver: db.Driver, table: table, cut: conn.cut}, nil
+	return &databaseProbe{db: handle, driver: handle.Driver, table: table, cut: conn.cut}, nil
 }
 
 // Depths counts every queue in one statement, served by Laravel's
@@ -106,15 +117,24 @@ func depthQuery(driver dbconn.Driver, table string, queues int) string {
 	)
 }
 
-func scanDepths(rows *sql.Rows) (counts map[string]Depth, err error) {
-	defer func() { err = errors.Join(err, rows.Close()) }()
+func scanDepths(rows *sql.Rows) (map[string]Depth, error) {
+	counts, err := readDepths(rows)
+	closeErr := rows.Close()
 
-	counts = map[string]Depth{}
+	if err != nil || closeErr != nil {
+		return nil, errors.Join(err, closeErr)
+	}
+
+	return counts, nil
+}
+
+func readDepths(rows *sql.Rows) (map[string]Depth, error) {
+	counts := map[string]Depth{}
 
 	for rows.Next() {
 		var depth Depth
 
-		err = rows.Scan(&depth.Queue, &depth.Pending, &depth.Reserved, &depth.Delayed)
+		err := rows.Scan(&depth.Queue, &depth.Pending, &depth.Reserved, &depth.Delayed)
 		if err != nil {
 			return nil, fmt.Errorf("scan queue depth: %w", err)
 		}
@@ -122,7 +142,7 @@ func scanDepths(rows *sql.Rows) (counts map[string]Depth, err error) {
 		counts[depth.Queue] = depth
 	}
 
-	err = rows.Err()
+	err := rows.Err()
 	if err != nil {
 		return nil, fmt.Errorf("read queue depths: %w", err)
 	}

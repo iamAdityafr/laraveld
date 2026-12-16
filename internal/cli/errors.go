@@ -85,7 +85,15 @@ func flagError(cmd *cobra.Command, err error, pointers map[string]string) error 
 }
 
 func invalid(err error) *UsageError {
-	return &UsageError{Advice: Advice{}, Err: err}
+	return &UsageError{Advice: noAdvice(), Err: err}
+}
+
+func notFound(err error) *NotFoundError {
+	return &NotFoundError{Advice: noAdvice(), Err: err}
+}
+
+func noAdvice() Advice {
+	return Advice{Alternatives: nil, Hints: nil}
 }
 
 type outcome struct {
@@ -126,5 +134,5 @@ func adviceOf(err error) Advice {
 		return advised.advice()
 	}
 
-	return Advice{}
+	return noAdvice()
 }

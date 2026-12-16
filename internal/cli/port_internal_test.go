@@ -9,8 +9,11 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/serve"
@@ -43,9 +46,9 @@ func TestResolvePort(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		got, err := ResolvePort(tc.flag, func(key string) string { return tc.env[key] }, keys, 8000)
+		got, err := resolvePort(tc.flag, func(key string) string { return tc.env[key] }, keys, 8000)
 		if got != tc.want || !errors.Is(err, tc.err) {
-			t.Errorf("%s: ResolvePort = %d, %v; want %d, %v", tc.name, got, err, tc.want, tc.err)
+			t.Errorf("%s: resolvePort = %d, %v; want %d, %v", tc.name, got, err, tc.want, tc.err)
 		}
 	}
 }
@@ -56,7 +59,7 @@ func TestAppEnvPrefersTheProcessEnvironment(t *testing.T) {
 	root := t.TempDir()
 	testfs.Write(t, filepath.Join(root, laravel.DotEnv), "OCTANE_PORT=8100\nSERVER_PORT=8400\n")
 
-	project := laravel.New(root, laravel.Options{EnvName: "", PHPBin: "", Cache: nil})
+	project := laravel.New(root, laravel.Options{EnvName: "", PHP: nil, Cache: nil})
 	lookup := appEnv(func(key string) string { return map[string]string{octanePortKey: "9000"}[key] }, project)
 
 	if got := lookup(octanePortKey); got != "9000" {
@@ -72,16 +75,16 @@ func TestPortHolder(t *testing.T) {
 	t.Parallel()
 
 	proc := fstest.MapFS{
-		"net/tcp": {Data: []byte(procTCPHeader +
+		procTCP: procFile(procTCPHeader +
 			"   0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1\n" +
-			"   1: 0100007F:1F40 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 4343 1\n")},
-		"net/tcp6":     {Data: []byte(procTCPHeader)},
-		"self/fd/3":    {Data: []byte("socket:[4242]"), Mode: fs.ModeSymlink},
-		"77/fd/0":      {Data: []byte("/dev/null"), Mode: fs.ModeSymlink},
-		"77/fd/4":      {Data: []byte("socket:[4343]"), Mode: fs.ModeSymlink},
-		"77/cmdline":   {Data: []byte("php\x00artisan\x00tinker\x00")},
-		"4123/fd/9":    {Data: []byte("socket:[4242]"), Mode: fs.ModeSymlink},
-		"4123/cmdline": {Data: []byte("php\x00artisan\x00serve\x00")},
+			"   1: 0100007F:1F40 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 4343 1\n"),
+		procTCP6:       procFile(procTCPHeader),
+		"self/fd/3":    procLink("socket:[4242]"),
+		"77/fd/0":      procLink("/dev/null"),
+		"77/fd/4":      procLink("socket:[4343]"),
+		"77/cmdline":   procFile("php\x00artisan\x00tinker\x00"),
+		"4123/fd/9":    procLink("socket:[4242]"),
+		"4123/cmdline": procFile("php\x00artisan\x00serve\x00"),
 	}
 
 	holder, found := portHolder(proc, 8000)
@@ -99,7 +102,7 @@ func TestCheckPortFreeNamesTheHolder(t *testing.T) {
 
 	listener, port := listen(t)
 
-	err := checkPortFree(defaultHost, port)
+	err := checkPortFree(t.Context(), defaultHost, port)
 	if !errors.Is(err, errPortInUse) {
 		t.Fatalf("err = %v, want the port in use", err)
 	}
@@ -113,31 +116,56 @@ func TestCheckPortFreeNamesTheHolder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = checkPortFree(defaultHost, port)
+	err = checkPortFree(t.Context(), defaultHost, port)
 	if err != nil {
 		t.Fatalf("a released port: %v", err)
 	}
 }
 
+// testPortBase and testPortSpan bound the ports testPort hands out: below
+// the kernel's ephemeral range, which listening on port 0 and outgoing
+// connections draw from, so no other test of the run is given one of them.
+const (
+	testPortBase = 20000
+	testPortSpan = 12000
+)
+
+//nolint:gochecknoglobals // the one sequence of test ports every test of the package draws from
+var testPorts atomic.Int64
+
+// listen listens on a port that no other test of this process is handed.
 func listen(t *testing.T) (net.Listener, int) {
 	t.Helper()
 
-	listener, err := net.Listen("tcp", net.JoinHostPort(defaultHost, "0"))
-	if err != nil {
-		t.Fatal(err)
+	offset := int64(os.Getpid()) % testPortSpan
+
+	for range testPortSpan {
+		port := testPortBase + int((offset+testPorts.Add(1))%testPortSpan)
+
+		listener, err := new(
+			net.ListenConfig,
+		).Listen(t.Context(), "tcp", net.JoinHostPort(defaultHost, strconv.Itoa(port)))
+		if errors.Is(err, syscall.EADDRINUSE) {
+			continue
+		}
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		t.Cleanup(func() { _ = listener.Close() })
+
+		return listener, port
 	}
 
-	t.Cleanup(func() { _ = listener.Close() })
+	t.Fatalf("no free port in %d-%d", testPortBase, testPortBase+testPortSpan)
 
-	addr, ok := listener.Addr().(*net.TCPAddr)
-	if !ok {
-		t.Fatalf("listener address %v is not TCP", listener.Addr())
-	}
-
-	return listener, addr.Port
+	return nil, 0
 }
 
-func freePort(t *testing.T) int {
+// testPort is a port that is free now and that no other test of this
+// process is handed.
+func testPort(t *testing.T) int {
 	t.Helper()
 
 	listener, port := listen(t)
@@ -148,4 +176,12 @@ func freePort(t *testing.T) int {
 	}
 
 	return port
+}
+
+func procFile(content string) *fstest.MapFile {
+	return &fstest.MapFile{Data: []byte(content), Mode: 0, ModTime: time.Time{}, Sys: nil}
+}
+
+func procLink(target string) *fstest.MapFile {
+	return &fstest.MapFile{Data: []byte(target), Mode: fs.ModeSymlink, ModTime: time.Time{}, Sys: nil}
 }

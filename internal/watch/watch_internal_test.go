@@ -8,41 +8,32 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stubbedev/laraveld/internal/laravel"
+	"github.com/stubbedev/laraveld/internal/testfs"
+	"github.com/stubbedev/laraveld/internal/testwait"
 )
 
 const (
-	testDebounce   = 50 * time.Millisecond
-	receiveTimeout = 10 * time.Second
-	burstSize      = 500
+	testDebounce = 50 * time.Millisecond
+	burstSize    = 500
+	appDir       = "app"
+	firstFile    = "app/a.php"
 )
 
 func writeFile(t *testing.T, root, rel string) string {
 	t.Helper()
 
-	name := filepath.Join(root, filepath.FromSlash(rel))
+	testfs.WriteTree(t, root, map[string]string{rel: rel})
 
-	err := os.MkdirAll(filepath.Dir(name), 0o750)
-	if err != nil {
-		t.Fatalf("create parent of %s: %v", name, err)
-	}
-
-	err = os.WriteFile(name, []byte(rel), 0o600)
-	if err != nil {
-		t.Fatalf("write %s: %v", name, err)
-	}
-
-	return name
+	return filepath.Join(root, filepath.FromSlash(rel))
 }
 
 func mkdir(t *testing.T, root, rel string) string {
 	t.Helper()
 
 	name := filepath.Join(root, filepath.FromSlash(rel))
-
-	err := os.MkdirAll(name, 0o750)
-	if err != nil {
-		t.Fatalf("create %s: %v", name, err)
-	}
+	testfs.Mkdir(t, name)
 
 	return name
 }
@@ -50,37 +41,31 @@ func mkdir(t *testing.T, root, rel string) string {
 func startWatcher(t *testing.T, opts Options) *watcher {
 	t.Helper()
 
-	w, err := start(t.Context(), opts)
+	started, err := newWatcher(t.Context(), opts)
 	if err != nil {
-		t.Fatalf("start(%+v) = %v", opts, err)
+		t.Fatalf("newWatcher(%+v) = %v", opts, err)
 	}
 
-	return w
+	return started
 }
 
 func appOptions(root string, debounce time.Duration, exclude ...string) Options {
-	return Options{Root: root, Include: []string{"app"}, Exclude: exclude, Debounce: debounce}
+	return Options{Root: root, Include: []string{appDir}, Exclude: exclude, Debounce: debounce}
 }
 
 func receive(t *testing.T, batches <-chan Batch) Batch {
 	t.Helper()
 
-	select {
-	case b, ok := <-batches:
-		if !ok {
-			t.Fatal("batch channel closed")
-		}
-
-		if b.Err != nil {
-			t.Fatalf("watch failed: %v", b.Err)
-		}
-
-		return b
-	case <-time.After(receiveTimeout):
-		t.Fatalf("no batch within %s", receiveTimeout)
-
-		return Batch{}
+	batch, ok := testwait.Receive(t, batches)
+	if !ok {
+		t.Fatal("batch channel closed")
 	}
+
+	if batch.Err != nil {
+		t.Fatalf("watch failed: %v", batch.Err)
+	}
+
+	return batch
 }
 
 func receiveAll(t *testing.T, batches <-chan Batch, want ...string) []string {
@@ -96,46 +81,34 @@ func receiveAll(t *testing.T, batches <-chan Batch, want ...string) []string {
 }
 
 func containsAll(paths, want []string) bool {
-	for _, w := range want {
-		if !slices.Contains(paths, w) {
-			return false
-		}
-	}
-
-	return true
+	return !slices.ContainsFunc(want, func(path string) bool { return !slices.Contains(paths, path) })
 }
 
 func assertQuiet(t *testing.T, batches <-chan Batch, wait time.Duration) {
 	t.Helper()
 
 	select {
-	case b := <-batches:
-		t.Errorf("unexpected batch %q (err %v)", b.Paths, b.Err)
+	case batch := <-batches:
+		t.Errorf("unexpected batch %q (err %v)", batch.Paths, batch.Err)
 	case <-time.After(wait):
 	}
 }
 
-func watchesUnder(w *watcher, dir string) []string {
-	var under []string
-
-	for _, p := range w.fs.WatchList() {
-		if p == dir || strings.HasPrefix(p, dir+string(filepath.Separator)) {
-			under = append(under, p)
-		}
-	}
-
-	return under
+func watchesUnder(watched *watcher, dir string) []string {
+	return slices.DeleteFunc(watched.fs.WatchList(), func(name string) bool {
+		return name != dir && !strings.HasPrefix(name, dir+string(filepath.Separator))
+	})
 }
 
 func TestFileLifecycleIsReported(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	mkdir(t, root, "app")
-	w := startWatcher(t, appOptions(root, testDebounce))
+	mkdir(t, root, appDir)
+	watched := startWatcher(t, appOptions(root, testDebounce))
 
-	original := filepath.Join(root, "app", "a.php")
-	renamed := filepath.Join(root, "app", "b.php")
+	original := filepath.Join(root, filepath.FromSlash(firstFile))
+	renamed := filepath.Join(root, appDir, "b.php")
 
 	steps := []struct {
 		name string
@@ -145,17 +118,17 @@ func TestFileLifecycleIsReported(t *testing.T) {
 		{
 			name: "create",
 			act:  func() error { return os.WriteFile(original, []byte("a"), 0o600) },
-			want: []string{"app/a.php"},
+			want: []string{firstFile},
 		},
 		{
 			name: "modify",
 			act:  func() error { return os.WriteFile(original, []byte("b"), 0o600) },
-			want: []string{"app/a.php"},
+			want: []string{firstFile},
 		},
 		{
 			name: "rename",
 			act:  func() error { return os.Rename(original, renamed) },
-			want: []string{"app/a.php", "app/b.php"},
+			want: []string{firstFile, "app/b.php"},
 		},
 		{name: "delete", act: func() error { return os.Remove(renamed) }, want: []string{"app/b.php"}},
 	}
@@ -166,7 +139,7 @@ func TestFileLifecycleIsReported(t *testing.T) {
 			t.Fatalf("%s: %v", step.name, err)
 		}
 
-		receiveAll(t, w.out, step.want...)
+		receiveAll(t, watched.out, step.want...)
 	}
 }
 
@@ -176,8 +149,8 @@ func TestBurstIsOneBatch(t *testing.T) {
 	const debounce = 300 * time.Millisecond
 
 	root := t.TempDir()
-	mkdir(t, root, "app")
-	w := startWatcher(t, appOptions(root, debounce))
+	mkdir(t, root, appDir)
+	watched := startWatcher(t, appOptions(root, debounce))
 
 	want := make([]string, 0, burstSize)
 	for i := range burstSize {
@@ -186,12 +159,12 @@ func TestBurstIsOneBatch(t *testing.T) {
 		want = append(want, rel)
 	}
 
-	got := receive(t, w.out)
+	got := receive(t, watched.out)
 	if !slices.Equal(got.Paths, want) {
 		t.Errorf("burst batch has %d paths, want the %d written", len(got.Paths), len(want))
 	}
 
-	assertQuiet(t, w.out, 3*debounce)
+	assertQuiet(t, watched.out, 3*debounce)
 }
 
 func TestNewDirectoriesAreWatchedAndExcludesAreNot(t *testing.T) {
@@ -199,10 +172,10 @@ func TestNewDirectoriesAreWatchedAndExcludesAreNot(t *testing.T) {
 
 	root := t.TempDir()
 	mkdir(t, root, "app/cache/sub")
-	excluded := filepath.Join(root, "app", "cache")
-	w := startWatcher(t, appOptions(root, testDebounce, "app/cache", "*.log"))
+	excluded := filepath.Join(root, appDir, "cache")
+	watched := startWatcher(t, appOptions(root, testDebounce, "app/cache", "*.log"))
 
-	if got := watchesUnder(w, excluded); len(got) != 0 {
+	if got := watchesUnder(watched, excluded); len(got) != 0 {
 		t.Fatalf("excluded directory holds watches at start: %q", got)
 	}
 
@@ -212,20 +185,20 @@ func TestNewDirectoriesAreWatchedAndExcludesAreNot(t *testing.T) {
 	writeFile(t, root, "app/cache/later/z.php")
 	writeFile(t, root, "app/sentinel.php")
 
-	seen := receiveAll(t, w.out, "app/new/deep/x.php", "app/sentinel.php")
-	for _, p := range seen {
-		if strings.HasPrefix(p, "app/cache") || strings.HasSuffix(p, ".log") {
-			t.Errorf("excluded path %q reported", p)
+	seen := receiveAll(t, watched.out, "app/new/deep/x.php", "app/sentinel.php")
+	for _, path := range seen {
+		if strings.HasPrefix(path, "app/cache") || strings.HasSuffix(path, ".log") {
+			t.Errorf("excluded path %q reported", path)
 		}
 	}
 
-	if got := watchesUnder(w, excluded); len(got) != 0 {
+	if got := watchesUnder(watched, excluded); len(got) != 0 {
 		t.Errorf("excluded directory holds watches: %q", got)
 	}
 
-	deep := filepath.Join(root, "app", "new", "deep")
-	if !slices.Contains(w.fs.WatchList(), deep) {
-		t.Errorf("new directory %s holds no watch; watches: %q", deep, w.fs.WatchList())
+	deep := filepath.Join(root, appDir, "new", "deep")
+	if !slices.Contains(watched.fs.WatchList(), deep) {
+		t.Errorf("new directory %s holds no watch; watches: %q", deep, watched.fs.WatchList())
 	}
 }
 
@@ -235,10 +208,10 @@ func TestRemovedDirectoriesDropTheirWatches(t *testing.T) {
 	root := t.TempDir()
 	deleted := mkdir(t, root, "app/deleted/sub")
 	moved := mkdir(t, root, "app/moved/sub")
-	w := startWatcher(t, appOptions(root, testDebounce))
+	watched := startWatcher(t, appOptions(root, testDebounce))
 
 	for _, dir := range []string{deleted, moved} {
-		if !slices.Contains(w.fs.WatchList(), dir) {
+		if !slices.Contains(watched.fs.WatchList(), dir) {
 			t.Fatalf("%s holds no watch at start", dir)
 		}
 	}
@@ -253,10 +226,10 @@ func TestRemovedDirectoriesDropTheirWatches(t *testing.T) {
 		t.Fatalf("move %s: %v", moved, err)
 	}
 
-	receiveAll(t, w.out, "app/deleted", "app/moved")
+	receiveAll(t, watched.out, "app/deleted", "app/moved")
 
 	for _, dir := range []string{filepath.Dir(deleted), filepath.Dir(moved), filepath.Join(root, "outside")} {
-		if got := watchesUnder(w, dir); len(got) != 0 {
+		if got := watchesUnder(watched, dir); len(got) != 0 {
 			t.Errorf("%s still holds watches: %q", dir, got)
 		}
 	}
@@ -266,9 +239,9 @@ func TestMissingIncludesArePickedUp(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	w := startWatcher(t, Options{
+	watched := startWatcher(t, Options{
 		Root:     root,
-		Include:  []string{"lang", "resources/views", ".env"},
+		Include:  []string{"lang", "resources/views", laravel.DotEnv},
 		Exclude:  nil,
 		Debounce: testDebounce,
 	})
@@ -277,12 +250,12 @@ func TestMissingIncludesArePickedUp(t *testing.T) {
 	writeFile(t, root, "resources/js/app.js")
 	writeFile(t, root, "resources/views/emails/welcome.blade.php")
 	writeFile(t, root, "lang/en/auth.php")
-	writeFile(t, root, ".env")
+	writeFile(t, root, laravel.DotEnv)
 
-	seen := receiveAll(t, w.out, "resources/views/emails/welcome.blade.php", "lang/en/auth.php", ".env")
-	for _, p := range seen {
-		if p == "README.md" || strings.HasPrefix(p, "resources/js") {
-			t.Errorf("path outside the includes reported: %q", p)
+	seen := receiveAll(t, watched.out, "resources/views/emails/welcome.blade.php", "lang/en/auth.php", laravel.DotEnv)
+	for _, path := range seen {
+		if path == "README.md" || strings.HasPrefix(path, "resources/js") {
+			t.Errorf("path outside the includes reported: %q", path)
 		}
 	}
 }
@@ -293,40 +266,41 @@ func TestBusyConsumerGetsOneMergedBatch(t *testing.T) {
 	const bursts = 3
 
 	root := t.TempDir()
-	mkdir(t, root, "app")
-	w := startWatcher(t, appOptions(root, testDebounce))
+	mkdir(t, root, appDir)
+	watched := startWatcher(t, appOptions(root, testDebounce))
 
 	want := make([]string, 0, bursts)
 	for i := range bursts {
 		rel := fmt.Sprintf("app/burst%d.php", i)
 		writeFile(t, root, rel)
 		want = append(want, rel)
+
 		time.Sleep(4 * testDebounce)
 	}
 
-	got := receive(t, w.out)
+	got := receive(t, watched.out)
 	if !slices.Equal(got.Paths, want) {
 		t.Errorf("merged batch = %q, want %q", got.Paths, want)
 	}
 
-	assertQuiet(t, w.out, 4*testDebounce)
+	assertQuiet(t, watched.out, 4*testDebounce)
 }
 
 func TestStartPublicChannel(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	mkdir(t, root, "app")
+	mkdir(t, root, appDir)
 
 	batches, err := Start(t.Context(), appOptions(root, testDebounce))
 	if err != nil {
 		t.Fatalf("Start = %v", err)
 	}
 
-	writeFile(t, root, "app/a.php")
+	writeFile(t, root, firstFile)
 
 	got := receive(t, batches)
-	if !slices.Equal(got.Paths, []string{"app/a.php"}) || got.At.IsZero() {
+	if !slices.Equal(got.Paths, []string{firstFile}) || got.At.IsZero() {
 		t.Errorf("batch = %+v, want app/a.php with a closing time", got)
 	}
 }

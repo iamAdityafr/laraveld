@@ -46,32 +46,6 @@ type Workers struct {
 	EnvName    string
 }
 
-// argv is the command line of a new worker of g, given the depths of g's
-// queues.
-func (w Workers) argv(g Group, depths []Depth) []string {
-	queues := w.Connection.spec.workerQueues(g.queues, depths)
-
-	argv := slices.Concat(w.Command, []string{
-		workCommand,
-		w.Connection.name,
-		option("queue", strings.Join(queues, queueSeparator)),
-		option("sleep", strconv.Itoa(int(g.sleep))),
-		option("tries", strconv.Itoa(g.tries)),
-		option("timeout", strconv.Itoa(int(g.timeout))),
-		option("memory", strconv.Itoa(g.memory)),
-	})
-
-	if g.maxTime > 0 {
-		argv = append(argv, option("max-time", strconv.Itoa(int(g.maxTime))))
-	}
-
-	if w.EnvName != "" {
-		argv = append(argv, option("env", w.EnvName))
-	}
-
-	return argv
-}
-
 func option(name, value string) string { return "--" + name + "=" + value }
 
 // Env is the environment of a worker started from environ. A FrankenPHP
@@ -103,6 +77,32 @@ func (w Workers) Env(environ []string) []string {
 	}
 
 	return out
+}
+
+// argv is the command line of a new worker of group, given the depths of
+// its queues.
+func (w Workers) argv(group Group, depths []Depth) []string {
+	queues := w.Connection.spec.workerQueues(group.queues, depths)
+
+	argv := slices.Concat(w.Command, []string{
+		workCommand,
+		w.Connection.name,
+		option("queue", strings.Join(queues, queueSeparator)),
+		option("sleep", strconv.Itoa(int(group.sleep))),
+		option("tries", strconv.Itoa(group.tries)),
+		option("timeout", strconv.Itoa(int(group.timeout))),
+		option("memory", strconv.Itoa(group.memory)),
+	})
+
+	if group.maxTime > 0 {
+		argv = append(argv, option("max-time", strconv.Itoa(int(group.maxTime))))
+	}
+
+	if w.EnvName != "" {
+		argv = append(argv, option("env", w.EnvName))
+	}
+
+	return argv
 }
 
 func lastIndexWithPrefix(entries []string, prefix string) int {

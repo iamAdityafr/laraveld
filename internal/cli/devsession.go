@@ -9,9 +9,10 @@ import (
 	"time"
 
 	"github.com/stubbedev/laraveld/internal/queue"
-	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/rundir"
 	"github.com/stubbedev/laraveld/internal/stack"
 	"github.com/stubbedev/laraveld/internal/supervise"
+	"github.com/stubbedev/laraveld/version"
 )
 
 const restartTimeout = time.Minute
@@ -21,58 +22,75 @@ var errUnknownOp = errors.New("unknown operation")
 type devOwner struct {
 	root    string
 	command string
-	parts   []runtime.Part
+	parts   []rundir.Part
 }
 
 type devSession struct {
-	session  *runtime.Session
+	session  *rundir.Session
 	restarts chan stack.Restart
 }
 
 type partChange struct {
 	name  string
-	apply func(runtime.Part) runtime.Part
+	apply func(rundir.Part) rundir.Part
+}
+
+type appRuntime struct {
+	root string
+	dir  string
 }
 
 func runtimeDir(env *Env, root string) (string, error) {
-	home, err := runtime.StateHome(env.process.getenv)
+	home, err := rundir.StateHome(env.process.getenv)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("find the runtime directory of %s: %w", root, err)
 	}
 
-	return runtime.Dir(home, root)
+	dir, err := rundir.Dir(home, root)
+	if err != nil {
+		return "", fmt.Errorf("find the runtime directory of %s: %w", root, err)
+	}
+
+	return dir, nil
 }
 
 // withDevSession runs work as the command that owns owner's parts in the
 // runtime directory of its app, answering control requests while it runs,
 // and removes what it wrote there once work returns. A stop request ends the
 // ctx work gets, while requests are answered until work returns.
-func withDevSession(ctx context.Context, env *Env, owner devOwner, work func(context.Context, *devSession) error) error {
+func withDevSession(
+	ctx context.Context,
+	env *Env,
+	owner devOwner,
+	work func(context.Context, *devSession) error,
+) error {
 	dir, err := runtimeDir(env, owner.root)
 	if err != nil {
 		return err
 	}
 
-	session, err := runtime.Open(ctx, dir, runtime.State{
+	session, err := rundir.Open(ctx, dir, rundir.State{
 		Root:      owner.root,
 		PID:       os.Getpid(),
 		Command:   owner.command,
 		StartedAt: time.Now().UTC(),
 		Parts:     owner.parts,
 	})
-	if errors.Is(err, runtime.ErrLocked) {
+	if errors.Is(err, rundir.ErrLocked) {
 		return &ConflictError{
-			Advice: Advice{Alternatives: nil, Hints: []string{"run `" + programName + " " + statusName + "` to see it"}},
-			Err:    fmt.Errorf("a part of %s: %w", owner.root, err),
+			Alternatives: nil,
+			Hints:        []string{"run `" + version.Name + " " + statusName + "` to see it"},
+			Err:          fmt.Errorf("a part of %s: %w", owner.root, err),
 		}
 	}
 
 	if err != nil {
-		return err
+		return fmt.Errorf("open the runtime directory of %s: %w", owner.root, err)
 	}
 
 	dev := &devSession{session: session, restarts: make(chan stack.Restart)}
 	workCtx, stop := context.WithCancel(ctx)
+
 	defer stop()
 
 	session.Serve(ctx, dev.handler(stop))
@@ -97,53 +115,56 @@ func (d *devSession) observe(event fmt.Stringer) error {
 		return nil
 	}
 
-	return d.session.State().Update(change.name, change.apply)
+	err := d.session.State().Update(change.name, change.apply)
+	if err != nil {
+		return fmt.Errorf("record the state of %s: %w", change.name, err)
+	}
+
+	return nil
 }
 
-func (d *devSession) handler(stop context.CancelFunc) runtime.Handler {
-	return func(ctx context.Context, req runtime.Request) runtime.Response {
+func (d *devSession) handler(stop context.CancelFunc) rundir.Handler {
+	return func(ctx context.Context, req rundir.Request) rundir.Response {
 		switch req.Op {
-		case runtime.OpStop:
+		case rundir.OpStop:
 			stop()
 
-			return runtime.Response{OK: true, Parts: nil, Error: nil}
-		case runtime.OpRestart:
+			return rundir.Response{OK: true, Parts: nil, Error: nil}
+		case rundir.OpRestart:
 			return d.restart(ctx, req.Names)
 		}
 
-		return runtime.Failed(fmt.Errorf("%w: %w %q", runtime.ErrBadRequest, errUnknownOp, req.Op))
+		return rundir.Failed(fmt.Errorf("%w: %w %q", rundir.ErrBadRequest, errUnknownOp, req.Op))
 	}
 }
 
-func (d *devSession) restart(ctx context.Context, names []string) runtime.Response {
+func (d *devSession) restart(ctx context.Context, names []string) rundir.Response {
 	state := d.session.State().State()
 	if len(names) == 0 {
 		names = state.Names()
 	}
 
-	for _, name := range names {
-		if _, ok := state.Find(name); !ok {
-			return runtime.Failed(fmt.Errorf("%w %q; parts: %s",
-				runtime.ErrUnknownPart, name, strings.Join(state.Names(), ", ")))
-		}
+	err := state.Missing(names)
+	if err != nil {
+		return rundir.Failed(err)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, restartTimeout)
 	defer cancel()
 
-	err := d.requestRestarts(ctx, names)
+	err = d.requestRestarts(ctx, names)
 	if err != nil {
-		return runtime.Failed(err)
+		return rundir.Failed(err)
 	}
 
-	state, err = d.session.State().Await(ctx, func(state runtime.State) bool {
+	state, err = d.session.State().Await(ctx, func(state rundir.State) bool {
 		return allRunning(partsNamed(state, names))
 	})
 	if err != nil {
-		return runtime.Failed(fmt.Errorf("restart %s: %w", strings.Join(names, ", "), err))
+		return rundir.Failed(fmt.Errorf("restart %s: %w", strings.Join(names, ", "), err))
 	}
 
-	return runtime.Response{OK: true, Parts: partsNamed(state, names), Error: nil}
+	return rundir.Response{OK: true, Parts: partsNamed(state, names), Error: nil}
 }
 
 func (d *devSession) requestRestarts(ctx context.Context, names []string) error {
@@ -170,8 +191,8 @@ func (d *devSession) requestRestarts(ctx context.Context, names []string) error 
 	return nil
 }
 
-func partsNamed(state runtime.State, names []string) []runtime.Part {
-	parts := make([]runtime.Part, 0, len(names))
+func partsNamed(state rundir.State, names []string) []rundir.Part {
+	parts := make([]rundir.Part, 0, len(names))
 
 	for _, name := range names {
 		if part, ok := state.Find(name); ok {
@@ -182,16 +203,6 @@ func partsNamed(state runtime.State, names []string) []runtime.Part {
 	return parts
 }
 
-func allRunning(parts []runtime.Part) bool {
-	for _, part := range parts {
-		if part.State != runtime.PhaseRunning {
-			return false
-		}
-	}
-
-	return true
-}
-
 func changeOf(event fmt.Stringer) (partChange, bool) {
 	switch event := event.(type) {
 	case supervise.Event:
@@ -199,58 +210,64 @@ func changeOf(event fmt.Stringer) (partChange, bool) {
 	case groupEvent:
 		return queueChange(event)
 	case stack.Event:
-		return partChange{name: event.Name, apply: func(part runtime.Part) runtime.Part {
+		return partChange{name: event.Name, apply: func(part rundir.Part) rundir.Part {
 			return part.GiveUp(event.Error)
 		}}, true
 	}
 
-	return partChange{}, false
+	return partChange{name: "", apply: nil}, false
 }
 
-func supervisedChange(event supervise.Event) func(runtime.Part) runtime.Part {
+func supervisedChange(event supervise.Event) func(rundir.Part) rundir.Part {
 	switch event.Kind {
 	case supervise.Started:
-		return func(part runtime.Part) runtime.Part { return part.Start(event.PID) }
+		return func(part rundir.Part) rundir.Part { return part.Start(event.PID) }
 	case supervise.Restarted:
-		return func(part runtime.Part) runtime.Part {
+		return func(part rundir.Part) rundir.Part {
 			return part.Restart(event.PID, event.At, restartReason(event))
 		}
 	case supervise.Exited:
-		return func(part runtime.Part) runtime.Part { return part.Exit(event.Code) }
+		return func(part rundir.Part) rundir.Part { return part.Exit(event.Code) }
 	case supervise.Backoff:
-		return func(part runtime.Part) runtime.Part {
+		return func(part rundir.Part) rundir.Part {
 			return part.Backoff(event.At.Add(time.Duration(event.Delay)))
 		}
 	case supervise.GaveUp:
-		return func(part runtime.Part) runtime.Part {
+		return func(part rundir.Part) rundir.Part {
 			return part.GiveUp(fmt.Sprintf("crashed %d times in a row", event.Crashes))
 		}
 	case supervise.Stopped:
-		return runtime.Part.Stop
+		return rundir.Part.Stop
 	}
 
-	return func(part runtime.Part) runtime.Part { return part }
+	return func(part rundir.Part) rundir.Part { return part }
 }
 
 func queueChange(event groupEvent) (partChange, bool) {
 	switch {
 	case event.Status != nil:
-		counts := runtime.QueueCounts{
+		counts := rundir.QueueCounts{
 			Workers:  event.Workers,
 			Draining: event.Draining,
 			Pending:  event.Pending,
 			Reserved: event.Running,
-			Delayed:  event.Status.Delayed,
+			Delayed:  event.Delayed,
 		}
 
-		return partChange{name: event.Name, apply: func(part runtime.Part) runtime.Part { return part.Measure(counts) }}, true
+		return partChange{
+			name:  event.Name,
+			apply: func(part rundir.Part) rundir.Part { return part.Measure(counts) },
+		}, true
 	case event.Kind == queue.EventPaused:
 		until := event.At.Add(time.Duration(event.Delay))
 
-		return partChange{name: event.Name, apply: func(part runtime.Part) runtime.Part { return part.Backoff(until) }}, true
+		return partChange{
+			name:  event.Name,
+			apply: func(part rundir.Part) rundir.Part { return part.Backoff(until) },
+		}, true
 	}
 
-	return partChange{}, false
+	return partChange{name: "", apply: nil}, false
 }
 
 func restartReason(event supervise.Event) string {

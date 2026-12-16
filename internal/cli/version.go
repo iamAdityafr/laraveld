@@ -13,11 +13,13 @@ type versionResult struct {
 	Version string `json:"version"`
 }
 
+const versionName = "version"
+
 func newVersionCmd(env *Env) *cobra.Command {
 	cmd := new(cobra.Command)
-	cmd.Use = "version"
-	cmd.Short = "Print the " + programName + " version"
-	cmd.Example = "  " + programName + " version\n  " + programName + " version --json"
+	cmd.Use = versionName
+	cmd.Short = "Print the " + version.Name + " version"
+	cmd.Example = "  " + version.Name + " " + versionName + "\n  " + version.Name + " " + versionName + " --" + jsonFlag
 	cmd.Args = noArgs
 	cmd.RunE = func(*cobra.Command, []string) error {
 		return env.Output().Result(versionResult{Version: version.Version}, func(w io.Writer) {
@@ -29,5 +31,5 @@ func newVersionCmd(env *Env) *cobra.Command {
 }
 
 func versionString() string {
-	return programName + " " + version.Version
+	return version.Name + " " + version.Version
 }

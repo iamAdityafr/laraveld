@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
+	"github.com/stubbedev/laraveld/internal/laravel/laraveltest"
 	"github.com/stubbedev/laraveld/internal/serve"
 	"github.com/stubbedev/laraveld/internal/testfs"
 	"github.com/stubbedev/laraveld/internal/ws"
@@ -16,52 +17,51 @@ import (
 
 const invalidConfig = `{"queue": {"groups": {"media": {"min": 3, "max": 2}}}}`
 
-func appWithConfig(t *testing.T, content string) (root, path string) {
+func appWithConfig(t *testing.T, content string) string {
 	t.Helper()
 
-	root, _ = laravelApp(t)
-	path = filepath.Join(root, devconfig.FileName)
-	testfs.Write(t, path, content)
+	root := laraveltest.App(t, nil)
+	testfs.Write(t, configFile(root), content)
 
-	return root, path
+	return root
 }
 
-func TestConfigPrintsDetectionAndFilesRead(t *testing.T) {
-	t.Parallel()
+func configFile(root string) string {
+	return filepath.Join(root, devconfig.FileName)
+}
 
-	root, path := appWithConfig(t, `{"serve": {"server": "artisan"}, "ws": {"run": "node ws.js --port {port}"}}`)
+func configOf(t *testing.T, root string) effectiveConfig {
+	t.Helper()
 
-	got, _ := runFake(t, "-C", root, "--json", configName)
+	got := runFake(t, "-C", root, jsonArg, configName)
 	if got.exit != exitOK {
 		t.Fatalf("exit = %d, stderr = %s", got.exit, got.stderr)
 	}
 
-	var effective struct {
-		Serve struct {
-			Server       string `json:"server"`
-			DetectedFrom string `json:"detected_from"`
-			Workers      int    `json:"workers"`
-			Port         int    `json:"port"`
-		} `json:"serve"`
-		WS struct {
-			Server       string   `json:"server"`
-			DetectedFrom string   `json:"detected_from"`
-			Run          []string `json:"run"`
-			Port         int      `json:"port"`
-		} `json:"ws"`
-		Files []string `json:"files"`
-	}
+	var effective effectiveConfig
 
 	err := json.Unmarshal([]byte(got.stdout), &effective)
 	if err != nil {
 		t.Fatalf("decode %s: %v", got.stdout, err)
 	}
 
-	wantServePort, wantWSPort := serve.Artisan().DefaultPort, ws.DefaultPort
+	return effective
+}
+
+func TestConfigPrintsDetectionAndFilesRead(t *testing.T) {
+	t.Parallel()
+
+	root := appWithConfig(t, `{"serve": {"server": "artisan"}, "ws": {"run": "node ws.js --port {port}"}}`)
+	path := configFile(root)
+
+	effective := configOf(t, root)
+	wantServePort, wantWSPort := serve.DefaultPort, ws.DefaultPort
 
 	detected := effective.Serve
-	if detected.Server != string(devconfig.ServerArtisan) || !strings.Contains(detected.DetectedFrom, devconfig.FileName) ||
-		detected.Workers != devconfig.Defaults().Serve.Workers || detected.Port != wantServePort {
+	if detected.Server != string(devconfig.ServerArtisan) ||
+		!strings.Contains(detected.DetectedFrom, devconfig.FileName) ||
+		detected.Workers != devconfig.Defaults().Serve.Workers ||
+		detected.Port != wantServePort {
 		t.Errorf("serve = %+v, want artisan from %s with the default workers on %d", detected, devconfig.FileName,
 			wantServePort)
 	}
@@ -80,24 +80,9 @@ func TestConfigPrintsDetectionAndFilesRead(t *testing.T) {
 func TestConfigReportsDetectionErrors(t *testing.T) {
 	t.Parallel()
 
-	root, _ := laravelApp(t)
+	root := laraveltest.App(t, nil)
 
-	got, _ := runFake(t, "-C", root, "--json", configName)
-	if got.exit != exitOK {
-		t.Fatalf("exit = %d, stderr = %s", got.exit, got.stderr)
-	}
-
-	var effective struct {
-		WS struct {
-			Error string `json:"error"`
-		} `json:"ws"`
-		Files []string `json:"files"`
-	}
-
-	err := json.Unmarshal([]byte(got.stdout), &effective)
-	if err != nil {
-		t.Fatalf("decode %s: %v", got.stdout, err)
-	}
+	effective := configOf(t, root)
 
 	if effective.WS.Error == "" || effective.Files == nil || len(effective.Files) != 0 {
 		t.Errorf("ws error %q, files %q; want the missing websocket server and an empty list", effective.WS.Error,
@@ -108,12 +93,13 @@ func TestConfigReportsDetectionErrors(t *testing.T) {
 func TestConfigCheckExitCodes(t *testing.T) {
 	t.Parallel()
 
-	valid, _ := appWithConfig(t, `{"serve": {"workers": 3}}`)
-	invalid, path := appWithConfig(t, invalidConfig)
-	none, _ := laravelApp(t)
+	valid := appWithConfig(t, `{"serve": {"workers": 3}}`)
+	invalid := appWithConfig(t, invalidConfig)
+	path := configFile(invalid)
+	none := laraveltest.App(t, nil)
 
 	for root, want := range map[string]int{valid: exitOK, none: exitOK, invalid: exitUsage} {
-		got, _ := runFake(t, "-C", root, configName, "--"+checkFlag)
+		got := runFake(t, "-C", root, configName, "--"+checkFlag)
 		if got.exit != want {
 			t.Errorf("%s: exit = %d, want %d; stderr = %s", root, got.exit, want, got.stderr)
 		}
@@ -123,7 +109,7 @@ func TestConfigCheckExitCodes(t *testing.T) {
 		}
 	}
 
-	got, _ := runFake(t, "-C", invalid, "--json", configName, "--"+checkFlag)
+	got := runFake(t, "-C", invalid, jsonArg, configName, "--"+checkFlag)
 	for _, want := range []string{`"code":"invalid_config"`, path, "/queue/groups/media/min"} {
 		if !strings.Contains(got.stderr, want) {
 			t.Errorf("stderr %q does not contain %q", got.stderr, want)
@@ -134,7 +120,7 @@ func TestConfigCheckExitCodes(t *testing.T) {
 func TestConfigSchemaIsTheCheckedInFile(t *testing.T) {
 	t.Parallel()
 
-	got, _ := runFake(t, configName, "--"+schemaFlag)
+	got := runFake(t, configName, "--"+schemaFlag)
 	if got.exit != exitOK {
 		t.Fatalf("exit = %d, stderr = %s", got.exit, got.stderr)
 	}
@@ -152,7 +138,7 @@ func TestConfigSchemaIsTheCheckedInFile(t *testing.T) {
 func TestConfigCheckAndSchemaAreExclusive(t *testing.T) {
 	t.Parallel()
 
-	got, _ := runFake(t, configName, "--"+checkFlag, "--"+schemaFlag)
+	got := runFake(t, configName, "--"+checkFlag, "--"+schemaFlag)
 	if got.exit != exitUsage {
 		t.Errorf("exit = %d, want %d", got.exit, exitUsage)
 	}
@@ -161,10 +147,11 @@ func TestConfigCheckAndSchemaAreExclusive(t *testing.T) {
 func TestInvalidConfigExitsUsage(t *testing.T) {
 	t.Parallel()
 
-	root, path := appWithConfig(t, invalidConfig)
+	root := appWithConfig(t, invalidConfig)
+	path := configFile(root)
 
 	for _, command := range [][]string{{serveName}, {wsName}, {queueName}, {configName}} {
-		got, _ := runFake(t, append([]string{"-C", root}, command...)...)
+		got := runFake(t, append([]string{"-C", root}, command...)...)
 		if got.exit != exitUsage || !strings.Contains(got.stderr, path) {
 			t.Errorf("%v: exit = %d, stderr = %q; want %d naming %s", command, got.exit, got.stderr, exitUsage, path)
 		}

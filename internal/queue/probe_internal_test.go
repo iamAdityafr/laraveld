@@ -13,64 +13,68 @@ import (
 
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/laravel/dbconn"
+	"github.com/stubbedev/laraveld/internal/laravel/laraveltest"
 	"github.com/stubbedev/laraveld/internal/resp/resptest"
-	"github.com/stubbedev/laraveld/internal/testfs"
 )
 
 const (
-	testNow           = 1_800_000_000
-	shortRetryAfter   = 90
-	longRetryAfter    = 7200
-	testRedisPrefix   = "app_"
-	testQueue         = "default"
-	testHashTagged    = "{emails}"
-	testEmptyQueue    = "empty"
-	testOtherQueue    = "other"
-	testRedisConn     = "redis"
-	testDatabaseConn  = "database"
-	jobsQueueIndex    = "jobs_queue_index"
-	createJobsTable   = `CREATE TABLE "jobs" ("id" integer primary key autoincrement not null, "queue" varchar not null, "payload" text not null, "attempts" integer not null, "reserved_at" integer, "available_at" integer not null, "created_at" integer not null)`
-	createJobsIndex   = `CREATE INDEX "` + jobsQueueIndex + `" on "jobs" ("queue")`
-	insertJob         = `INSERT INTO "jobs" ("queue", "payload", "attempts", "reserved_at", "available_at", "created_at") VALUES (?, '{}', 0, ?, ?, ?)`
+	testNow          = 1_800_000_000
+	shortRetryAfter  = 90
+	longRetryAfter   = 7200
+	testRedisPrefix  = "app_"
+	testQueue        = "default"
+	testHashTagged   = "{emails}"
+	testEmptyQueue   = "empty"
+	testOtherQueue   = "other"
+	testRedisConn    = "redis"
+	testDatabaseConn = "database"
+	jobsQueueIndex   = "jobs_queue_index"
+	createJobsTable  = `CREATE TABLE "jobs" ("id" integer primary key autoincrement not null, ` +
+		`"queue" varchar not null, "payload" text not null, "attempts" integer not null, "reserved_at" integer, ` +
+		`"available_at" integer not null, "created_at" integer not null)`
+	createJobsIndex = `CREATE INDEX "` + jobsQueueIndex + `" on "jobs" ("queue")`
+	insertJob       = `INSERT INTO "jobs" ("queue", "payload", "attempts", "reserved_at", "available_at", ` +
+		`"created_at") VALUES (?, '{}', 0, ?, ?, ?)`
 	sqliteScanPrefix  = "SCAN "
 	sqliteUsingIndex  = "USING INDEX " + jobsQueueIndex
 	phpConfigOpenTag  = "<?php return "
 	phpConfigCloseTag = ";"
 )
 
-var now = time.Unix(testNow, 0)
+func testTime() time.Time { return time.Unix(testNow, 0) }
 
 func at(offset int) float64 { return float64(testNow + offset) }
 
 func newProject(t *testing.T, queueConfig, databaseConfig string) *laravel.Project {
 	t.Helper()
 
-	dir := t.TempDir()
-	testfs.Mkdir(t, filepath.Join(dir, "config"))
-	testfs.Write(t, filepath.Join(dir, "config", "queue.php"), phpConfigOpenTag+queueConfig+phpConfigCloseTag)
-	testfs.Write(t, filepath.Join(dir, "config", "database.php"), phpConfigOpenTag+databaseConfig+phpConfigCloseTag)
-
-	return laravel.New(dir, laravel.Options{EnvName: "", PHPBin: "", Cache: nil})
+	return laraveltest.Project(t, laraveltest.Files{
+		"config/queue.php":    phpConfigOpenTag + queueConfig + phpConfigCloseTag,
+		"config/database.php": phpConfigOpenTag + databaseConfig + phpConfigCloseTag,
+	})
 }
 
 func redisProject(t *testing.T, srv *resptest.Server, retryAfter string) *laravel.Project {
 	t.Helper()
 
-	return newProject(t,
+	return newProject(
+		t,
 		`['connections' => ['redis' => ['driver' => 'redis', 'connection' => 'default', 'retry_after' => `+retryAfter+`]]]`,
-		`['redis' => ['options' => ['prefix' => '`+testRedisPrefix+`'], 'default' => ['host' => '127.0.0.1', 'port' => '`+srv.Port()+`']]]`,
+		`['redis' => ['options' => ['prefix' => '`+testRedisPrefix+`'], `+
+			`'default' => ['host' => '127.0.0.1', 'port' => '`+srv.Port()+`']]]`,
 	)
 }
 
-func newTestProbe(t *testing.T, p *laravel.Project, connection string) Probe {
+//nolint:ireturn // the probe of the connection's driver, as NewProbe returns it
+func newTestProbe(t *testing.T, project *laravel.Project, connection string) Probe {
 	t.Helper()
 
-	conn, err := LoadConnection(p, connection)
+	conn, err := LoadConnection(project, connection)
 	if err != nil {
 		t.Fatalf("LoadConnection(%s): %v", connection, err)
 	}
 
-	probe, err := NewProbe(t.Context(), p, conn)
+	probe, err := NewProbe(t.Context(), project, conn)
 	if err != nil {
 		t.Fatalf("NewProbe(%s): %v", connection, err)
 	}
@@ -83,7 +87,7 @@ func newTestProbe(t *testing.T, p *laravel.Project, connection string) Probe {
 func wantDepths(t *testing.T, probe Probe, queues []string, want []Depth) {
 	t.Helper()
 
-	got, err := probe.Depths(t.Context(), queues, now)
+	got, err := probe.Depths(t.Context(), queues, testTime())
 	if err != nil {
 		t.Fatalf("Depths(%v): %v", queues, err)
 	}
@@ -114,7 +118,7 @@ func TestRedisDepthsSortsEveryKindOfEntry(t *testing.T) {
 
 	wantDepths(t, probe, []string{testEmptyQueue, testQueue, testHashTagged}, []Depth{
 		{Queue: testEmptyQueue, Pending: 0, Reserved: 0, Delayed: 0, NextDue: time.Time{}},
-		{Queue: testQueue, Pending: 6, Reserved: 1, Delayed: 1, NextDue: now.Add(time.Minute).UTC()},
+		{Queue: testQueue, Pending: 6, Reserved: 1, Delayed: 1, NextDue: testTime().Add(time.Minute).UTC()},
 		{Queue: testHashTagged, Pending: 1, Reserved: 0, Delayed: 0, NextDue: time.Time{}},
 	})
 
@@ -135,7 +139,7 @@ func TestRedisNextDueIsTheEarliestJobNotDueYet(t *testing.T) {
 	probe := newTestProbe(t, redisProject(t, srv, "90"), testRedisConn)
 
 	wantDepths(t, probe, []string{testQueue, testEmptyQueue}, []Depth{
-		{Queue: testQueue, Pending: 1, Reserved: 0, Delayed: 2, NextDue: now.Add(2 * time.Second).UTC()},
+		{Queue: testQueue, Pending: 1, Reserved: 0, Delayed: 2, NextDue: testTime().Add(2 * time.Second).UTC()},
 		{Queue: testEmptyQueue, Pending: 0, Reserved: 0, Delayed: 0, NextDue: time.Time{}},
 	})
 
@@ -155,7 +159,12 @@ func TestRedisStaleReservationIsNeitherPendingNorReserved(t *testing.T) {
 
 	probe := newTestProbe(t, redisProject(t, srv, "7200"), testRedisConn)
 
-	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 1, Delayed: 0, NextDue: time.Time{}}})
+	wantDepths(
+		t,
+		probe,
+		[]string{testQueue},
+		[]Depth{{Queue: testQueue, Pending: 1, Reserved: 1, Delayed: 0, NextDue: time.Time{}}},
+	)
 }
 
 func TestRedisProbeKeepsItsConnectionAndReconnectsOnce(t *testing.T) {
@@ -166,13 +175,28 @@ func TestRedisProbeKeepsItsConnectionAndReconnectsOnce(t *testing.T) {
 
 	probe := newTestProbe(t, redisProject(t, srv, "90"), testRedisConn)
 
-	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 0, Delayed: 0, NextDue: time.Time{}}})
-	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 0, Delayed: 0, NextDue: time.Time{}}})
+	wantDepths(
+		t,
+		probe,
+		[]string{testQueue},
+		[]Depth{{Queue: testQueue, Pending: 1, Reserved: 0, Delayed: 0, NextDue: time.Time{}}},
+	)
+	wantDepths(
+		t,
+		probe,
+		[]string{testQueue},
+		[]Depth{{Queue: testQueue, Pending: 1, Reserved: 0, Delayed: 0, NextDue: time.Time{}}},
+	)
 
 	srv.DropConnections()
 	srv.RPush(redisList(testQueue), "b")
 
-	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 2, Reserved: 0, Delayed: 0, NextDue: time.Time{}}})
+	wantDepths(
+		t,
+		probe,
+		[]string{testQueue},
+		[]Depth{{Queue: testQueue, Pending: 2, Reserved: 0, Delayed: 0, NextDue: time.Time{}}},
+	)
 
 	if got := srv.RoundTrips(); got != 3 {
 		t.Errorf("round trips = %d, want 3", got)
@@ -207,35 +231,37 @@ func sqliteJobs(t *testing.T, jobs ...job) (string, *sql.DB) {
 
 	path := filepath.Join(t.TempDir(), "database.sqlite")
 
-	db, err := sql.Open(string(dbconn.SQLite), path)
+	jobsDB, err := sql.Open(string(dbconn.SQLite), path)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = jobsDB.Close() })
 
 	for _, stmt := range []string{createJobsTable, createJobsIndex} {
-		_, err = db.ExecContext(t.Context(), stmt)
+		_, err = jobsDB.ExecContext(t.Context(), stmt)
 		if err != nil {
 			t.Fatalf("%s: %v", stmt, err)
 		}
 	}
 
 	for _, j := range jobs {
-		_, err = db.ExecContext(t.Context(), insertJob, j.queue, j.reservedAt, testNow+j.availableAt, testNow)
+		_, err = jobsDB.ExecContext(t.Context(), insertJob, j.queue, j.reservedAt, testNow+j.availableAt, testNow)
 		if err != nil {
 			t.Fatalf("insert %+v: %v", j, err)
 		}
 	}
 
-	return path, db
+	return path, jobsDB
 }
 
 func databaseProject(t *testing.T, path, retryAfter string) *laravel.Project {
 	t.Helper()
 
-	return newProject(t,
-		`['connections' => ['database' => ['driver' => 'database', 'connection' => 'sqlite', 'table' => 'jobs', 'retry_after' => `+retryAfter+`]]]`,
+	return newProject(
+		t,
+		`['connections' => ['database' => ['driver' => 'database', 'connection' => 'sqlite', 'table' => 'jobs', `+
+			`'retry_after' => `+retryAfter+`]]]`,
 		`['default' => 'mysql', 'connections' => ['sqlite' => ['driver' => 'sqlite', 'database' => '`+path+`']]]`,
 	)
 }
@@ -273,7 +299,12 @@ func TestDatabaseStaleReservationIsNeitherPendingNorReserved(t *testing.T) {
 
 	probe := newTestProbe(t, databaseProject(t, path, "7200"), testDatabaseConn)
 
-	wantDepths(t, probe, []string{testQueue}, []Depth{{Queue: testQueue, Pending: 1, Reserved: 1, Delayed: 0, NextDue: time.Time{}}})
+	wantDepths(
+		t,
+		probe,
+		[]string{testQueue},
+		[]Depth{{Queue: testQueue, Pending: 1, Reserved: 1, Delayed: 0, NextDue: time.Time{}}},
+	)
 }
 
 type countingDB struct {
@@ -296,13 +327,13 @@ func TestDatabaseDepthsIsOneStatementForAllQueues(t *testing.T) {
 	probe := &databaseProbe{
 		db:     counting,
 		driver: dbconn.SQLite,
-		table:  DefaultJobsTable,
+		table:  defaultJobsTable,
 		cut:    cutoffs{retryAfter: defaultRetryAfter, staleAfter: staleAfter},
 	}
 
 	queues := []string{testQueue, testOtherQueue, testEmptyQueue, testHashTagged}
 
-	_, err := probe.Depths(t.Context(), queues, now)
+	_, err := probe.Depths(t.Context(), queues, testTime())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +351,7 @@ func TestDatabaseDepthQueryUsesJobsQueueIndex(t *testing.T) {
 	args := append([]any{testNow, testNow, testNow, testNow}, queues...)
 
 	rows, err := db.QueryContext(t.Context(),
-		"EXPLAIN QUERY PLAN "+depthQuery(dbconn.SQLite, DefaultJobsTable, len(queues)), args...)
+		"EXPLAIN QUERY PLAN "+depthQuery(dbconn.SQLite, defaultJobsTable, len(queues)), args...)
 	if err != nil {
 		t.Fatal(err)
 	}

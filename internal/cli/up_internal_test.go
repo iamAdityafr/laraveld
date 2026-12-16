@@ -7,13 +7,15 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
-	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/rundir"
 	"github.com/stubbedev/laraveld/internal/serve"
 	"github.com/stubbedev/laraveld/internal/stack"
 	"github.com/stubbedev/laraveld/internal/supervise"
+	"github.com/stubbedev/laraveld/internal/testfs"
+	"github.com/stubbedev/laraveld/internal/testwait"
+	"github.com/stubbedev/laraveld/version"
 )
 
 const (
@@ -36,8 +38,8 @@ func stackApp(t *testing.T, composerLock string) fakeApp {
 	}
 
 	app.touch(t, devconfig.FileName, `{"processes": {`+part(partA)+`, `+part(partB)+`}}`)
-	app.environ[runtime.StateHomeEnv] = shortTempDir(t)
-	app.environ[serve.PortVar] = strconv.Itoa(freePort(t))
+	app.environ[rundir.StateHomeEnv] = testfs.ShortTempDir(t)
+	app.environ[serve.PortVar] = strconv.Itoa(testPort(t))
 
 	return app
 }
@@ -71,10 +73,10 @@ func TestUpStartsEveryPartAndRestartsOnlyTheOneThatDied(t *testing.T) {
 	t.Parallel()
 
 	app := stackApp(t, plainLockJSON)
-	live := app.up(t, "--json")
+	live := app.up(t, jsonArg)
 
 	started := awaitEvents(t, live, supervise.Started, serveName, partA, partB)
-	awaitStderr(t, live, partA+strings.Repeat(" ", len(programName)-len(partA))+" | "+partOutput)
+	awaitStderr(t, live, partA+strings.Repeat(" ", len(version.Name)-len(partA))+" | "+partOutput)
 
 	err := syscall.Kill(started[partA].PID, syscall.SIGKILL)
 	if err != nil {
@@ -88,21 +90,14 @@ func TestUpStartsEveryPartAndRestartsOnlyTheOneThatDied(t *testing.T) {
 	}
 
 	for _, event := range []eventLine{started[serveName], started[partB], restarted[partA]} {
-		requireGone(t, event.PID)
+		testwait.Gone(t, event.PID)
 	}
 }
 
 func awaitStderr(t *testing.T, live *liveRun, want string) {
 	t.Helper()
 
-	deadline := time.Now().Add(runTimeout)
-	for !strings.Contains(live.stderr.String(), want) {
-		if time.Now().After(deadline) {
-			t.Fatalf("stderr %q lacks %q after %v", live.stderr, want, runTimeout)
-		}
-
-		time.Sleep(pollEvery)
-	}
+	testwait.Untilf(t, func() bool { return strings.Contains(live.stderr.String(), want) }, "stderr has %q", want)
 }
 
 func TestUpPrefixesChildOutputOnStdout(t *testing.T) {
@@ -111,7 +106,7 @@ func TestUpPrefixesChildOutputOnStdout(t *testing.T) {
 	app := stackApp(t, plainLockJSON)
 	live := app.up(t, "--"+onlyFlag, partB)
 
-	want := partB + strings.Repeat(" ", len(programName)-len(partB)) + " | " + partOutput
+	want := partB + strings.Repeat(" ", len(version.Name)-len(partB)) + " | " + partOutput
 	if line := live.line(); line != want {
 		t.Fatalf("stdout line %q, want %q", line, want)
 	}
@@ -120,7 +115,7 @@ func TestUpPrefixesChildOutputOnStdout(t *testing.T) {
 		t.Fatalf("exit = %d, want %d; stderr: %s", exit, exitOK, live.stderr)
 	}
 
-	if !strings.Contains(live.stderr.String(), programName+" | "+partB+": "+string(supervise.Stopped)) {
+	if !strings.Contains(live.stderr.String(), version.Name+" | "+partB+": "+string(supervise.Stopped)) {
 		t.Fatalf("stderr %q lacks the stop line of %s", live.stderr, partB)
 	}
 }
@@ -129,12 +124,12 @@ func TestASecondUpIsRefusedWhileTheFirstRuns(t *testing.T) {
 	t.Parallel()
 
 	app := stackApp(t, plainLockJSON)
-	live := app.up(t, "--json", "--"+onlyFlag, partA)
+	live := app.up(t, jsonArg, "--"+onlyFlag, partA)
 	awaitEvents(t, live, supervise.Started, partA)
 
 	got := runWith(t, testHost(t, false, app.environ, new(fakeServer).serve), "-C", app.root, upName)
 	if got.exit != exitFailure || !strings.Contains(got.stderr, "pid "+strconv.Itoa(os.Getpid())) ||
-		!strings.Contains(got.stderr, programName+" "+statusName) {
+		!strings.Contains(got.stderr, version.Name+" "+statusName) {
 		t.Fatalf("exit = %d, stderr = %q; want %d naming the first up's pid and %s", got.exit, got.stderr,
 			exitFailure, statusName)
 	}
@@ -154,7 +149,8 @@ func TestUpPortClashFailsBeforeAnyProcessStarts(t *testing.T) {
 		t.Fatalf("exit = %d, stderr = %q; want %d and a port clash", got.exit, got.stderr, exitFailure)
 	}
 
-	if _, err := os.Stat(app.log); err == nil {
+	_, err := os.Stat(app.log)
+	if err == nil {
 		t.Fatalf("a server was started: %q", app.logLines(t))
 	}
 }
@@ -186,11 +182,13 @@ func TestEscalateStopsThenKills(t *testing.T) {
 	}()
 
 	signals <- syscall.SIGTERM
+
 	if step := <-steps; step != "stop" {
 		t.Fatalf("first signal ran %s, want stop", step)
 	}
 
 	signals <- syscall.SIGINT
+
 	if step := <-steps; step != "kill" {
 		t.Fatalf("second signal ran %s, want kill", step)
 	}
@@ -218,8 +216,10 @@ func TestGroupSetKillsEveryLiveGroupAndRefusesNewOnes(t *testing.T) {
 	t.Parallel()
 
 	groups := newGroupSet()
-	spec := childSpec(&Env{process: testHost(t, false, nil, nil), dir: "", envName: "", json: false, plain: false,
-		quiet: false}, t.TempDir(), []string{"sleep", "300"}, nil)
+	spec := childSpec(&Env{
+		process: testHost(t, false, nil, nil), dir: "", envName: "", json: false, plain: false,
+		quiet: false,
+	}, t.TempDir(), []string{"sleep", "300"}, nil)
 
 	group, err := groups.start(spec)
 	if err != nil {
@@ -235,8 +235,8 @@ func TestGroupSetKillsEveryLiveGroupAndRefusesNewOnes(t *testing.T) {
 		t.Fatalf("exit code %d, want killed", code)
 	}
 
-	if _, err := groups.start(spec); err == nil {
+	_, err = groups.start(spec)
+	if err == nil {
 		t.Fatal("a group started after kill")
 	}
-
 }

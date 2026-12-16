@@ -31,16 +31,16 @@ func TestSplitArgs(t *testing.T) {
 		{`$HOME *.php`, []string{"$HOME", "*.php"}},
 	}
 
-	for _, c := range cases {
-		got, err := splitArgs(c.in)
+	for _, test := range cases {
+		got, err := splitArgs(test.in)
 		if err != nil {
-			t.Errorf("splitArgs(%q): %v", c.in, err)
+			t.Errorf("splitArgs(%q): %v", test.in, err)
 
 			continue
 		}
 
-		if !slices.Equal(got, c.want) {
-			t.Errorf("splitArgs(%q) = %q, want %q", c.in, got, c.want)
+		if !slices.Equal(got, test.want) {
+			t.Errorf("splitArgs(%q) = %q, want %q", test.in, got, test.want)
 		}
 	}
 }
@@ -58,10 +58,10 @@ func TestSplitArgsErrors(t *testing.T) {
 		{`echo a\`, errTrailingBackslash},
 	}
 
-	for _, c := range cases {
-		_, err := splitArgs(c.in)
-		if !errors.Is(err, c.want) {
-			t.Errorf("splitArgs(%q): got %v, want %v", c.in, err, c.want)
+	for _, test := range cases {
+		_, err := splitArgs(test.in)
+		if !errors.Is(err, test.want) {
+			t.Errorf("splitArgs(%q): got %v, want %v", test.in, err, test.want)
 		}
 	}
 }

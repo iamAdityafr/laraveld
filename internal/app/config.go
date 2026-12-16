@@ -1,17 +1,25 @@
 package app
 
 import (
+	"cmp"
+	"fmt"
 	"os"
 
-	"github.com/stubbedev/laraveld/internal/laravel"
-	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/devconfig"
+	"github.com/stubbedev/laraveld/internal/rundir"
+)
+
+const (
+	docsURLEnv     = "LARAVELD_DOCS_URL"
+	tokenEnv       = "LARAVELD_TOKEN" //nolint:gosec // G101: the name of the env var carrying the token, not a credential
+	defaultDocsURL = "https://boost.laravel.com"
 )
 
 // Config holds the resolved server-wide settings. Per-repo settings (DB creds,
 // paths) are resolved per request from the Laravel project root, not here.
 type Config struct {
-	// PHPBin is the php executable used to shell out to artisan.
-	PHPBin string
+	// PHP is the command artisan runs under.
+	PHP devconfig.Command
 	// DocsURL is the base URL for the docs_search proxy.
 	DocsURL string
 	// AuthToken, when set, requires HTTP clients to present it as a bearer token
@@ -23,23 +31,20 @@ type Config struct {
 }
 
 func loadConfig() (Config, error) {
-	stateHome, err := runtime.StateHome(os.Getenv)
+	stateHome, err := rundir.StateHome(os.Getenv)
 	if err != nil {
-		return Config{}, err
+		return Config{}, fmt.Errorf("resolve the state home: %w", err)
+	}
+
+	php, err := devconfig.PHPCommand(os.Getenv, devconfig.Defaults().PHP)
+	if err != nil {
+		return Config{}, fmt.Errorf("resolve the PHP command: %w", err)
 	}
 
 	return Config{
-		PHPBin:    envOr("LARAVELD_PHP", laravel.DefaultPHPBin),
-		DocsURL:   envOr("LARAVELD_DOCS_URL", "https://boost.laravel.com"),
-		AuthToken: os.Getenv("LARAVELD_TOKEN"),
+		PHP:       php,
+		DocsURL:   cmp.Or(os.Getenv(docsURLEnv), defaultDocsURL),
+		AuthToken: os.Getenv(tokenEnv),
 		StateHome: stateHome,
 	}, nil
-}
-
-func envOr(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-
-	return def
 }

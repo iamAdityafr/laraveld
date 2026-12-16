@@ -70,20 +70,20 @@ type Lines struct {
 	line    []byte
 }
 
-// Write writes every complete line of p with the prefix, and keeps an
+// Write writes every complete line of data with the prefix, and keeps an
 // unfinished last line until the next write completes it or it grows past
 // 64 KiB.
-func (l *Lines) Write(p []byte) (int, error) {
+func (l *Lines) Write(data []byte) (int, error) {
 	l.console.mu.Lock()
 	defer l.console.mu.Unlock()
 
-	rest := p
+	rest := data
 	for {
 		line, after, found := bytes.Cut(rest, []byte{'\n'})
 		l.partial = append(l.partial, line...)
 
 		if !found && len(l.partial) < maxLineBytes {
-			return len(p), nil
+			return len(data), nil
 		}
 
 		err := l.flush()
@@ -92,7 +92,7 @@ func (l *Lines) Write(p []byte) (int, error) {
 		}
 
 		if !found {
-			return len(p), nil
+			return len(data), nil
 		}
 
 		rest = after
@@ -128,11 +128,11 @@ type whole struct {
 	dst     io.Writer
 }
 
-func (w *whole) Write(p []byte) (int, error) {
+func (w *whole) Write(data []byte) (int, error) {
 	w.console.mu.Lock()
 	defer w.console.mu.Unlock()
 
-	n, err := w.dst.Write(p)
+	n, err := w.dst.Write(data)
 	if err != nil {
 		return n, fmt.Errorf("write output: %w", err)
 	}

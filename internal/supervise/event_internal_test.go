@@ -43,8 +43,8 @@ func TestEventJSONOmitsAbsentExitAndDelayInMilliseconds(t *testing.T) {
 	event.Stderr = nil
 	event.Delay = Millis(2 * time.Second)
 
-	if got, want := jsonOf(t, event), `{"at":"2026-03-04T05:06:07Z","event":"backoff","name":"queue",`+
-		`"delay_ms":2000,"crashes":5}`; got != want {
+	want := `{"at":"2026-03-04T05:06:07Z","event":"backoff","name":"queue","delay_ms":2000,"crashes":5}`
+	if got := jsonOf(t, event); got != want {
 		t.Fatalf("json %s, want %s", got, want)
 	}
 }

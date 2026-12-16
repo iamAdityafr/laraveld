@@ -4,9 +4,8 @@ package ws
 
 import (
 	"errors"
-	"net"
 	"path/filepath"
-	"strconv"
+	"slices"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
@@ -26,6 +25,7 @@ const (
 	reverbPackage = "laravel/" + reverb
 	runKey        = "ws.run"
 	debugFlag     = "--debug"
+	reverbStart   = "reverb:start"
 )
 
 var (
@@ -37,15 +37,10 @@ var (
 
 // Options is how the server is asked to run.
 type Options struct {
-	PHP   devconfig.Command
-	Host  string
-	Port  int
-	Debug bool
-}
+	serve.Listen
 
-// Address is host:port as servers take it, with IPv6 hosts bracketed.
-func (o Options) Address() string {
-	return net.JoinHostPort(o.Host, strconv.Itoa(o.Port))
+	PHP   devconfig.Command
+	Debug bool
 }
 
 // Server is the websocket server command of an app.
@@ -61,27 +56,27 @@ type Server struct {
 // Detect picks the server for the app: ws.run from cfg with {host} and {port}
 // replaced and the port in serve.PortVar, else Reverb when laravel/reverb is
 // in composer.lock. reason says what decided it.
-func Detect(project *laravel.Project, cfg devconfig.WS, o Options) (Server, string, error) {
+func Detect(project *laravel.Project, cfg devconfig.WS, options Options) (Server, string, error) {
 	if cfg.Run != nil {
-		if o.Debug {
+		if options.Debug {
 			return Server{}, "", ErrNoDebug
 		}
 
 		return Server{
 			Name: filepath.Base(cfg.Run[0]),
-			Argv: cfg.Run.Expand(o.Host, o.Port),
-			Env:  serve.CommandEnv(o.Port),
-		}, runKey + " in " + devconfig.FileName, nil
+			Argv: cfg.Run.Expand(options.Host, options.Port),
+			Env:  serve.CommandEnv(options.Port),
+		}, serve.InConfig(runKey), nil
 	}
 
 	if !project.HasPackage(reverbPackage) {
 		return Server{}, "", ErrNotFound
 	}
 
-	argv := laravel.ArtisanCommand(o.PHP, "reverb:start", "--host="+o.Host, "--port="+strconv.Itoa(o.Port))
-	if o.Debug {
+	argv := laravel.ArtisanCommand(options.PHP, slices.Concat([]string{reverbStart}, options.Flags())...)
+	if options.Debug {
 		argv = append(argv, debugFlag)
 	}
 
-	return Server{Name: reverb, Argv: argv, Env: nil}, reverbPackage + " in composer.lock", nil
+	return Server{Name: reverb, Argv: argv, Env: nil}, serve.InComposerLock(reverbPackage), nil
 }

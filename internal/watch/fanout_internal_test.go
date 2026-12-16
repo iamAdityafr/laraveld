@@ -5,22 +5,11 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/stubbedev/laraveld/internal/testwait"
 )
 
-const fanoutTimeout = 5 * time.Second
-
-func receiveBatch(t *testing.T, ch <-chan Batch) (Batch, bool) {
-	t.Helper()
-
-	select {
-	case b, ok := <-ch:
-		return b, ok
-	case <-time.After(fanoutTimeout):
-		t.Fatal("no batch within the timeout")
-
-		return Batch{}, false
-	}
-}
+var errWatchFailed = errors.New("watch failed")
 
 func TestFanoutMergesForABusyConsumerOnly(t *testing.T) {
 	t.Parallel()
@@ -32,13 +21,13 @@ func TestFanoutMergesForABusyConsumerOnly(t *testing.T) {
 	for _, path := range []string{"b.php", "a.php"} {
 		in <- Batch{Paths: []string{path}, At: time.Time{}, Err: nil}
 
-		got, _ := receiveBatch(t, ready)
+		got, _ := testwait.Receive(t, ready)
 		if !slices.Equal(got.Paths, []string{path}) {
 			t.Fatalf("the ready consumer got %q, want %q", got.Paths, path)
 		}
 	}
 
-	got, _ := receiveBatch(t, busy)
+	got, _ := testwait.Receive(t, busy)
 	if !slices.Equal(got.Paths, []string{"a.php", "b.php"}) {
 		t.Fatalf("the busy consumer got %q, want both paths merged", got.Paths)
 	}
@@ -47,21 +36,22 @@ func TestFanoutMergesForABusyConsumerOnly(t *testing.T) {
 func TestFanoutPassesTheErrorAndClosesEveryConsumer(t *testing.T) {
 	t.Parallel()
 
-	failure := errors.New("watch failed")
 	in := make(chan Batch, 1)
 	outs := Fanout(in, 3)
 
-	in <- Batch{Paths: nil, At: time.Time{}, Err: failure}
+	in <- Batch{Paths: nil, At: time.Time{}, Err: errWatchFailed}
+
 	close(in)
 
-	for i, out := range outs {
-		got, ok := receiveBatch(t, out)
-		if !ok || !errors.Is(got.Err, failure) {
-			t.Fatalf("consumer %d got %+v (open %v), want the error", i, got, ok)
+	for consumer, out := range outs {
+		got, ok := testwait.Receive(t, out)
+		if !ok || !errors.Is(got.Err, errWatchFailed) {
+			t.Fatalf("consumer %d got %+v (open %v), want the error", consumer, got, ok)
 		}
 
-		if _, ok := receiveBatch(t, out); ok {
-			t.Fatalf("consumer %d is still open", i)
+		_, open := testwait.Receive(t, out)
+		if open {
+			t.Fatalf("consumer %d is still open", consumer)
 		}
 	}
 }

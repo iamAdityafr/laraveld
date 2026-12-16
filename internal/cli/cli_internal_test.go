@@ -8,19 +8,39 @@ import (
 	"errors"
 	"io"
 	"maps"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
 	"github.com/stubbedev/laraveld/internal/app"
-	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/laravel/laraveltest"
+	"github.com/stubbedev/laraveld/internal/rundir"
+	"github.com/stubbedev/laraveld/internal/testfs"
+	"github.com/stubbedev/laraveld/version"
 )
 
-const maxShortLength = 60
+const (
+	maxShortLength = 60
+	jsonArg        = "--" + jsonFlag
+	extraArg       = "extra"
+	pathVar        = "PATH"
+	appDir         = "app"
+	stagingEnv     = "staging"
+	trueCommand    = "true"
+	mailGroup      = "mail"
+	anyHost        = "0.0.0.0"
+	envHTTPAddress = "5.6.7.8:1"
+)
+
+var (
+	errTestCause = errors.New("cause")
+	errTwoLines  = errors.New("line one\nline two")
+)
 
 type runResult struct {
 	exit   int
@@ -40,16 +60,21 @@ func (f *fakeServer) serve(_ context.Context, transport app.Transport) error {
 
 // testHost is a host with env as its environment, plus a state home of its
 // own unless env names one.
-func testHost(t *testing.T, stdinTerminal bool, env map[string]string, serveMCP func(context.Context, app.Transport) error) host {
+func testHost(
+	t *testing.T,
+	stdinTerminal bool,
+	env map[string]string,
+	serveMCP func(context.Context, app.Transport) error,
+) host {
 	t.Helper()
 
-	if _, ok := env[runtime.StateHomeEnv]; !ok {
+	if _, ok := env[rundir.StateHomeEnv]; !ok {
 		env = maps.Clone(env)
 		if env == nil {
 			env = map[string]string{}
 		}
 
-		env[runtime.StateHomeEnv] = shortTempDir(t)
+		env[rundir.StateHomeEnv] = testfs.ShortTempDir(t)
 	}
 
 	return host{
@@ -75,23 +100,6 @@ func testHost(t *testing.T, stdinTerminal bool, env map[string]string, serveMCP 
 
 // shortTempDir is a temporary directory short enough for control sockets
 // below it, which t.TempDir's names are not.
-func shortTempDir(t *testing.T) string {
-	t.Helper()
-
-	dir, err := os.MkdirTemp("", "ld")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(func() {
-		if err := os.RemoveAll(dir); err != nil {
-			t.Error(err)
-		}
-	})
-
-	return dir
-}
-
 func runWith(t *testing.T, process host, args ...string) runResult {
 	t.Helper()
 
@@ -107,12 +115,10 @@ func runWith(t *testing.T, process host, args ...string) runResult {
 	return runResult{exit: exit, stdout: stdout.String(), stderr: stderr.String()}
 }
 
-func runFake(t *testing.T, args ...string) (runResult, *fakeServer) {
+func runFake(t *testing.T, args ...string) runResult {
 	t.Helper()
 
-	server := new(fakeServer)
-
-	return runWith(t, testHost(t, false, nil, server.serve), args...), server
+	return runWith(t, testHost(t, false, nil, new(fakeServer).serve), args...)
 }
 
 func TestNoCommandOnPipeSpeaksMCP(t *testing.T) {
@@ -144,21 +150,7 @@ func TestNoCommandOnPipeSpeaksMCP(t *testing.T) {
 		t.Fatalf("read initialize response: %v", err)
 	}
 
-	var response struct {
-		ID     int `json:"id"`
-		Result struct {
-			ServerInfo struct {
-				Name string `json:"name"`
-			} `json:"serverInfo"` //nolint:tagliatelle // MCP wire format
-		} `json:"result"`
-	}
-
-	err = json.Unmarshal(line, &response)
-	if err != nil {
-		t.Fatalf("decode %s: %v", line, err)
-	}
-
-	if response.ID != 1 || response.Result.ServerInfo.Name != programName {
+	if initializedServer(t, line) != version.Name {
 		t.Fatalf("initialize response = %s", line)
 	}
 
@@ -172,6 +164,29 @@ func TestNoCommandOnPipeSpeaksMCP(t *testing.T) {
 	}
 }
 
+func initializedServer(t *testing.T, line []byte) string {
+	t.Helper()
+
+	message, err := jsonrpc.DecodeMessage(line)
+	if err != nil {
+		t.Fatalf("decode %s: %v", line, err)
+	}
+
+	response, ok := message.(*jsonrpc.Response)
+	if !ok || response.ID.Raw() != int64(1) {
+		t.Fatalf("initialize response = %s, want the response to request 1", line)
+	}
+
+	var result mcp.InitializeResult
+
+	err = json.Unmarshal(response.Result, &result)
+	if err != nil || result.ServerInfo == nil {
+		t.Fatalf("decode the initialize result %s: %v", response.Result, err)
+	}
+
+	return result.ServerInfo.Name
+}
+
 func TestNoCommandOnTerminalPrintsHelp(t *testing.T) {
 	t.Parallel()
 
@@ -182,7 +197,7 @@ func TestNoCommandOnTerminalPrintsHelp(t *testing.T) {
 		t.Fatalf("exit = %d, want %d", got.exit, exitUsage)
 	}
 
-	for _, want := range []string{"Available Commands:", "mcp", "version", "Error: no command given"} {
+	for _, want := range []string{"Available Commands:", mcpName, versionName, "Error: no command given"} {
 		if !strings.Contains(got.stderr, want) {
 			t.Errorf("stderr lacks %q:\n%s", want, got.stderr)
 		}
@@ -232,7 +247,7 @@ func TestHTTPSpellings(t *testing.T) {
 		{
 			name: "flags win over env",
 			args: []string{"--http=1.2.3.4:9"},
-			env:  map[string]string{envHTTPAddr: "5.6.7.8:1", envHTTPPath: "/env"},
+			env:  map[string]string{envHTTPAddr: envHTTPAddress, envHTTPPath: "/env"},
 			want: app.HTTP{Addr: "1.2.3.4:9", Path: "/env", Listening: nil},
 		},
 		{
@@ -244,40 +259,46 @@ func TestHTTPSpellings(t *testing.T) {
 		{
 			name: "address env",
 			args: nil,
-			env:  map[string]string{envHTTPAddr: "5.6.7.8:1"},
-			want: app.HTTP{Addr: "5.6.7.8:1", Path: app.DefaultHTTPPath, Listening: nil},
+			env:  map[string]string{envHTTPAddr: envHTTPAddress},
+			want: app.HTTP{Addr: envHTTPAddress, Path: app.DefaultHTTPPath, Listening: nil},
 		},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, spelling := range cases {
+		t.Run(spelling.name, func(t *testing.T) {
 			t.Parallel()
 
-			for _, args := range [][]string{tc.args, append([]string{"mcp"}, tc.args...)} {
-				server := new(fakeServer)
-
-				got := runWith(t, testHost(t, false, tc.env, server.serve), args...)
-				if got.exit != exitOK || len(server.transports) != 1 {
-					t.Fatalf("%v: exit = %d, transports = %v, stderr = %s", args, got.exit, server.transports, got.stderr)
-				}
-
-				endpoint, ok := server.transports[0].(app.HTTP)
-				if !ok {
-					t.Fatalf("%v: transport = %#v, want HTTP", args, server.transports[0])
-				}
-
-				if endpoint.Addr != tc.want.Addr || endpoint.Path != tc.want.Path || endpoint.Listening == nil {
-					t.Fatalf("%v: endpoint = %+v, want %+v with a Listening callback", args, endpoint, tc.want)
-				}
+			for _, args := range [][]string{spelling.args, append([]string{mcpName}, spelling.args...)} {
+				assertServesHTTP(t, spelling.env, args, spelling.want)
 			}
 		})
+	}
+}
+
+func assertServesHTTP(t *testing.T, env map[string]string, args []string, want app.HTTP) {
+	t.Helper()
+
+	server := new(fakeServer)
+
+	got := runWith(t, testHost(t, false, env, server.serve), args...)
+	if got.exit != exitOK || len(server.transports) != 1 {
+		t.Fatalf("%v: exit = %d, transports = %v, stderr = %s", args, got.exit, server.transports, got.stderr)
+	}
+
+	endpoint, ok := server.transports[0].(app.HTTP)
+	if !ok {
+		t.Fatalf("%v: transport = %#v, want HTTP", args, server.transports[0])
+	}
+
+	if endpoint.Addr != want.Addr || endpoint.Path != want.Path || endpoint.Listening == nil {
+		t.Fatalf("%v: endpoint = %+v, want %+v with a Listening callback", args, endpoint, want)
 	}
 }
 
 func TestMCPWithoutHTTPServesStdio(t *testing.T) {
 	t.Parallel()
 
-	for _, args := range [][]string{nil, {"mcp"}} {
+	for _, args := range [][]string{nil, {mcpName}} {
 		server := new(fakeServer)
 		process := testHost(t, false, map[string]string{envHTTP: "0"}, server.serve)
 
@@ -311,32 +332,32 @@ func TestQuietSilencesListening(t *testing.T) {
 		return runWith(t, process, args...).stderr
 	}
 
-	if got := listened("mcp", "--http"); got != statusPrefix+"listening on http://127.0.0.1:1/mcp (MCP Streamable HTTP)\n" {
+	got := listened(mcpName, "--"+httpFlag)
+	if got != statusPrefix+"listening on http://127.0.0.1:1/mcp (MCP Streamable HTTP)\n" {
 		t.Errorf("status = %q", got)
 	}
 
-	if got := listened("-q", "mcp", "--http"); got != "" {
+	if got := listened("-q", mcpName, "--"+httpFlag); got != "" {
 		t.Errorf("status with -q = %q, want nothing", got)
 	}
 }
 
-func laravelApp(t *testing.T) (root, sub string) {
+func watchedApp(t *testing.T) string {
 	t.Helper()
 
-	root = t.TempDir()
-	sub = filepath.Join(root, "app", "Models")
+	root := laraveltest.App(t, nil)
+	testfs.Mkdir(t, filepath.Join(root, appDir))
 
-	err := os.MkdirAll(sub, 0o750)
-	if err != nil {
-		t.Fatal(err)
-	}
+	return root
+}
 
-	err = os.WriteFile(filepath.Join(root, "artisan"), []byte("<?php\n"), 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
+func modelsDir(t *testing.T, root string) string {
+	t.Helper()
 
-	return root, sub
+	dir := filepath.Join(root, appDir, "Models")
+	testfs.Mkdir(t, dir)
+
+	return dir
 }
 
 func parsedEnv(t *testing.T, args ...string) *Env {
@@ -344,7 +365,7 @@ func parsedEnv(t *testing.T, args ...string) *Env {
 
 	env := newEnv(testHost(t, false, nil, new(fakeServer).serve))
 	root := newRootCmd(env)
-	root.SetArgs(append(args, "version"))
+	root.SetArgs(append(args, versionName))
 	root.SetOut(io.Discard)
 
 	err := root.ExecuteContext(t.Context())
@@ -358,7 +379,8 @@ func parsedEnv(t *testing.T, args ...string) *Env {
 func TestRootFromDirFlag(t *testing.T) {
 	t.Parallel()
 
-	root, sub := laravelApp(t)
+	root := laraveltest.App(t, nil)
+	sub := modelsDir(t, root)
 
 	for _, args := range [][]string{{"-C", sub}, {"--dir=" + root}} {
 		got, err := parsedEnv(t, args...).Root()
@@ -369,7 +391,8 @@ func TestRootFromDirFlag(t *testing.T) {
 }
 
 func TestRootSearchesUpFromWorkingDirectory(t *testing.T) {
-	root, sub := laravelApp(t)
+	root := laraveltest.App(t, nil)
+	sub := modelsDir(t, root)
 	t.Chdir(sub)
 
 	got, err := parsedEnv(t).Root()
@@ -399,8 +422,8 @@ func TestRootOutsideAppIsNotFound(t *testing.T) {
 func TestJSONErrorShape(t *testing.T) {
 	t.Parallel()
 
-	for _, args := range [][]string{{"--json", "mpc"}, {"mpc", "--json"}} {
-		got, _ := runFake(t, args...)
+	for _, args := range [][]string{{jsonArg, "mpc"}, {"mpc", jsonArg}} {
+		got := runFake(t, args...)
 		if got.exit != exitUsage {
 			t.Fatalf("%v: exit = %d, want %d", args, got.exit, exitUsage)
 		}
@@ -415,7 +438,7 @@ func TestJSONErrorShape(t *testing.T) {
 func TestUnknownCommandSuggestsClosest(t *testing.T) {
 	t.Parallel()
 
-	got, _ := runFake(t, "mcpp")
+	got := runFake(t, "mcpp")
 	want := statusPrefix + "Error: unknown command \"mcpp\"\n" +
 		"  Did you mean this? mcp\n" +
 		"  Hint: run `laraveld --help` for usage\n"
@@ -428,8 +451,14 @@ func TestUnknownCommandSuggestsClosest(t *testing.T) {
 func TestUsageErrors(t *testing.T) {
 	t.Parallel()
 
-	for _, args := range [][]string{{"--bogus"}, {"mcp", "extra"}, {"version", "--nope"}, {"--json", "--plain", "version"}} {
-		if got, _ := runFake(t, args...); got.exit != exitUsage {
+	usages := [][]string{
+		{"--bogus"},
+		{mcpName, extraArg},
+		{versionName, "--nope"},
+		{jsonArg, "--" + plainFlag, versionName},
+	}
+	for _, args := range usages {
+		if got := runFake(t, args...); got.exit != exitUsage {
 			t.Errorf("%v: exit = %d, want %d; stderr = %s", args, got.exit, exitUsage, got.stderr)
 		}
 	}
@@ -438,19 +467,18 @@ func TestUsageErrors(t *testing.T) {
 func TestExitCodes(t *testing.T) {
 	t.Parallel()
 
-	cause := errors.New("cause")
 	cases := []struct {
 		err  error
 		code string
 		exit int
 	}{
-		{err: cause, code: "failed", exit: 1},
-		{err: &UsageError{Advice: Advice{}, Err: cause}, code: "usage", exit: 2},
-		{err: &NotFoundError{Advice: Advice{}, Err: cause}, code: "not_found", exit: 4},
-		{err: &TimeoutError{Advice: Advice{}, Err: cause}, code: "timeout", exit: 5},
+		{err: errTestCause, code: "failed", exit: 1},
+		{err: invalid(errTestCause), code: "usage", exit: 2},
+		{err: notFound(errTestCause), code: "not_found", exit: 4},
+		{err: &TimeoutError{Advice: noAdvice(), Err: errTestCause}, code: "timeout", exit: 5},
 		{err: context.DeadlineExceeded, code: "timeout", exit: 5},
 		{err: context.Canceled, code: "interrupted", exit: 130},
-		{err: errors.Join(cause, &NotFoundError{Advice: Advice{}, Err: cause}), code: "not_found", exit: 4},
+		{err: errors.Join(errTestCause, notFound(errTestCause)), code: "not_found", exit: 4},
 	}
 
 	for _, tc := range cases {
@@ -463,8 +491,8 @@ func TestExitCodes(t *testing.T) {
 		return func(context.Context, app.Transport) error { return err }
 	}
 
-	for err, want := range map[error]int{cause: exitFailure, context.Canceled: exitInterrupted} {
-		if got := runWith(t, testHost(t, false, nil, failing(err)), "mcp"); got.exit != want {
+	for err, want := range map[error]int{errTestCause: exitFailure, context.Canceled: exitInterrupted} {
+		if got := runWith(t, testHost(t, false, nil, failing(err)), mcpName); got.exit != want {
 			t.Errorf("mcp failing with %v: exit = %d, want %d", err, got.exit, want)
 		}
 	}
@@ -475,13 +503,13 @@ func TestVersion(t *testing.T) {
 
 	want := versionString() + "\n"
 
-	for _, args := range [][]string{{"--version"}, {"-v"}, {"version"}} {
-		if got, _ := runFake(t, args...); got.exit != exitOK || got.stdout != want {
+	for _, args := range [][]string{{"--version"}, {"-v"}, {versionName}} {
+		if got := runFake(t, args...); got.exit != exitOK || got.stdout != want {
 			t.Errorf("%v: exit = %d, stdout = %q; want %q", args, got.exit, got.stdout, want)
 		}
 	}
 
-	got, _ := runFake(t, "version", "--json")
+	got := runFake(t, versionName, jsonArg)
 
 	var result versionResult
 
@@ -519,8 +547,8 @@ func TestMultiLineErrorIndents(t *testing.T) {
 	t.Parallel()
 
 	err := &UsageError{
-		Advice: Advice{Alternatives: []string{"a", "b"}, Hints: []string{"first\nsecond"}},
-		Err:    errors.New("line one\nline two"),
+		Alternatives: []string{"a", "b"}, Hints: []string{"first\nsecond"},
+		Err: errTwoLines,
 	}
 	want := "laraveld: Error: line one\n" +
 		"                 line two\n" +

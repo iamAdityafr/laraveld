@@ -40,14 +40,28 @@ var (
 	errDBUnsupportedDriver = errors.New("unsupported database driver")
 )
 
-// sqliteDirPerm is the mode of a database directory Open has to create: the
-// usual project-directory mode, which the web server user may need to
-// traverse.
-const sqliteDirPerm = 0o755
+// sqliteDirPerm is the mode of a database directory Open has to create:
+// owner and group only, since it holds the app's data.
+const sqliteDirPerm = 0o750
+
+// sqliteDir and sqliteFile are where Laravel's stock config keeps the SQLite
+// database, relative to the app root.
+const (
+	sqliteDir  = "database"
+	sqliteFile = "database.sqlite"
+)
 
 // defaultHost is where Laravel's stock config points when DB_HOST or
 // REDIS_HOST is unset.
 const defaultHost = "127.0.0.1"
+
+// Keys of config('database') this package reads.
+const (
+	defaultConnectionKey = "database.default"
+	connectionsKey       = "database.connections."
+	redisConfigKey       = "database.redis."
+	redisPrefixKey       = redisConfigKey + "options.prefix"
+)
 
 // Connection settings keys in config/database.php.
 const (
@@ -135,8 +149,6 @@ func openMySQL(settings map[string]any) (*sql.DB, string, error) {
 
 	host := cmp.Or(laravel.ScalarString(settings[keyHost]), defaultHost)
 	port := cmp.Or(laravel.ScalarString(settings[keyPort]), "3306")
-	// The driver's own Config does the escaping, so credentials with '@',
-	// '/' or '?' survive intact.
 	mysqlCfg := mysql.NewConfig()
 	mysqlCfg.User = laravel.ScalarString(settings[keyUsername])
 	mysqlCfg.Passwd = laravel.ScalarString(settings[keyPassword])
@@ -188,13 +200,11 @@ func openPgSQL(settings map[string]any) (*sql.DB, string, error) {
 func openSQLite(proj *laravel.Project, settings map[string]any) (*sql.DB, string, error) {
 	path := laravel.ScalarString(settings[keyDatabase])
 	if path == "" || path == ":memory:" {
-		path = proj.Path(keyDatabase, "database.sqlite")
+		path = proj.Path(sqliteDir, sqliteFile)
 	} else if !filepath.IsAbs(path) {
 		path = proj.Path(path)
 	}
-	// A fresh app has no database file yet. SQLite creates the file on
-	// first use, as `php artisan migrate` offers to; make sure its
-	// directory exists too so that works for a custom path.
+
 	err := os.MkdirAll(filepath.Dir(path), sqliteDirPerm)
 	if err != nil {
 		return nil, "", fmt.Errorf("create sqlite database directory: %w", err)
@@ -212,24 +222,18 @@ func openSQLite(proj *laravel.Project, settings map[string]any) (*sql.DB, string
 // config/database.php, falling back to a PHP eval for connections defined via
 // spreads or dynamic code.
 func settingsFromConfig(ctx context.Context, proj *laravel.Project, connection string) (map[string]any, bool) {
-	conn := connection
-	if conn == "" {
-		if def, _ := proj.Config("database.default"); def.Found {
-			conn = fmt.Sprint(def.Value)
-		}
-	}
-
+	conn := cmp.Or(connection, proj.ConfigString(defaultConnectionKey, ""))
 	if conn == "" {
 		return nil, false
 	}
-	// Statically-defined connection (the common case: fast, no PHP).
-	if static, _ := proj.Config("database.connections." + conn); static.Found {
+
+	if static, _ := proj.Config(connectionsKey + conn); static.Found {
 		if m, ok := static.Value.(map[string]any); ok {
 			return m, true
 		}
 	}
-	// Not found statically (e.g. a spread-generated connection): ask PHP.
-	viaPHP, err := proj.ConfigViaPHP(ctx, "database.connections."+conn)
+
+	viaPHP, err := proj.ConfigViaPHP(ctx, connectionsKey+conn)
 	if err != nil || !viaPHP.Found {
 		return nil, false
 	}
@@ -268,10 +272,16 @@ func EnvSettings(proj *laravel.Project, connection string) map[string]any {
 	}
 }
 
+// RedisPrefix is the prefix Laravel's redis client puts in front of every
+// key: config('database.redis.options.prefix'), empty when unset.
+func RedisPrefix(proj *laravel.Project) string {
+	return proj.ConfigString(redisPrefixKey, "")
+}
+
 // RedisTarget returns the connection target for a named redis connection from
 // config/database.php, falling back to the REDIS_* env vars.
 func RedisTarget(proj *laravel.Project, connection string) resp.Target {
-	settings := proj.ConfigMap("database.redis." + connection)
+	settings := proj.ConfigMap(redisConfigKey + connection)
 	host := cmp.Or(laravel.ScalarString(settings[keyHost]), proj.Env("REDIS_HOST", defaultHost))
 	port := cmp.Or(laravel.ScalarString(settings[keyPort]), proj.Env("REDIS_PORT", "6379"))
 	dbIndex, _ := strconv.Atoi(cmp.Or(laravel.ScalarString(settings[keyDatabase]), proj.Env("REDIS_DB", "0")))

@@ -14,8 +14,9 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
-	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/rundir"
 	"github.com/stubbedev/laraveld/internal/stack"
+	"github.com/stubbedev/laraveld/version"
 )
 
 const (
@@ -25,6 +26,8 @@ const (
 	defaultLogLines = 100
 	followEvery     = 200 * time.Millisecond
 )
+
+const bytesPerMiB = 1 << 20
 
 var errNoLogs = errors.New("no logs: nothing ran for this app, or it exited cleanly")
 
@@ -41,7 +44,20 @@ type logLine struct {
 
 type partTail struct {
 	name string
-	tail *runtime.Tail
+	tail *rundir.Tail
+}
+
+type logWriter struct {
+	out      Output
+	prefixed bool
+}
+
+func newLogWriter(out Output, names []string) logWriter {
+	return logWriter{out: out, prefixed: len(names) > 1}
+}
+
+func (w logWriter) write(name, line string) error {
+	return w.out.Line(logLine{Name: name, Line: line, prefixed: w.prefixed})
 }
 
 func (l logLine) String() string {
@@ -59,13 +75,13 @@ func newLogsCmd(env *Env) *cobra.Command {
 	cmd.Use = logsName + " [name]"
 	cmd.Short = "Show the output of the app's running parts"
 	cmd.Long = "Show the last output of one part, or of every part with each line prefixed by the part's name. " +
-		"Each part keeps its newest " + strconv.Itoa(runtime.LogSize>>20) + " MiB.\n\n" +
+		"Each part keeps its newest " + strconv.Itoa(rundir.LogSize/bytesPerMiB) + " MiB.\n\n" +
 		"After a command was killed, the output it left stays until the part runs again; after a clean exit " +
 		"nothing is left and " + logsName + " exits 4.\n-f keeps printing new output until interrupted. With " +
-		"--json, each line is a JSON object with the part's name."
-	cmd.Example = "  " + programName + " " + logsName + "\n" +
-		"  " + programName + " " + logsName + " " + serveName + " -f\n" +
-		"  " + programName + " " + logsName + " " + stack.QueuePartName(adHocGroup) + " -n 20"
+		"--" + jsonFlag + ", each line is a JSON object with the part's name."
+	cmd.Example = "  " + version.Name + " " + logsName + "\n" +
+		"  " + version.Name + " " + logsName + " " + serveName + " -f\n" +
+		"  " + version.Name + " " + logsName + " " + stack.QueuePartName(adHocGroup) + " -n 20"
 	cmd.Args = maxOneArg
 	cmd.RunE = func(cmd *cobra.Command, args []string) error { return flags.run(cmd.Context(), env, args) }
 
@@ -89,49 +105,55 @@ func maxOneArg(cmd *cobra.Command, args []string) error {
 }
 
 func (f *logsFlags) run(ctx context.Context, env *Env, args []string) error {
-	root, dir, err := appRuntimeDir(env)
+	app, err := env.appRuntime()
 	if err != nil {
 		return err
 	}
 
-	names, err := runtime.LogNames(dir)
+	names, err := rundir.LogNames(app.dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("list the logs of %s: %w", app.root, err)
 	}
 
 	if len(names) == 0 {
-		return &NotFoundError{Advice: Advice{}, Err: fmt.Errorf("%s: %w", root, errNoLogs)}
+		return notFound(fmt.Errorf("%s: %w", app.root, errNoLogs))
 	}
 
 	if len(args) > 0 {
 		if !slices.Contains(names, args[0]) {
 			return &NotFoundError{
-				Advice: Advice{Alternatives: names, Hints: nil},
-				Err:    fmt.Errorf("%w %q; parts with logs: %s", runtime.ErrUnknownPart, args[0], strings.Join(names, ", ")),
+				Alternatives: names, Hints: nil,
+				Err: fmt.Errorf(
+					"%w %q; parts with logs: %s",
+					rundir.ErrUnknownPart,
+					args[0],
+					strings.Join(names, ", "),
+				),
 			}
 		}
 
 		names = args
 	}
 
-	tails, err := f.print(env.Output(), dir, names)
+	logs := newLogWriter(env.Output(), names)
+
+	tails, err := f.print(logs, app.dir, names)
 	if err != nil {
 		return err
 	}
 
 	if f.follow {
-		err = follow(ctx, env.Output(), tails, len(names) > 1)
+		err = follow(ctx, logs, tails)
 	}
 
 	return errors.Join(err, closeTails(tails))
 }
 
-func (f *logsFlags) print(out Output, dir string, names []string) ([]partTail, error) {
+func (f *logsFlags) print(logs logWriter, dir string, names []string) ([]partTail, error) {
 	tails := make([]partTail, 0, len(names))
-	prefixed := len(names) > 1
 
 	for _, name := range names {
-		tail, lines, err := runtime.OpenTail(dir, name, f.lines)
+		tail, lines, err := rundir.OpenTail(dir, name, f.lines)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -143,7 +165,7 @@ func (f *logsFlags) print(out Output, dir string, names []string) ([]partTail, e
 		tails = append(tails, partTail{name: name, tail: tail})
 
 		for _, line := range lines {
-			err = out.Line(logLine{Name: name, Line: line, prefixed: prefixed})
+			err = logs.write(name, line)
 			if err != nil {
 				return nil, errors.Join(err, closeTails(tails))
 			}
@@ -153,26 +175,26 @@ func (f *logsFlags) print(out Output, dir string, names []string) ([]partTail, e
 	return tails, nil
 }
 
-func follow(ctx context.Context, out Output, tails []partTail, prefixed bool) error {
+func follow(ctx context.Context, logs logWriter, tails []partTail) error {
 	var (
-		mu sync.Mutex
-		wg sync.WaitGroup
+		writing   sync.Mutex
+		following sync.WaitGroup
 	)
 
 	errs := make([]error, len(tails))
 
 	for i, tail := range tails {
-		wg.Go(func() {
+		following.Go(func() {
 			errs[i] = tail.tail.Follow(ctx, followEvery, func(line string) error {
-				mu.Lock()
-				defer mu.Unlock()
+				writing.Lock()
+				defer writing.Unlock()
 
-				return out.Line(logLine{Name: tail.name, Line: line, prefixed: prefixed})
+				return logs.write(tail.name, line)
 			})
 		})
 	}
 
-	wg.Wait()
+	following.Wait()
 
 	return errors.Join(errs...)
 }

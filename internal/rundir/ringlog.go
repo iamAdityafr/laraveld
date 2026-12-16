@@ -1,6 +1,6 @@
 //go:build unix
 
-package runtime
+package rundir
 
 import (
 	"bufio"
@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -60,30 +59,30 @@ func openLog(dir, name string, limit int) (*RingLog, error) {
 	return &RingLog{mu: sync.Mutex{}, path: path, file: file, size: 0, limit: limit}, nil
 }
 
-// Write appends p, first moving a full file aside so the newest output always
-// survives.
-func (r *RingLog) Write(p []byte) (int, error) {
+// Write appends output, first moving a full file aside so the newest output
+// always survives.
+func (r *RingLog) Write(output []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	n := len(p)
-	p = p[max(0, len(p)-r.limit):]
+	accepted := len(output)
+	kept := output[max(0, len(output)-r.limit):]
 
-	if r.size+len(p) > r.limit {
+	if r.size+len(kept) > r.limit {
 		err := r.rotate()
 		if err != nil {
 			return 0, err
 		}
 	}
 
-	written, err := r.file.Write(p)
+	written, err := r.file.Write(kept)
 	r.size += written
 
 	if err != nil {
 		return 0, fmt.Errorf("write %s: %w", r.path, err)
 	}
 
-	return n, nil
+	return accepted, nil
 }
 
 func (r *RingLog) rotate() error {
@@ -120,7 +119,7 @@ func createLogFile(path string) (*os.File, error) {
 }
 
 func logPath(dir, name string) string {
-	return filepath.Join(dir, logsDir, fileName(name)+logSuffix)
+	return filepath.Join(dir, logsDir, escapeName(name)+logSuffix)
 }
 
 // LogNames are the parts that left a log in dir, sorted.
@@ -142,9 +141,9 @@ func LogNames(dir string) ([]string, error) {
 			continue
 		}
 
-		name, err := url.PathUnescape(escaped)
+		name, err := unescapeName(escaped)
 		if err != nil {
-			return nil, fmt.Errorf("log file %s: %w", entry.Name(), err)
+			return nil, err
 		}
 
 		names = append(names, name)
@@ -163,10 +162,10 @@ type Tail struct {
 	pending string
 }
 
-// OpenTail opens the log of the part name in dir and returns up to the last n
-// lines of it, n < 0 for all, and a Tail at the end of what was read. A part
-// without a log wraps fs.ErrNotExist.
-func OpenTail(dir, name string, n int) (*Tail, []string, error) {
+// OpenTail opens the log of the part name in dir and returns up to the last
+// limit lines of it, limit < 0 for all, and a Tail at the end of what was
+// read. A part without a log wraps fs.ErrNotExist.
+func OpenTail(dir, name string, limit int) (*Tail, []string, error) {
 	path := logPath(dir, name)
 
 	older, err := os.ReadFile(path + rotatedSuffix) //nolint:gosec // G304: our own log
@@ -189,8 +188,8 @@ func OpenTail(dir, name string, n int) (*Tail, []string, error) {
 	}
 
 	lines = append(lines, newer...)
-	if n >= 0 {
-		lines = lines[max(0, len(lines)-n):]
+	if limit >= 0 {
+		lines = lines[max(0, len(lines)-limit):]
 	}
 
 	return tail, lines, nil
@@ -237,7 +236,12 @@ func (t *Tail) Follow(ctx context.Context, every time.Duration, emit func(string
 
 // Close closes the log file.
 func (t *Tail) Close() error {
-	return t.file.Close()
+	err := t.file.Close()
+	if err != nil {
+		return fmt.Errorf("close %s: %w", t.path, err)
+	}
+
+	return nil
 }
 
 func (t *Tail) read() ([]string, error) {
@@ -300,9 +304,9 @@ func (t *Tail) emitSkipped(next *os.File, emit func(string) error) error {
 	defer func() { _ = file.Close() }()
 
 	for _, seen := range []*os.File{t.file, next} {
-		same, err := stillAt(seen, rotated)
-		if err != nil || same {
-			return err
+		same, statErr := stillAt(seen, rotated)
+		if statErr != nil || same {
+			return statErr
 		}
 	}
 

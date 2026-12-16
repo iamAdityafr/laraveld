@@ -5,12 +5,11 @@ import (
 	"fmt"
 
 	"github.com/spf13/cobra"
+
+	"github.com/stubbedev/laraveld/version"
 )
 
-const (
-	programName        = "laraveld"
-	suggestionDistance = 2
-)
+const suggestionDistance = 2
 
 var (
 	errUnknownCommand = errors.New("unknown command")
@@ -21,13 +20,15 @@ func newRootCmd(env *Env) *cobra.Command {
 	var serve mcpFlags
 
 	root := new(cobra.Command)
-	root.Use = programName
+	root.Use = version.Name
 	root.Short = "Laravel development tooling and MCP server"
-	root.Long = programName + " is tooling for local Laravel development and an MCP server that exposes it.\n\n" +
+	root.Long = version.Name + " is tooling for local Laravel development and an MCP server that exposes it.\n\n" +
 		"Without a command and with stdin not a terminal (an MCP client starting it), it serves MCP on stdio\n" +
-		"as `" + programName + " mcp` does; --" + httpFlag + " and --" + httpPathFlag + " are accepted here as " +
-		"spellings of `" + programName + " mcp --" + httpFlag + "`."
-	root.Example = "  " + programName + " mcp\n  " + programName + " mcp --" + httpFlag + "\n  " + programName + " --version"
+		"as `" + version.Name + " " + mcpName + "` does; --" + httpFlag + " and --" + httpPathFlag +
+		" are accepted here as spellings of `" + version.Name + " " + mcpName + " --" + httpFlag + "`."
+	root.Example = "  " + version.Name + " " + mcpName + "\n" +
+		"  " + version.Name + " " + mcpName + " --" + httpFlag + "\n" +
+		"  " + version.Name + " --version"
 	root.Version = versionString()
 	root.SilenceErrors = true
 	root.SilenceUsage = true
@@ -70,11 +71,9 @@ func runWithoutCommand(cmd *cobra.Command, env *Env, serve *mcpFlags) error {
 	}
 
 	return &UsageError{
-		Advice: Advice{
-			Alternatives: nil,
-			Hints:        []string{"run `" + programName + " mcp` to serve MCP on stdio"},
-		},
-		Err: errNoCommand,
+		Alternatives: nil,
+		Hints:        []string{"run `" + version.Name + " " + mcpName + "` to serve MCP on stdio"},
+		Err:          errNoCommand,
 	}
 }
 
@@ -97,7 +96,7 @@ func noArgs(cmd *cobra.Command, args []string) error {
 
 func usageError(cmd *cobra.Command, err error, alternatives ...string) *UsageError {
 	return &UsageError{
-		Advice: Advice{Alternatives: alternatives, Hints: []string{"run `" + cmd.CommandPath() + " --help` for usage"}},
-		Err:    err,
+		Alternatives: alternatives, Hints: []string{"run `" + cmd.CommandPath() + " --help` for usage"},
+		Err: err,
 	}
 }

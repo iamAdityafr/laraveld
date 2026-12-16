@@ -1,6 +1,10 @@
 package watch
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stubbedev/laraveld/internal/laravel"
+)
 
 func TestClassify(t *testing.T) {
 	t.Parallel()
@@ -12,22 +16,23 @@ func TestClassify(t *testing.T) {
 	}{
 		{name: "empty", paths: nil, want: Code},
 		{name: "code", paths: []string{"app/Models/User.php", "routes/web.php"}, want: Code},
-		{name: "env", paths: []string{".env"}, want: Env},
+		{name: "env", paths: []string{laravel.DotEnv}, want: Env},
 		{name: "env variant", paths: []string{".env.testing"}, want: Env},
 		{name: "env-like name", paths: []string{".envrc"}, want: Code},
 		{name: "nested env", paths: []string{"app/.env"}, want: Code},
-		{name: "lock", paths: []string{"composer.lock"}, want: Dependencies},
+		{name: "lock", paths: []string{laravel.ComposerLockFile}, want: Dependencies},
 		{name: "nested lock", paths: []string{"packages/x/composer.lock"}, want: Code},
-		{name: "code and env", paths: []string{"app/x.php", ".env"}, want: Env},
-		{name: "all", paths: []string{".env", "composer.lock", "app/x.php"}, want: Dependencies},
+		{name: "code and env", paths: []string{"app/x.php", laravel.DotEnv}, want: Env},
+		{name: "all", paths: []string{laravel.DotEnv, laravel.ComposerLockFile, "app/x.php"}, want: Dependencies},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := Classify(tc.paths); got != tc.want {
-				t.Errorf("Classify(%q) = %d, want %d", tc.paths, got, tc.want)
+			got := Classify(test.paths)
+			if got != test.want {
+				t.Errorf("Classify(%q) = %d, want %d", test.paths, got, test.want)
 			}
 		})
 	}

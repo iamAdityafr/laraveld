@@ -16,17 +16,22 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/stubbedev/laraveld/internal/testwait"
 )
 
 const (
-	testTimeout = 10 * time.Second
-	pollEvery   = 10 * time.Millisecond
-	stopGrace   = 200 * time.Millisecond
-	stopMargin  = 5 * time.Second
-	longSleep   = "300"
+	stopGrace  = 200 * time.Millisecond
+	stopMargin = 5 * time.Second
+	longSleep  = "300"
+	trueCmd    = "true"
 )
 
-func start(t *testing.T, spec Spec) *Group {
+func argvSpec(argv ...string) Spec {
+	return Spec{Argv: argv, Dir: "", Env: nil, Stdout: nil, Stderr: nil}
+}
+
+func startSpec(t *testing.T, spec Spec) *Group {
 	t.Helper()
 
 	group, err := Start(spec)
@@ -54,14 +59,16 @@ func startReporting(t *testing.T, script string) (*Group, int) {
 
 	t.Cleanup(func() { _ = reader.Close() })
 
-	group := start(t, Spec{Argv: []string{"sh", "-c", script}, Stdout: writer})
+	spec := argvSpec("sh", "-c", script)
+	spec.Stdout = writer
+	group := startSpec(t, spec)
 
 	closeErr := writer.Close()
 	if closeErr != nil {
 		t.Fatalf("close pipe writer: %v", closeErr)
 	}
 
-	deadlineErr := reader.SetReadDeadline(time.Now().Add(testTimeout))
+	deadlineErr := reader.SetReadDeadline(time.Now().Add(testwait.Timeout))
 	if deadlineErr != nil {
 		t.Fatalf("set read deadline: %v", deadlineErr)
 	}
@@ -77,33 +84,6 @@ func startReporting(t *testing.T, script string) (*Group, int) {
 	}
 
 	return group, pid
-}
-
-func alive(pid int) bool {
-	return !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
-}
-
-func requireGone(t *testing.T, pid int) {
-	t.Helper()
-
-	deadline := time.Now().Add(testTimeout)
-	for alive(pid) {
-		if time.Now().After(deadline) {
-			t.Fatalf("pid %d still exists after %v", pid, testTimeout)
-		}
-
-		time.Sleep(pollEvery)
-	}
-}
-
-func requireClosed(t *testing.T, done <-chan struct{}) {
-	t.Helper()
-
-	select {
-	case <-done:
-	case <-time.After(testTimeout):
-		t.Fatalf("not closed within %v", testTimeout)
-	}
 }
 
 func stopWithin(ctx context.Context, t *testing.T, group *Group, grace time.Duration) time.Duration {
@@ -129,7 +109,7 @@ func stopWithin(ctx context.Context, t *testing.T, group *Group, grace time.Dura
 func TestStartRejectsEmptyArgv(t *testing.T) {
 	t.Parallel()
 
-	_, err := Start(Spec{})
+	_, err := Start(argvSpec())
 	if !errors.Is(err, ErrEmptyArgv) {
 		t.Fatalf("got %v, want %v", err, ErrEmptyArgv)
 	}
@@ -140,7 +120,7 @@ func TestStartReportsUnknownProgram(t *testing.T) {
 
 	argv := []string{"procgroup-test-no-such-program"}
 
-	_, err := Start(Spec{Argv: argv})
+	_, err := Start(argvSpec(argv...))
 	if err == nil || !strings.Contains(err.Error(), argv[0]) {
 		t.Fatalf("got %v, want an error naming %q", err, argv[0])
 	}
@@ -156,7 +136,7 @@ func TestStartAppliesDirEnvAndOutput(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	group := start(t, Spec{
+	group := startSpec(t, Spec{
 		Argv:   []string{"sh", "-c", `pwd -P; printf '%s' "$PROCGROUP_TEST" >&2`},
 		Dir:    dir,
 		Env:    []string{"PROCGROUP_TEST=value"},
@@ -164,9 +144,10 @@ func TestStartAppliesDirEnvAndOutput(t *testing.T) {
 		Stderr: &stderr,
 	})
 
-	requireClosed(t, group.Done())
+	testwait.Closed(t, group.Done())
 
-	if waitErr := group.Err(); waitErr != nil {
+	waitErr := group.Err()
+	if waitErr != nil {
 		t.Fatalf("wait error: %v", waitErr)
 	}
 
@@ -186,8 +167,8 @@ func TestStopRemovesBackgroundGrandchild(t *testing.T) {
 
 	stopWithin(t.Context(), t, group, stopGrace)
 
-	requireGone(t, group.PID())
-	requireGone(t, child)
+	testwait.Gone(t, group.PID())
+	testwait.Gone(t, child)
 }
 
 func TestStopKillsChildIgnoringTerm(t *testing.T) {
@@ -212,8 +193,8 @@ func TestStopContextEndsGraceEarly(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if elapsed := stopWithin(ctx, t, group, testTimeout); elapsed >= testTimeout {
-		t.Fatalf("stop with a cancelled context took %v, the whole %v grace period", elapsed, testTimeout)
+	if elapsed := stopWithin(ctx, t, group, testwait.Timeout); elapsed >= testwait.Timeout {
+		t.Fatalf("stop with a cancelled context took %v, the whole %v grace period", elapsed, testwait.Timeout)
 	}
 }
 
@@ -222,44 +203,44 @@ func TestStopRemovesChildOfExitedLeader(t *testing.T) {
 
 	group, child := startReporting(t, "sleep "+longSleep+" & echo $!")
 
-	requireClosed(t, group.Done())
+	testwait.Closed(t, group.Done())
 
 	if got := group.ExitCode(); got != 0 {
 		t.Fatalf("exit code %d, want 0", got)
 	}
 
-	if !alive(child) {
+	if !testwait.Alive(child) {
 		t.Fatalf("child %d gone before stop", child)
 	}
 
 	stopWithin(t.Context(), t, group, stopGrace)
 
-	requireGone(t, child)
+	testwait.Gone(t, child)
 }
 
 func TestStopTwiceAndRacingExit(t *testing.T) {
 	t.Parallel()
 
-	group := start(t, Spec{Argv: []string{"true"}})
+	group := startSpec(t, argvSpec(trueCmd))
 
 	const callers = 4
 
-	var wg sync.WaitGroup
+	var stoppers sync.WaitGroup
 
 	errs := make(chan error, callers)
 
 	for range callers {
-		wg.Go(func() { errs <- group.Stop(t.Context(), stopGrace) })
+		stoppers.Go(func() { errs <- group.Stop(t.Context(), stopGrace) })
 	}
 
 	finished := make(chan struct{})
 
 	go func() {
-		wg.Wait()
+		stoppers.Wait()
 		close(finished)
 	}()
 
-	requireClosed(t, finished)
+	testwait.Closed(t, finished)
 	close(errs)
 
 	for err := range errs {
@@ -274,9 +255,9 @@ func TestStopTwiceAndRacingExit(t *testing.T) {
 func TestExitCodeReportsLeaderStatus(t *testing.T) {
 	t.Parallel()
 
-	group := start(t, Spec{Argv: []string{"sh", "-c", "exit 3"}})
+	group := startSpec(t, argvSpec("sh", "-c", "exit 3"))
 
-	requireClosed(t, group.Done())
+	testwait.Closed(t, group.Done())
 
 	if got := group.ExitCode(); got != 3 {
 		t.Fatalf("exit code %d, want 3", got)
@@ -286,14 +267,14 @@ func TestExitCodeReportsLeaderStatus(t *testing.T) {
 func TestExitCodeReportsSignal(t *testing.T) {
 	t.Parallel()
 
-	group := start(t, Spec{Argv: []string{"sleep", longSleep}})
+	group := startSpec(t, argvSpec("sleep", longSleep))
 
 	err := group.Signal(syscall.SIGTERM)
 	if err != nil {
 		t.Fatalf("signal: %v", err)
 	}
 
-	requireClosed(t, group.Done())
+	testwait.Closed(t, group.Done())
 
 	if got, want := group.ExitCode(), signalExitBase+int(syscall.SIGTERM); got != want {
 		t.Fatalf("exit code %d, want %d", got, want)
@@ -303,7 +284,7 @@ func TestExitCodeReportsSignal(t *testing.T) {
 func TestSignalAfterGroupGoneReportsESRCH(t *testing.T) {
 	t.Parallel()
 
-	group := start(t, Spec{Argv: []string{"true"}})
+	group := startSpec(t, argvSpec(trueCmd))
 
 	stopWithin(t.Context(), t, group, stopGrace)
 
@@ -317,16 +298,10 @@ func TestSignalAfterGroupGoneReportsESRCH(t *testing.T) {
 func TestNoGoroutineRemainsAfterDone(t *testing.T) {
 	before := runtime.NumGoroutine()
 
-	group := start(t, Spec{Argv: []string{"true"}})
+	group := startSpec(t, argvSpec(trueCmd))
 
-	requireClosed(t, group.Done())
+	testwait.Closed(t, group.Done())
 
-	deadline := time.Now().Add(testTimeout)
-	for runtime.NumGoroutine() > before {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d goroutines after Done, %d before Start", runtime.NumGoroutine(), before)
-		}
-
-		time.Sleep(pollEvery)
-	}
+	testwait.Untilf(t, func() bool { return runtime.NumGoroutine() <= before },
+		"no more goroutines than the %d before Start", before)
 }

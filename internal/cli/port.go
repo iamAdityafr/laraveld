@@ -2,6 +2,7 @@ package cli
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -19,6 +20,8 @@ const (
 	defaultHost   = "127.0.0.1"
 	maxPort       = 1<<16 - 1
 	procRoot      = "/proc"
+	procTCP       = "net/tcp"
+	procTCP6      = "net/tcp6"
 	tcpListen     = "0A"
 	socketLink    = "socket:["
 	procLocalAddr = 1
@@ -29,12 +32,11 @@ const (
 var (
 	errPortRange = errors.New("is not a port between 1 and " + strconv.Itoa(maxPort))
 	errPortInUse = errors.New("is in use")
-	procTCPFiles = []string{"net/tcp", "net/tcp6"}
 )
 
-// ResolvePort is the port a server listens on: flag when non-zero, else the
+// resolvePort is the port a server listens on: flag when non-zero, else the
 // first of keys env has a value for, else def.
-func ResolvePort(flag int, env func(string) string, keys []string, def int) (int, error) {
+func resolvePort(flag int, env func(string) string, keys []string, def int) (int, error) {
 	if flag != 0 {
 		return checkPort("--"+portFlag, flag)
 	}
@@ -68,10 +70,10 @@ func appEnv(getenv func(string) string, project *laravel.Project) func(string) s
 	return func(key string) string { return cmp.Or(getenv(key), project.Env(key, "")) }
 }
 
-func checkPortFree(host string, port int) error {
+func checkPortFree(ctx context.Context, host string, port int) error {
 	address := net.JoinHostPort(host, strconv.Itoa(port))
 
-	listener, err := net.Listen("tcp", address)
+	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", address)
 	if err == nil {
 		closeErr := listener.Close()
 		if closeErr != nil {
@@ -105,7 +107,8 @@ func portHolder(proc fs.FS, port int) (string, bool) {
 	}
 
 	for _, entry := range pids {
-		if _, err := strconv.Atoi(entry.Name()); err != nil {
+		_, err := strconv.Atoi(entry.Name())
+		if err != nil {
 			continue
 		}
 
@@ -120,7 +123,7 @@ func portHolder(proc fs.FS, port int) (string, bool) {
 func listeningInodes(proc fs.FS, port int) map[string]bool {
 	inodes := map[string]bool{}
 
-	for _, name := range procTCPFiles {
+	for _, name := range [...]string{procTCP, procTCP6} {
 		table, err := fs.ReadFile(proc, name)
 		if err != nil {
 			continue

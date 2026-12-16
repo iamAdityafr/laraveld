@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/stubbedev/laraveld/internal/supervise"
 	"github.com/stubbedev/laraveld/internal/watch"
 )
 
@@ -100,18 +101,24 @@ func (e Event) String() string {
 // watching. restarts are routed to the unit of the part they name; a request
 // for a part of no unit is closed at once. Run returns the errors of the
 // units' last runs.
-func Run(ctx context.Context, units []Unit, changes <-chan watch.Batch, restarts <-chan Restart, report func(Event)) error {
+func Run(
+	ctx context.Context,
+	units []Unit,
+	changes <-chan watch.Batch,
+	restarts <-chan Restart,
+	report func(Event),
+) error {
 	feeds, routes := feedsOf(units, changes)
 	errs := make([]error, len(units))
 
-	var wg sync.WaitGroup
+	var running sync.WaitGroup
 
 	for i, unit := range units {
-		wg.Go(func() { errs[i] = keep(ctx, unit, feeds[i], report) })
+		running.Go(func() { errs[i] = keep(ctx, unit, feeds[i], report) })
 	}
 
-	wg.Go(func() { route(ctx, units, restarts, routes) })
-	wg.Wait()
+	running.Go(func() { route(ctx, units, restarts, routes) })
+	running.Wait()
 
 	return errors.Join(errs...)
 }
@@ -158,10 +165,10 @@ func route(ctx context.Context, units []Unit, restarts <-chan Restart, routes []
 		case restart = <-restarts:
 		}
 
-		i := slices.IndexFunc(units, func(unit Unit) bool {
+		owner := slices.IndexFunc(units, func(unit Unit) bool {
 			return slices.ContainsFunc(unit.Parts, func(part Part) bool { return part.Name == restart.Name })
 		})
-		if i < 0 {
+		if owner < 0 {
 			close(restart.Done)
 
 			continue
@@ -172,7 +179,7 @@ func route(ctx context.Context, units []Unit, restarts <-chan Restart, routes []
 			close(restart.Done)
 
 			return
-		case routes[i] <- restart:
+		case routes[owner] <- restart:
 		}
 	}
 }
@@ -186,7 +193,7 @@ func keep(ctx context.Context, unit Unit, feed Feed, report func(Event)) error {
 
 		at := time.Now().UTC()
 		for _, part := range unit.Parts {
-			report(Event{At: at, Kind: Down, Name: part.Name, Error: errorText(err)})
+			report(Event{At: at, Kind: Down, Name: part.Name, Error: supervise.ErrorText(err)})
 		}
 
 		if !nextRun(ctx, feed) {
@@ -214,12 +221,4 @@ func nextRun(ctx context.Context, feed Feed) bool {
 			changes = nil
 		}
 	}
-}
-
-func errorText(err error) string {
-	if err == nil {
-		return ""
-	}
-
-	return err.Error()
 }

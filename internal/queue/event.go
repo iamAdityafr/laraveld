@@ -61,7 +61,7 @@ func (e Event) String() string {
 	out.WriteString(": ")
 
 	if e.Status != nil {
-		e.Status.write(&out)
+		e.write(&out)
 
 		return out.String()
 	}

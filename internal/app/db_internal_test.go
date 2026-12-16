@@ -97,18 +97,19 @@ func TestQueryReadOnlySQLite(t *testing.T) {
 	sqlDB.SetMaxOpenConns(1) // force the same connection to be reused
 
 	ctx := t.Context()
+	readOnlyDB := &dbconn.DB{DB: sqlDB, Driver: dbconn.SQLite, Schema: "", Prefix: ""}
 
 	_, err = sqlDB.ExecContext(ctx, "CREATE TABLE t (id INTEGER)")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	_, err = queryReadOnly(ctx, sqlDB, dbconn.SQLite, "INSERT INTO t VALUES (1) RETURNING id")
+	_, err = queryReadOnly(ctx, readOnlyDB, "INSERT INTO t VALUES (1) RETURNING id")
 	if err == nil {
 		t.Error("write through queryReadOnly succeeded, want an error")
 	}
 
-	res, err := queryReadOnly(ctx, sqlDB, dbconn.SQLite, "SELECT count(*) FROM t")
+	res, err := queryReadOnly(ctx, readOnlyDB, "SELECT count(*) FROM t")
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}

@@ -19,10 +19,11 @@ import (
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/procgroup"
-	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/rundir"
 	"github.com/stubbedev/laraveld/internal/stack"
 	"github.com/stubbedev/laraveld/internal/supervise"
 	"github.com/stubbedev/laraveld/internal/watch"
+	"github.com/stubbedev/laraveld/version"
 )
 
 const (
@@ -52,13 +53,19 @@ type runFlags struct {
 type partOutputs func(name string) Output
 
 type plannedPart struct {
-	parts []runtime.Part
+	parts []rundir.Part
 	run   func(ctx context.Context, outputs partOutputs, feed stack.Feed) error
 }
 
 type watchSet struct {
 	include []string
 	exclude []string
+}
+
+// watchSwitch is the --no-watch flag of a command that watches the app's
+// watch set unless it is given.
+type watchSwitch struct {
+	off bool
 }
 
 type supervisedCommand struct {
@@ -82,9 +89,9 @@ func newRunCmd(env *Env) *cobra.Command {
 		strings.Join(watch.LaravelDefaults.Include, ", ") + ", and " + laravel.EnvOverlay("<name>") +
 		" with --env.\nSIGINT or SIGTERM stops the whole group, waiting --" + graceFlag +
 		" before SIGKILL, and exits 0."
-	cmd.Example = "  " + programName + " run -- php artisan schedule:work\n" +
-		"  " + programName + " run -- php artisan horizon\n" +
-		"  " + programName + " run --watch app --watch config -- php artisan app:consume-events"
+	cmd.Example = "  " + version.Name + " run -- php artisan schedule:work\n" +
+		"  " + version.Name + " run -- php artisan horizon\n" +
+		"  " + version.Name + " run --watch app --watch config -- php artisan app:consume-events"
 	cmd.Args = childCommandArgs
 	cmd.RunE = func(cmd *cobra.Command, args []string) error { return flags.run(cmd, env, args) }
 
@@ -179,7 +186,7 @@ type partRun struct {
 func runPart(ctx context.Context, env *Env, run partRun) error {
 	return withDevSession(ctx, env, devOwner{root: run.root, command: run.command, parts: run.part.parts},
 		func(ctx context.Context, dev *devSession) error {
-			err := checkListening(run.part.parts)
+			err := checkListening(ctx, run.part.parts)
 			if err != nil {
 				return err
 			}
@@ -199,13 +206,13 @@ func runPart(ctx context.Context, env *Env, run partRun) error {
 		})
 }
 
-func checkListening(parts []runtime.Part) error {
+func checkListening(ctx context.Context, parts []rundir.Part) error {
 	for _, part := range parts {
 		if part.Port == 0 {
 			continue
 		}
 
-		err := checkPortFree(part.Host, part.Port)
+		err := checkPortFree(ctx, part.Host, part.Port)
 		if err != nil {
 			return fmt.Errorf("%s: %w", part.Name, err)
 		}
@@ -214,9 +221,21 @@ func checkListening(parts []runtime.Part) error {
 	return nil
 }
 
+func (w *watchSwitch) register(flags *pflag.FlagSet, usage string) {
+	flags.BoolVar(&w.off, noWatchFlag, false, usage)
+}
+
+func (w *watchSwitch) of(app loadedApp) watchSet {
+	if w.off {
+		return watchSet{include: nil, exclude: nil}
+	}
+
+	return app.watching()
+}
+
 func (w watchSet) start(ctx context.Context, root string) (<-chan watch.Batch, error) {
 	if w.include == nil {
-		return nil, nil
+		return nil, nil //nolint:nilnil // a nil channel is the feed of a part that does not watch, as stack.Feed documents
 	}
 
 	changes, err := watch.Start(ctx, watch.Options{
@@ -233,12 +252,12 @@ func (w watchSet) start(ctx context.Context, root string) (<-chan watch.Batch, e
 }
 
 func (c supervisedCommand) part() plannedPart {
-	return c.partAs(runtime.Part{Name: c.name, State: runtime.PhaseStarting})
+	return c.partAs(rundir.Starting(c.name))
 }
 
-func (c supervisedCommand) partAs(part runtime.Part) plannedPart {
+func (c supervisedCommand) partAs(part rundir.Part) plannedPart {
 	return plannedPart{
-		parts: []runtime.Part{part},
+		parts: []rundir.Part{part},
 		run: func(ctx context.Context, outputs partOutputs, feed stack.Feed) error {
 			return c.run(ctx, outputs(c.name), feed)
 		},

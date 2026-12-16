@@ -1,6 +1,6 @@
 //go:build unix
 
-package runtime
+package rundir
 
 import (
 	"cmp"
@@ -76,6 +76,26 @@ type Part struct {
 	ExitCode          *int      `json:"exit_code,omitempty"`
 	NextStartAt       time.Time `json:"next_start_at,omitzero"`
 	Error             string    `json:"error,omitempty"`
+}
+
+// Starting is the part called name before it first starts.
+func Starting(name string) Part {
+	return Part{
+		QueueCounts:       nil,
+		Name:              name,
+		State:             PhaseStarting,
+		PID:               0,
+		Host:              "",
+		Port:              0,
+		URL:               "",
+		Profile:           "",
+		Restarts:          0,
+		LastRestartAt:     time.Time{},
+		LastRestartReason: "",
+		ExitCode:          nil,
+		NextStartAt:       time.Time{},
+		Error:             "",
+	}
 }
 
 // Start is p once its process pid started.
@@ -159,24 +179,46 @@ func (s State) Names() []string {
 
 // Find returns the part named name.
 func (s State) Find(name string) (Part, bool) {
-	i := slices.IndexFunc(s.Parts, func(part Part) bool { return part.Name == name })
-	if i < 0 {
-		return Part{}, false
+	var part Part
+
+	found := s.index(name)
+	if found < 0 {
+		return part, false
 	}
 
-	return s.Parts[i], true
+	return s.Parts[found], true
+}
+
+// Missing wraps ErrUnknownPart for the first of names that s has no part
+// of; nil when it has them all.
+func (s State) Missing(names []string) error {
+	for _, name := range names {
+		if s.index(name) < 0 {
+			return unknownPart(name, s.Names())
+		}
+	}
+
+	return nil
+}
+
+func (s State) index(name string) int {
+	return slices.IndexFunc(s.Parts, func(part Part) bool { return part.Name == name })
 }
 
 func (s State) with(name string, change func(Part) Part) (State, error) {
-	i := slices.IndexFunc(s.Parts, func(part Part) bool { return part.Name == name })
-	if i < 0 {
-		return State{}, fmt.Errorf("%w %q; parts: %s", ErrUnknownPart, name, strings.Join(s.Names(), ", "))
+	found := s.index(name)
+	if found < 0 {
+		return s, unknownPart(name, s.Names())
 	}
 
 	s.Parts = slices.Clone(s.Parts)
-	s.Parts[i] = change(s.Parts[i])
+	s.Parts[found] = change(s.Parts[found])
 
 	return s, nil
+}
+
+func unknownPart(name string, parts []string) error {
+	return fmt.Errorf("%w %q; parts: %s", ErrUnknownPart, name, strings.Join(parts, ", "))
 }
 
 // Status is what runs for one app: the state of every command running parts
@@ -210,9 +252,9 @@ func namesOf(states []State) []string {
 }
 
 // ReadStatus reads what runs for the app at root, whose runtime directory is
-// dir, as Commands does.
+// dir, as commands does.
 func ReadStatus(dir, root string) (Status, error) {
-	states, err := Commands(dir)
+	states, err := commands(dir)
 	if err != nil {
 		return Status{}, err
 	}
@@ -220,10 +262,10 @@ func ReadStatus(dir, root string) (Status, error) {
 	return Status{Root: root, Running: len(states) > 0, Commands: states}, nil
 }
 
-// Commands reads the state of every command running parts of the app of dir,
+// commands reads the state of every command running parts of the app of dir,
 // oldest first, after removing what commands that died left behind. A
 // missing dir runs nothing.
-func Commands(dir string) ([]State, error) {
+func commands(dir string) ([]State, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -258,22 +300,22 @@ func Commands(dir string) ([]State, error) {
 }
 
 func readOwner(dir, name string) (State, bool, error) {
+	var state State
+
 	path := filepath.Join(dir, name)
 
 	raw, err := os.ReadFile(path) //nolint:gosec // G304: our own runtime file
 	if errors.Is(err, fs.ErrNotExist) {
-		return State{}, false, nil
+		return state, false, nil
 	}
 
 	if err != nil {
-		return State{}, false, fmt.Errorf("read %s: %w", path, err)
+		return state, false, fmt.Errorf("read %s: %w", path, err)
 	}
-
-	var state State
 
 	err = json.Unmarshal(raw, &state)
 	if err != nil {
-		return State{}, false, fmt.Errorf("parse %s: %w", path, err)
+		return state, false, fmt.Errorf("parse %s: %w", path, err)
 	}
 
 	stale, err := isStale(dir, state)
@@ -281,7 +323,7 @@ func readOwner(dir, name string) (State, bool, error) {
 		return state, err == nil, err
 	}
 
-	return State{}, false, errors.Join(removeFile(path), removeFile(socketPath(dir, state.PID)))
+	return state, false, errors.Join(removeFile(path), removeFile(socketPath(dir, state.PID)))
 }
 
 func isStale(dir string, state State) (bool, error) {
@@ -301,21 +343,17 @@ func isStale(dir string, state State) (bool, error) {
 }
 
 func statePath(dir string, pid int) string {
-	return filepath.Join(dir, stateFilePrefix+strconv.Itoa(pid)+stateFileSuffix)
+	return filepath.Join(dir, pidFileName(stateFilePrefix, pid, stateFileSuffix))
 }
 
-func isStateFile(fileName string) bool {
-	digits, ok := strings.CutPrefix(fileName, stateFilePrefix)
-	if !ok {
-		return false
-	}
-
-	digits, ok = strings.CutSuffix(digits, stateFileSuffix)
-	if !ok {
-		return false
-	}
-
+func isStateFile(name string) bool {
+	digits, hasPrefix := strings.CutPrefix(name, stateFilePrefix)
+	digits, hasSuffix := strings.CutSuffix(digits, stateFileSuffix)
 	pid, err := strconv.Atoi(digits)
 
-	return err == nil && pid > 0
+	return hasPrefix && hasSuffix && err == nil && pid > 0
+}
+
+func pidFileName(prefix string, pid int, suffix string) string {
+	return prefix + strconv.Itoa(pid) + suffix
 }

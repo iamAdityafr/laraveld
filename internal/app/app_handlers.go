@@ -18,6 +18,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
 )
 
@@ -31,16 +32,9 @@ func routes(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) 
 		return toolResult{}, err
 	}
 
-	out, err := proj.Artisan(ctx, "route:list", "--json")
+	all, err := routeList(ctx, proj)
 	if err != nil {
 		return toolResult{}, err
-	}
-
-	var all []map[string]any
-
-	err = json.Unmarshal([]byte(out), &all)
-	if err != nil {
-		return toolResult{}, fmt.Errorf("could not parse route:list output: %w", err)
 	}
 
 	all = filterRoutes(all, args)
@@ -58,6 +52,23 @@ func routes(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) 
 	return jsonResult(ctx, all), nil
 }
 
+// routeList is the app's routes as `php artisan route:list --json` lists them.
+func routeList(ctx context.Context, proj *laravel.Project) ([]map[string]any, error) {
+	out, err := proj.Artisan(ctx, "route:list", "--json")
+	if err != nil {
+		return nil, fmt.Errorf("list the routes: %w", err)
+	}
+
+	var all []map[string]any
+
+	err = json.Unmarshal([]byte(out), &all)
+	if err != nil {
+		return nil, fmt.Errorf("could not parse route:list output: %w", err)
+	}
+
+	return all, nil
+}
+
 // filterRoutes keeps the route:list rows matching the path/name/method
 // arguments (case-insensitive substring matches). It filters in place.
 func filterRoutes(all []map[string]any, args map[string]any) []map[string]any {
@@ -73,16 +84,11 @@ func filterRoutes(all []map[string]any, args map[string]any) []map[string]any {
 		return want == "" || strings.Contains(fold(fmt.Sprint(route[field])), want)
 	}
 
-	filtered := all[:0]
-	for _, route := range all {
-		if matches(route, "uri", pathF, strings.ToLower) &&
-			matches(route, "name", nameF, strings.ToLower) &&
-			matches(route, "method", methodF, strings.ToUpper) {
-			filtered = append(filtered, route)
-		}
-	}
-
-	return filtered
+	return slices.DeleteFunc(all, func(route map[string]any) bool {
+		return !matches(route, "uri", pathF, strings.ToLower) ||
+			!matches(route, "name", nameF, strings.ToLower) ||
+			!matches(route, "method", methodF, strings.ToUpper)
+	})
 }
 
 // psr4Dirs is a PSR-4 target, which composer.json allows as one directory or a
@@ -145,7 +151,7 @@ func psr4Map(p *laravel.Project) map[string]psr4Dirs {
 // resolveActionFile maps a route action ("App\\Http\\Controllers\\X@method" or
 // an invokable "App\\Http\\Controllers\\X") to "relative/path.php:line" using the
 // PSR-4 map. Returns "" for closures or anything it can't resolve.
-func resolveActionFile(p *laravel.Project, psr4 map[string]psr4Dirs, action string) string {
+func resolveActionFile(proj *laravel.Project, psr4 map[string]psr4Dirs, action string) string {
 	if action == "" || !strings.Contains(action, "\\") {
 		return ""
 	}
@@ -165,12 +171,12 @@ func resolveActionFile(p *laravel.Project, psr4 map[string]psr4Dirs, action stri
 	for _, dir := range psr4[prefix] {
 		rel := filepath.Join(dir, file)
 
-		info, err := os.Stat(p.Path(rel))
+		info, err := os.Stat(proj.Path(rel))
 		if err != nil || info.IsDir() {
 			continue
 		}
 
-		if line := scanFuncLine(p.Path(rel), method); line > 0 {
+		if line := scanFuncLine(proj.Path(rel), method); line > 0 {
 			return rel + ":" + strconv.Itoa(line)
 		}
 
@@ -244,7 +250,7 @@ func configValue(ctx context.Context, req *mcp.CallToolRequest, args map[string]
 	}
 
 	if err != nil {
-		return toolResult{}, err
+		return toolResult{}, fmt.Errorf("read config(%q): %w", key, err)
 	}
 
 	resolved, note := resolveLossyConfig(ctx, proj, key, static)
@@ -292,7 +298,7 @@ func resolveLossyConfig(
 	return static, fmt.Sprintf(
 		"Read statically: config/%s.php uses dynamic constructs or PHP syntax newer than 8.1, "+
 			"so parts of this value may be missing. PHP could not resolve it (%v); "+
-			"make sure `php` runs in the app (LARAVELD_PHP) for the exact value.",
+			"make sure `php` runs in the app ("+devconfig.PHPEnv+") for the exact value.",
 		configFileOf(key),
 		phpErr,
 	)
@@ -324,14 +330,11 @@ func absoluteURL(ctx context.Context, req *mcp.CallToolRequest, args map[string]
 	base := strings.TrimRight(proj.Env("APP_URL", "http://localhost"), "/")
 
 	if name := argString(args, "route"); name != "" {
-		out, rerr := proj.Artisan(ctx, "route:list", "--json")
+		all, rerr := routeList(ctx, proj)
 		if rerr != nil {
 			return toolResult{}, rerr
 		}
 
-		var all []map[string]any
-
-		_ = json.Unmarshal([]byte(out), &all)
 		for _, route := range all {
 			if fmt.Sprint(route["name"]) == name {
 				uri := strings.TrimLeft(fmt.Sprint(route["uri"]), "/")
@@ -549,7 +552,7 @@ func artisan(ctx context.Context, req *mcp.CallToolRequest, args map[string]any)
 
 	out, err := proj.Artisan(ctx, slices.Concat([]string{command}, argStrSlice(args, "args"))...)
 	if err != nil {
-		return toolResult{}, err
+		return toolResult{}, fmt.Errorf("artisan %s: %w", command, err)
 	}
 
 	if strings.TrimSpace(out) == "" {
@@ -578,7 +581,7 @@ func tinker(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) 
 
 	out, err := proj.Artisan(ctx, "tinker", "--execute="+code)
 	if err != nil {
-		return toolResult{}, err
+		return toolResult{}, fmt.Errorf("tinker: %w", err)
 	}
 
 	if strings.TrimSpace(out) == "" {

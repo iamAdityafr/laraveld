@@ -9,6 +9,10 @@ import (
 	"strings"
 )
 
+// PHPEnv is the environment variable whose command, parsed as ParseCommand
+// does, replaces php from laraveld.json.
+const PHPEnv = "LARAVELD_PHP"
+
 const (
 	placeholderHost = "{host}"
 	placeholderPort = "{port}"
@@ -23,32 +27,48 @@ var ErrEmptyCommand = errors.New("empty command")
 // involved either way.
 type Command []string
 
-// ParseCommand splits s into a Command the way laraveld.json reads a command
-// given as a string.
-func ParseCommand(s string) (Command, error) {
-	argv, err := splitArgs(s)
+// ParseCommand splits text into a Command the way laraveld.json reads a
+// command given as a string.
+func ParseCommand(text string) (Command, error) {
+	argv, err := splitArgs(text)
 	if err != nil {
-		return nil, fmt.Errorf("command %q: %w", s, err)
+		return nil, fmt.Errorf("command %q: %w", text, err)
 	}
 
 	if len(argv) == 0 {
-		return nil, fmt.Errorf("command %q: %w", s, ErrEmptyCommand)
+		return nil, fmt.Errorf("command %q: %w", text, ErrEmptyCommand)
 	}
 
 	return argv, nil
 }
 
+// PHPCommand is the command artisan runs under: PHPEnv from getenv when set,
+// else configured.
+func PHPCommand(getenv func(string) string, configured Command) (Command, error) {
+	value := getenv(PHPEnv)
+	if value == "" {
+		return configured, nil
+	}
+
+	php, err := ParseCommand(value)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", PHPEnv, err)
+	}
+
+	return php, nil
+}
+
 // UnmarshalJSON accepts both the array and the string form.
 func (c *Command) UnmarshalJSON(raw []byte) error {
 	if bytes.HasPrefix(bytes.TrimSpace(raw), []byte{doubleQuote}) {
-		var s string
+		var text string
 
-		err := json.Unmarshal(raw, &s)
+		err := json.Unmarshal(raw, &text)
 		if err != nil {
 			return fmt.Errorf("command: %w", err)
 		}
 
-		parsed, err := ParseCommand(s)
+		parsed, err := ParseCommand(text)
 		if err != nil {
 			return err
 		}

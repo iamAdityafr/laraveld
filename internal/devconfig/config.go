@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -51,17 +50,7 @@ func OnChanges() []OnChange {
 	return []OnChange{OnChangeAuto, OnChangeRestart, OnChangeReload, OnChangeNone}
 }
 
-const (
-	defaultServeWorkers  = 2
-	defaultGroupMax      = 1
-	defaultJobsPerWorker = 10
-	defaultPoll          = 5 * time.Second
-	defaultCooldown      = 3
-	defaultMemoryMB      = 256
-	defaultTimeout       = 60 * time.Second
-	defaultTries         = 1
-	defaultSleep         = time.Second
-)
+const defaultServeWorkers = 2
 
 // JSON pointers, relative to their section, of the settings a command line
 // can set too: Error.Pointer names them when such a setting is invalid.
@@ -74,31 +63,24 @@ const (
 )
 
 const (
-	groupsPointer    = "/queue/groups"
-	serveKey         = "serve"
-	groupPollPointer = "/poll"
-	minuteUnit       = "m"
-	hourUnit         = "h"
-	zeroSeconds      = "0s"
-	zeroMinutes      = "0m"
+	serveKey    = "serve"
+	minuteUnit  = "m"
+	hourUnit    = "h"
+	zeroSeconds = "0s"
+	zeroMinutes = "0m"
 )
 
-// ErrUnknownGroup is a queue group name that laraveld.json does not define.
-var ErrUnknownGroup = errors.New("unknown queue group")
-
-var (
-	errNegativeDuration = errors.New("negative duration")
-	errMinAboveMax      = errors.New("above max")
-	errNotPositive      = errors.New("must be more than 0s")
-)
+var errNegativeDuration = errors.New("negative duration")
 
 // Config is laraveld.json with every default applied.
+//
+//nolint:lll // struct tags cannot be wrapped
 type Config struct {
-	PHP       Command            `json:"php" jsonschema:"The PHP command artisan runs under. LARAVELD_PHP overrides it."`
-	Watch     Watch              `json:"watch" jsonschema:"Which paths count as a change, relative to the app root."`
-	Serve     Serve              `json:"serve" jsonschema:"The app's web server."`
-	Queue     Queue              `json:"queue" jsonschema:"Queue workers, autoscaled per group."`
-	WS        WS                 `json:"ws" jsonschema:"The websocket server."`
+	PHP       Command            `json:"php"                jsonschema:"The PHP command artisan runs under. LARAVELD_PHP overrides it."`
+	Watch     Watch              `json:"watch"              jsonschema:"Which paths count as a change, relative to the app root."`
+	Serve     Serve              `json:"serve"              jsonschema:"The app's web server."`
+	Queue     Queue              `json:"queue"              jsonschema:"Queue workers, autoscaled per group."`
+	WS        WS                 `json:"ws"                 jsonschema:"The websocket server."`
 	Processes map[string]Process `json:"processes,omitzero" jsonschema:"Extra long-running commands of the stack, by name."`
 }
 
@@ -109,35 +91,14 @@ type Watch struct {
 }
 
 // Serve configures the app's web server.
+//
+//nolint:lll // struct tags cannot be wrapped
 type Serve struct {
-	Server   Server   `json:"server" jsonschema:"auto detects octane, frankenphp or artisan; command runs serve.run."`
-	Workers  int      `json:"workers" minimum:"1" jsonschema:"Workers for octane and frankenphp."`
-	OnChange OnChange `json:"on_change" jsonschema:"Reaction to a code change; auto follows the server."`
-	Run      Command  `json:"run,omitzero" jsonschema:"A custom server command; {host} and {port} are replaced."`
+	Server   Server   `json:"server"          jsonschema:"auto detects octane, frankenphp or artisan; command runs serve.run."`
+	Workers  int      `json:"workers"         jsonschema:"Workers for octane and frankenphp."                                  minimum:"1"`
+	OnChange OnChange `json:"on_change"       jsonschema:"Reaction to a code change; auto follows the server."`
+	Run      Command  `json:"run,omitzero"    jsonschema:"A custom server command; {host} and {port} are replaced."`
 	Reload   Command  `json:"reload,omitzero" jsonschema:"A command run on change instead of managing a server process."`
-}
-
-// Queue configures the queue workers.
-type Queue struct {
-	Connection string           `json:"connection" jsonschema:"The queue connection; empty means the app's queue.default."`
-	Worker     Command          `json:"worker,omitzero" jsonschema:"The command queue:work is run with; unset means php artisan."`
-	Wake       bool             `json:"wake" jsonschema:"Start the first worker on a Redis keyspace event."`
-	Groups     map[string]Group `json:"groups,omitzero" jsonschema:"Worker groups, each scaled on its own."`
-}
-
-// Group is one autoscaled set of workers sharing a list of queues.
-type Group struct {
-	Queues        []string  `json:"queues,omitzero" jsonschema:"Queues in priority order; unset means the connection's default."`
-	Min           int       `json:"min" minimum:"0" jsonschema:"Workers kept while idle."`
-	Max           int       `json:"max" minimum:"1" jsonschema:"Upper bound on workers."`
-	JobsPerWorker int       `json:"jobs_per_worker" minimum:"1" jsonschema:"Pending jobs that justify one worker."`
-	Poll          Duration  `json:"poll" jsonschema:"How often the backlog is read."`
-	Cooldown      int       `json:"cooldown" minimum:"1" jsonschema:"Consecutive polls below the current size before scaling down."`
-	Memory        int       `json:"memory" minimum:"1" jsonschema:"queue:work --memory, in megabytes."`
-	Timeout       Duration  `json:"timeout" jsonschema:"queue:work --timeout."`
-	Tries         int       `json:"tries" minimum:"0" jsonschema:"queue:work --tries."`
-	Sleep         Duration  `json:"sleep" jsonschema:"queue:work --sleep."`
-	MaxTime       *Duration `json:"max_time,omitzero" jsonschema:"queue:work --max-time; unset: none, or 60s for database queues."`
 }
 
 // WS configures the websocket server.
@@ -147,10 +108,10 @@ type WS struct {
 
 // Process is an extra long-running command of the stack.
 type Process struct {
-	Run   Command           `json:"run" jsonschema:"The command to run."`
+	Run   Command           `json:"run"            jsonschema:"The command to run."`
 	Watch bool              `json:"watch,omitzero" jsonschema:"Restart the process on change."`
-	Cwd   string            `json:"cwd,omitzero" jsonschema:"Working directory, relative to the app root."`
-	Env   map[string]string `json:"env,omitzero" jsonschema:"Extra environment variables."`
+	Cwd   string            `json:"cwd,omitzero"   jsonschema:"Working directory, relative to the app root."`
+	Env   map[string]string `json:"env,omitzero"   jsonschema:"Extra environment variables."`
 }
 
 // Duration is a time.Duration written in laraveld.json as a Go duration
@@ -178,84 +139,6 @@ func Defaults() Config {
 	}
 }
 
-// DefaultGroup is the configuration of a queue group that sets no keys.
-func DefaultGroup() Group {
-	return Group{
-		Queues:        nil,
-		Min:           0,
-		Max:           defaultGroupMax,
-		JobsPerWorker: defaultJobsPerWorker,
-		Poll:          Duration(defaultPoll),
-		Cooldown:      defaultCooldown,
-		Memory:        defaultMemoryMB,
-		Timeout:       Duration(defaultTimeout),
-		Tries:         defaultTries,
-		Sleep:         Duration(defaultSleep),
-		MaxTime:       nil,
-	}
-}
-
-// Group returns the configured group called name.
-func (q Queue) Group(name string) (Group, error) {
-	group, ok := q.Groups[name]
-	if ok {
-		return group, nil
-	}
-
-	configured := "none"
-	if len(q.Groups) > 0 {
-		configured = strings.Join(slices.Sorted(maps.Keys(q.Groups)), ", ")
-	}
-
-	return Group{}, fmt.Errorf("%s: %w %q; configured: %s", groupsPointer, ErrUnknownGroup, name, configured)
-}
-
-// UnmarshalJSON fills the keys a group leaves out with DefaultGroup.
-func (g *Group) UnmarshalJSON(raw []byte) error {
-	type plain Group
-
-	group := plain(DefaultGroup())
-
-	err := json.Unmarshal(raw, &group)
-	if err != nil {
-		return fmt.Errorf("queue group: %w", err)
-	}
-
-	*g = Group(group)
-
-	return nil
-}
-
-// Validate reports the first setting of g that laraveld.json does not allow,
-// with its JSON pointer relative to the group: what the schema rejects, then
-// min above max and a poll of 0s, which the schema cannot express.
-func (g Group) Validate() error {
-	schema, err := compiled()
-	if err != nil {
-		return err
-	}
-
-	doc, err := jsonValue(g)
-	if err != nil {
-		return err
-	}
-
-	err = newValidation(schema, "").check(schema.group, doc, "")
-	if err != nil {
-		return err
-	}
-
-	if g.Min > g.Max {
-		return &Error{File: "", Pointer: PointerMin, Err: fmt.Errorf("%d: %w %d", g.Min, errMinAboveMax, g.Max)}
-	}
-
-	if g.Poll <= 0 {
-		return &Error{File: "", Pointer: groupPollPointer, Err: fmt.Errorf("%s: %w", g.Poll, errNotPositive)}
-	}
-
-	return nil
-}
-
 // Validate reports the first setting of s that laraveld.json does not allow,
 // with its JSON pointer relative to serve.
 func (s Serve) Validate() error {
@@ -278,12 +161,12 @@ func (d Duration) String() string {
 	return trimZero(trimZero(time.Duration(d).String(), minuteUnit, zeroSeconds), hourUnit, zeroMinutes)
 }
 
-func trimZero(s, unit, zero string) string {
-	if strings.HasSuffix(s, unit+zero) {
-		return strings.TrimSuffix(s, zero)
+func trimZero(text, unit, zero string) string {
+	if strings.HasSuffix(text, unit+zero) {
+		return strings.TrimSuffix(text, zero)
 	}
 
-	return s
+	return text
 }
 
 // MarshalJSON writes the duration as its String form.
@@ -298,14 +181,14 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON reads a Go duration string.
 func (d *Duration) UnmarshalJSON(raw []byte) error {
-	var s string
+	var text string
 
-	err := json.Unmarshal(raw, &s)
+	err := json.Unmarshal(raw, &text)
 	if err != nil {
 		return fmt.Errorf("duration: %w", err)
 	}
 
-	parsed, err := parseDuration(s)
+	parsed, err := parseDuration(text)
 	if err != nil {
 		return err
 	}
@@ -315,14 +198,14 @@ func (d *Duration) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
-func parseDuration(s string) (Duration, error) {
-	parsed, err := time.ParseDuration(s)
+func parseDuration(text string) (Duration, error) {
+	parsed, err := time.ParseDuration(text)
 	if err != nil {
 		return 0, fmt.Errorf("duration: %w", err)
 	}
 
 	if parsed < 0 {
-		return 0, fmt.Errorf("duration %q: %w", s, errNegativeDuration)
+		return 0, fmt.Errorf("duration %q: %w", text, errNegativeDuration)
 	}
 
 	return Duration(parsed), nil

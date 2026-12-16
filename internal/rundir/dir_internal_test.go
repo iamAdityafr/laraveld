@@ -1,6 +1,6 @@
 //go:build unix
 
-package runtime
+package rundir
 
 import (
 	"errors"
@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stubbedev/laraveld/version"
 )
 
 func TestDirIsStablePerRealPath(t *testing.T) {
@@ -39,7 +41,7 @@ func TestDirIsStablePerRealPath(t *testing.T) {
 	}
 
 	key := filepath.Base(direct)
-	if direct != linked || filepath.Dir(direct) != filepath.Join(state, appDir) ||
+	if direct != linked || filepath.Dir(direct) != filepath.Join(state, version.Name) ||
 		!strings.HasPrefix(key, "shop"+keySeparator) || len(key) != len("shop"+keySeparator)+keyHexDigits {
 		t.Fatalf("dirs %s and %s, want one shop-<16 hex> below %s", direct, linked, state)
 	}
@@ -56,8 +58,8 @@ func TestStateHomeIgnoresARelativeXDGStateHome(t *testing.T) {
 	}
 
 	got, err = StateHome(func(string) string { return "relative" })
-	if err != nil || !strings.HasSuffix(got, defaultStateHome) {
-		t.Fatalf("relative: %s, %v; want ~/%s", got, err, defaultStateHome)
+	if err != nil || !strings.HasSuffix(got, filepath.Join(userStateDir, stateDir)) {
+		t.Fatalf("relative: %s, %v; want ~/%s", got, err, filepath.Join(userStateDir, stateDir))
 	}
 }
 
@@ -66,34 +68,34 @@ func TestAPartLockedByAnotherCommandIsRefusedWithTheHoldersPID(t *testing.T) {
 
 	dir := filepath.Join(t.TempDir(), "app")
 
-	first, err := Acquire(dir, []string{"serve", "queue:default"}, 4100)
+	first, err := acquire(dir, []string{testServe, "queue:default"}, 4100)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	_, err = Acquire(dir, []string{"ws", "serve"}, 4200)
+	_, err = acquire(dir, []string{"ws", testServe}, 4200)
 
-	var locked *LockedError
+	var locked *lockedError
 	if !errors.As(err, &locked) || !errors.Is(err, ErrLocked) || locked.PID != 4100 {
 		t.Fatalf("second acquire: %v, want ErrLocked held by 4100", err)
 	}
 
-	other, err := Acquire(dir, []string{"ws"}, 4200)
+	other, err := acquire(dir, []string{"ws"}, 4200)
 	if err != nil {
 		t.Fatalf("acquire a part nobody holds: %v; the failed acquire must not keep ws", err)
 	}
 
-	err = errors.Join(first.Release(), other.Release())
+	err = errors.Join(first.release(), other.release())
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	again, err := Acquire(dir, []string{"serve"}, 4300)
+	again, err := acquire(dir, []string{testServe}, 4300)
 	if err != nil {
 		t.Fatalf("acquire after release: %v", err)
 	}
 
-	err = again.Release()
+	err = again.release()
 	if err != nil {
 		t.Fatal(err)
 	}

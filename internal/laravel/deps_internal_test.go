@@ -14,6 +14,7 @@ const mcpModulePrefix = "github.com/modelcontextprotocol/"
 func goList(t *testing.T, args ...string) []string {
 	t.Helper()
 
+	//nolint:gosec // G204: args are this file's constants, run through the go tool under test
 	out, err := exec.CommandContext(t.Context(), "go", append([]string{"list"}, args...)...).Output()
 	if err != nil {
 		t.Fatalf("go list %s: %v", strings.Join(args, " "), err)

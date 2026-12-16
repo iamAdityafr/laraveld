@@ -8,6 +8,7 @@ import (
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/serve"
+	"github.com/stubbedev/laraveld/internal/testwait"
 	"github.com/stubbedev/laraveld/internal/ws"
 )
 
@@ -20,10 +21,10 @@ func TestWSRestartsReverbOnChangeAndStopsItsGroup(t *testing.T) {
 	t.Parallel()
 
 	app := newFakePHPApp(t, reverbLockJSON)
-	port := freePort(t)
+	port := testPort(t)
 	app.touch(t, laravel.DotEnv, ws.PortEnv+"="+strconv.Itoa(port)+"\n")
 
-	live := startRunWith(t, app.environ, "-C", app.root, "--json", wsName, "--"+debugFlag, "--", "--hostname=localhost")
+	live := startRunWith(t, app.environ, "-C", app.root, jsonArg, wsName, "--"+debugFlag, "--", "--hostname=localhost")
 	started := requireStarted(t, live, wsName)
 
 	address := defaultHost + ":" + strconv.Itoa(port)
@@ -55,7 +56,7 @@ func TestWSRestartsReverbOnChangeAndStopsItsGroup(t *testing.T) {
 			t.Fatalf("events %+v and %+v lack a pid", started, restarted)
 		}
 
-		requireGone(t, pid)
+		testwait.Gone(t, pid)
 	}
 }
 
@@ -63,8 +64,8 @@ func TestWSHostAndPortPrecedence(t *testing.T) {
 	t.Parallel()
 
 	unset := configuredWS()
-	reverbEnv := map[string]string{ws.HostEnv: "0.0.0.0", ws.PortEnv: "6001"}
-	withPort := map[string]string{ws.HostEnv: "0.0.0.0", ws.PortEnv: "6001", serve.PortVar: "7000"}
+	reverbEnv := map[string]string{ws.HostEnv: anyHost, ws.PortEnv: "6001"}
+	withPort := map[string]string{ws.HostEnv: anyHost, ws.PortEnv: "6001", serve.PortVar: "7000"}
 
 	cases := []struct {
 		name     string
@@ -74,12 +75,12 @@ func TestWSHostAndPortPrecedence(t *testing.T) {
 		wantPort int
 	}{
 		{"defaults", unset, nil, defaultHost, ws.DefaultPort},
-		{"reverb keys", unset, reverbEnv, "0.0.0.0", 6001},
-		{"$PORT over the reverb port", unset, withPort, "0.0.0.0", 7000},
+		{"reverb keys", unset, reverbEnv, anyHost, 6001},
+		{"$PORT over the reverb port", unset, withPort, anyHost, 7000},
 		{"flags over everything", wsRequest{host: "::1", port: 9000, debug: false, extra: nil}, withPort, "::1", 9000},
 	}
 
-	for _, c := range cases {
+	for _, precedence := range cases {
 		app := loadedApp{
 			root:    "",
 			cfg:     devconfig.Defaults(),
@@ -87,18 +88,25 @@ func TestWSHostAndPortPrecedence(t *testing.T) {
 			php:     devconfig.Command{"php"},
 			project: nil,
 			include: nil,
-			env:     func(key string) string { return c.env[key] },
+			env:     func(key string) string { return precedence.env[key] },
 		}
 
-		got, err := c.request.options(app)
+		got, err := precedence.request.options(app)
 		if err != nil {
-			t.Errorf("%s: %v", c.name, err)
+			t.Errorf("%s: %v", precedence.name, err)
 
 			continue
 		}
 
-		if got.Host != c.wantHost || got.Port != c.wantPort {
-			t.Errorf("%s: %s:%d, want %s:%d", c.name, got.Host, got.Port, c.wantHost, c.wantPort)
+		if got.Host != precedence.wantHost || got.Port != precedence.wantPort {
+			t.Errorf(
+				"%s: %s:%d, want %s:%d",
+				precedence.name,
+				got.Host,
+				got.Port,
+				precedence.wantHost,
+				precedence.wantPort,
+			)
 		}
 	}
 }
@@ -136,7 +144,7 @@ func TestWSUsageErrors(t *testing.T) {
 	app.touch(t, devconfig.FileName, `{"ws": {"run": ["soketi", "start"]}}`)
 
 	for _, args := range [][]string{
-		{wsName, "extra"},
+		{wsName, extraArg},
 		{wsName, "--" + portFlag, "70000"},
 		{wsName, "--" + debugFlag},
 	} {

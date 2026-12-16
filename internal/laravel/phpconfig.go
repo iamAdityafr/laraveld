@@ -1,6 +1,7 @@
 package laravel
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,8 @@ import (
 	phperrors "github.com/VKCOM/php-parser/pkg/errors"
 	"github.com/VKCOM/php-parser/pkg/parser"
 	phpver "github.com/VKCOM/php-parser/pkg/version"
+
+	"github.com/stubbedev/laraveld/internal/truncate"
 )
 
 // configKeyRe restricts config keys to safe characters before embedding them in
@@ -45,6 +48,9 @@ const (
 	phpLitFalse = "false"
 	phpLitNull  = "null"
 )
+
+// phpExt is the extension of PHP source files.
+const phpExt = ".php"
 
 // Laravel app directories the path helpers resolve to.
 const (
@@ -131,12 +137,11 @@ func (p *Project) parseFileAST(path string) (parsedFile, error) {
 // current env, and reports whether any dynamic construct or unparseable syntax
 // was skipped.
 func (p *Project) readConfigFile(name string) (any, bool, error) {
-	file, err := p.parseFileAST(p.Path(laravelConfigDir, name+".php"))
+	file, err := p.parseFileAST(p.Path(laravelConfigDir, name+phpExt))
 	if err != nil {
 		return nil, false, err
 	}
-	// Syntax newer than the parser's grammar leaves holes in the tree, so the
-	// static result can't be trusted: route it through the PHP fallback.
+
 	eval := p.newEvaluator()
 	eval.lossy = file.partial
 
@@ -192,7 +197,7 @@ func preview(s string) string {
 		return s
 	}
 
-	return strings.ToValidUTF8(s[:configPreviewLen], "") + "…"
+	return truncate.UTF8(s, configPreviewLen) + "…"
 }
 
 // Config statically resolves a dotted config key (file.path.into.array): the
@@ -202,7 +207,6 @@ func (p *Project) Config(key string) (ConfigValue, error) {
 
 	val, lossy, err := p.readConfigFile(segs[0])
 	if errors.Is(err, errConfigUnparsedReturn) {
-		// No static value; the read is lossy, so callers ask PHP.
 		val, err = nil, nil
 	}
 
@@ -230,26 +234,25 @@ func (p *Project) Config(key string) (ConfigValue, error) {
 // ConfigString returns a config value as a string, falling back to def when it
 // is unset, null, empty or unreadable.
 func (p *Project) ConfigString(key, def string) string {
-	cv, err := p.Config(key)
-	if err != nil || !cv.Found || cv.Value == nil {
+	value, err := p.Config(key)
+	if err != nil || !value.Found {
 		return def
 	}
 
-	if s := fmt.Sprint(cv.Value); s != "" {
-		return s
-	}
-
-	return def
+	return cmp.Or(ScalarString(value.Value), def)
 }
 
 // ConfigMap returns a config value that is an array with string keys, or nil.
 func (p *Project) ConfigMap(key string) map[string]any {
-	cv, err := p.Config(key)
-	if err != nil || !cv.Found {
+	value, err := p.Config(key)
+	if err != nil || !value.Found {
 		return nil
 	}
 
-	obj, _ := cv.Value.(map[string]any)
+	obj, isMap := value.Value.(map[string]any)
+	if !isMap {
+		return nil
+	}
 
 	return obj
 }
@@ -264,8 +267,9 @@ func (p *Project) ConfigFiles() ([]string, error) {
 	var out []string
 
 	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".php") {
-			out = append(out, strings.TrimSuffix(entry.Name(), ".php"))
+		name, isPHP := strings.CutSuffix(entry.Name(), phpExt)
+		if isPHP && !entry.IsDir() {
+			out = append(out, name)
 		}
 	}
 
@@ -346,8 +350,6 @@ func evalConstant(node ast.Vertex) (any, bool) {
 	case *ast.ExprConstFetch:
 		return constFetchValue(nameString(expr.Const)), true
 	case *ast.ExprClassConstFetch:
-		// Foo::class evaluates to the class name as written; other class
-		// constants we can't resolve statically, so report them descriptively.
 		if identString(expr.Const) == "class" {
 			return nameString(expr.Class), true
 		}
@@ -537,7 +539,6 @@ func (e *evaluator) evalStaticCall(class, method string, args []ast.Vertex) any 
 		case "upper":
 			return strings.ToUpper(arg(0, ""))
 		default:
-			// Other Str helpers fall through to the lossy placeholder.
 		}
 	}
 
@@ -609,8 +610,6 @@ func (e *evaluator) evalKeyedArray(arr *ast.ExprArray) map[string]any {
 
 	for _, item := range arr.Items {
 		elem, isItem := item.(*ast.ExprArrayItem)
-		// Skip spreads (`...$x`): they unpack a runtime value we can't
-		// resolve statically. Mark the eval lossy so callers fall back to PHP.
 		if isItem && elem.EllipsisTkn != nil {
 			e.lossy = true
 
@@ -625,7 +624,6 @@ func (e *evaluator) evalKeyedArray(arr *ast.ExprArray) map[string]any {
 		if elem.Key != nil {
 			key = phpString(e.evalPHP(elem.Key))
 		} else {
-			// Mixed array: unkeyed items take the next integer index.
 			key = strconv.Itoa(idx)
 			idx++
 		}
@@ -655,8 +653,7 @@ func (e *evaluator) evalCall(name string, args []ast.Vertex) any {
 	if val, ok := e.evalBuiltin(name, vals); ok {
 		return val
 	}
-	// Anything else, or a supported function called in a form not modeled
-	// above.
+
 	return e.unresolvedCall(name)
 }
 
@@ -845,7 +842,7 @@ func filterTruthy(val any) any {
 func parseURLComponent(raw, component string) (any, bool) {
 	parsed, err := url.Parse(raw)
 	if err != nil {
-		return nil, true // PHP returns false; null reads the same to a config
+		return nil, true
 	}
 
 	if component == "PHP_URL_PORT" {
@@ -901,9 +898,8 @@ func castEnv(raw string) any {
 	case "empty", "(empty)":
 		return ""
 	default:
-		// Anything else is a literal string, quotes aside.
 	}
-	// Strip surrounding quotes Laravel allows in .env values.
+
 	if len(raw) >= phpQuotedMinLen && raw[0] == '"' && raw[len(raw)-1] == '"' {
 		return raw[1 : len(raw)-1]
 	}

@@ -109,7 +109,7 @@ func (p *Project) Models() []Model {
 				return nil
 			}
 
-			if strings.HasSuffix(path, ".php") && looksLikeModelFile(path) {
+			if strings.HasSuffix(path, phpExt) && looksLikeModelFile(path) {
 				out = append(out, p.modelsInFile(eval, path)...)
 			}
 
@@ -136,8 +136,6 @@ func (p *Project) modelsInFile(eval *evaluator, path string) []Model {
 
 	found := eval.modelsInStmts(file.root.Stmts, "", rel)
 	if len(found) == 0 && file.partial {
-		// The parser dropped the class itself; keep the model visible from
-		// its declaration line.
 		if info, ok := modelFromHeader(path, rel); ok {
 			found = append(found, info)
 		}
@@ -242,8 +240,6 @@ func (e *evaluator) modelsInStmts(stmts []ast.Vertex, ns, file string) []Model {
 	for _, stmt := range stmts {
 		switch node := stmt.(type) {
 		case *ast.StmtNamespace:
-			// Braced `namespace X { ... }` nests its statements; braceless
-			// `namespace X;` has no children and applies to following siblings.
 			if len(node.Stmts) > 0 {
 				out = append(out, e.modelsInStmts(node.Stmts, nameString(node.Name), file)...)
 			} else {
@@ -254,7 +250,6 @@ func (e *evaluator) modelsInStmts(stmts []ast.Vertex, ns, file string) []Model {
 				out = append(out, info)
 			}
 		default:
-			// Other top-level statements (use, functions, …) declare no models.
 		}
 	}
 
@@ -294,7 +289,6 @@ func (e *evaluator) classToModel(class *ast.StmtClass, namespace, file string) (
 				isModel = true
 			}
 		default:
-			// Constants, trait uses, … carry nothing we report.
 		}
 	}
 
@@ -304,8 +298,6 @@ func (e *evaluator) classToModel(class *ast.StmtClass, namespace, file string) (
 // applyModelMethod records a casts() method or a relation method and reports
 // whether the method was one of them.
 func (e *evaluator) applyModelMethod(info *Model, method *ast.StmtClassMethod) bool {
-	// Laravel 11+ defines casts via a casts() method; it takes precedence
-	// over a legacy $casts property.
 	if casts, ok := e.extractCastsMethod(method); ok {
 		info.Casts = casts
 
@@ -349,7 +341,6 @@ func (e *evaluator) applyModelProperty(info *Model, list *ast.StmtPropertyList) 
 			info.Casts = toStrMap(e.evalPHP(prop.Expr))
 			matched = true
 		default:
-			// Any other property is not part of the model's schema.
 		}
 	}
 
@@ -483,21 +474,14 @@ func toStrMap(v any) map[string]string {
 	}
 
 	out := make(map[string]string, len(obj))
-	for k, val := range obj {
-		out[k] = strings.TrimSpace(strings.Trim(strings.ReplaceAll(toScalarString(val), "\n", " "), " "))
+	for key, val := range obj {
+		switch text := val.(type) {
+		case string:
+			out[key] = strings.TrimSpace(strings.ReplaceAll(text, "\n", " "))
+		default:
+			out[key] = ""
+		}
 	}
 
 	return out
-}
-
-func toScalarString(v any) string {
-	if v == nil {
-		return ""
-	}
-
-	if s, ok := v.(string); ok {
-		return s
-	}
-
-	return ""
 }

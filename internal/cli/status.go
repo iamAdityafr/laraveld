@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -14,7 +15,8 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
-	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/rundir"
+	"github.com/stubbedev/laraveld/version"
 )
 
 const (
@@ -47,13 +49,13 @@ func newStatusCmd(env *Env) *cobra.Command {
 	cmd.Short = "Show what runs for the app and in which state"
 	cmd.Long = "Show every part that " + upName + ", " + serveName + ", " + queueName + ", " + wsName + " or " +
 		runName + " runs for the app, from another shell: its state, pid or workers, port, restarts and the " +
-		"reason of the last one. With --json, the state of every running command.\n\n" +
+		"reason of the last one. With --" + jsonFlag + ", the state of every running command.\n\n" +
 		"Exits 0 when every part is running, 1 when a part is not, and 4 when nothing runs for the app.\n" +
 		"--" + waitFlag + " first waits until every part is running and every listening part accepts " +
 		"connections, and exits 5 after --" + timeoutFlag + "."
-	cmd.Example = "  " + programName + " " + statusName + "\n" +
-		"  " + programName + " " + statusName + " --json\n" +
-		"  " + programName + " " + upName + " & " + programName + " " + statusName + " --" + waitFlag +
+	cmd.Example = "  " + version.Name + " " + statusName + "\n" +
+		"  " + version.Name + " " + statusName + " --" + jsonFlag + "\n" +
+		"  " + version.Name + " " + upName + " & " + version.Name + " " + statusName + " --" + waitFlag +
 		" && php artisan dusk"
 	cmd.Args = noArgs
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error { return flags.run(cmd, env) }
@@ -77,23 +79,23 @@ func (f *statusFlags) run(cmd *cobra.Command, env *Env) error {
 		return usageError(cmd, errTimeoutNotPositive)
 	}
 
-	root, dir, err := appRuntimeDir(env)
+	app, err := env.appRuntime()
 	if err != nil {
 		return err
 	}
 
-	read := runtime.ReadStatus
+	read := readStatus
 	if f.wait {
-		read = func(dir, root string) (runtime.Status, error) { return awaitReady(cmd.Context(), dir, root, f.timeout) }
+		read = func(app appRuntime) (rundir.Status, error) { return awaitReady(cmd.Context(), app, f.timeout) }
 	}
 
-	status, err := read(dir, root)
+	status, err := read(app)
 	if err != nil {
 		return err
 	}
 
 	if !status.Running {
-		return notRunning(root)
+		return notRunning(app.root)
 	}
 
 	err = env.Output().Result(status, func(w io.Writer) { writeStatus(w, status) })
@@ -109,25 +111,23 @@ func (f *statusFlags) run(cmd *cobra.Command, env *Env) error {
 	return nil
 }
 
-func appRuntimeDir(env *Env) (string, string, error) {
-	root, err := env.Root()
+func readStatus(app appRuntime) (rundir.Status, error) {
+	status, err := rundir.ReadStatus(app.dir, app.root)
 	if err != nil {
-		return "", "", err
+		return rundir.Status{}, fmt.Errorf("read the state of %s: %w", app.root, err)
 	}
 
-	dir, err := runtimeDir(env, root)
-
-	return root, dir, err
+	return status, nil
 }
 
 func notRunning(root string) error {
 	return &NotFoundError{
-		Advice: Advice{Alternatives: nil, Hints: []string{"run `" + programName + " " + upName + "` to start it"}},
-		Err:    fmt.Errorf("%s: %w", root, runtime.ErrNotRunning),
+		Alternatives: nil, Hints: []string{"run `" + version.Name + " " + upName + "` to start it"},
+		Err: fmt.Errorf("%s: %w", root, rundir.ErrNotRunning),
 	}
 }
 
-func awaitReady(ctx context.Context, dir, root string, timeout time.Duration) (runtime.Status, error) {
+func awaitReady(ctx context.Context, app appRuntime, timeout time.Duration) (rundir.Status, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -135,9 +135,9 @@ func awaitReady(ctx context.Context, dir, root string, timeout time.Duration) (r
 	defer ticker.Stop()
 
 	for {
-		status, err := runtime.ReadStatus(dir, root)
+		status, err := readStatus(app)
 		if err != nil {
-			return runtime.Status{}, err
+			return rundir.Status{}, err
 		}
 
 		if status.Running && ready(ctx, status.Parts()) {
@@ -146,17 +146,17 @@ func awaitReady(ctx context.Context, dir, root string, timeout time.Duration) (r
 
 		select {
 		case <-ctx.Done():
-			return runtime.Status{}, &TimeoutError{
-				Advice: Advice{},
-				Err:    fmt.Errorf("wait %v for %s to run: %w", timeout, root, ctx.Err()),
+			return rundir.Status{}, &TimeoutError{
+				Advice: noAdvice(),
+				Err:    fmt.Errorf("wait %v for %s to run: %w", timeout, app.root, ctx.Err()),
 			}
 		case <-ticker.C:
 		}
 	}
 }
 
-func ready(ctx context.Context, parts []runtime.Part) bool {
-	if len(notRunningParts(parts)) > 0 {
+func ready(ctx context.Context, parts []rundir.Part) bool {
+	if !allRunning(parts) {
 		return false
 	}
 
@@ -181,11 +181,11 @@ func ready(ctx context.Context, parts []runtime.Part) bool {
 	return true
 }
 
-func notRunningParts(parts []runtime.Part) []string {
+func notRunningParts(parts []rundir.Part) []string {
 	var names []string
 
 	for _, part := range parts {
-		if part.State != runtime.PhaseRunning {
+		if !isRunning(part) {
 			names = append(names, part.Name+" ("+string(part.State)+")")
 		}
 	}
@@ -193,7 +193,15 @@ func notRunningParts(parts []runtime.Part) []string {
 	return names
 }
 
-func writeStatus(w io.Writer, status runtime.Status) {
+func allRunning(parts []rundir.Part) bool {
+	return !slices.ContainsFunc(parts, func(part rundir.Part) bool { return !isRunning(part) })
+}
+
+func isRunning(part rundir.Part) bool {
+	return part.State == rundir.PhaseRunning
+}
+
+func writeStatus(w io.Writer, status rundir.Status) {
 	for _, state := range status.Commands {
 		_, _ = fmt.Fprintf(w, "%s, pid %d, since %s\n", state.Command, state.PID, state.StartedAt.Format(time.RFC3339))
 	}
@@ -201,7 +209,7 @@ func writeStatus(w io.Writer, status runtime.Status) {
 	writeParts(w, status.Parts())
 }
 
-func writeParts(w io.Writer, parts []runtime.Part) {
+func writeParts(w io.Writer, parts []rundir.Part) {
 	table := tabwriter.NewWriter(w, 0, 0, tableGap, ' ', 0)
 
 	_, _ = fmt.Fprintln(table, "NAME\tSTATE\tPID\tPORT\tRESTARTS\tLAST")
@@ -214,7 +222,7 @@ func writeParts(w io.Writer, parts []runtime.Part) {
 	_ = table.Flush()
 }
 
-func processColumn(part runtime.Part) string {
+func processColumn(part rundir.Part) string {
 	if part.QueueCounts != nil {
 		return strconv.Itoa(part.Workers) + " workers, " + strconv.FormatInt(part.Pending, 10) + " pending"
 	}
@@ -222,7 +230,7 @@ func processColumn(part runtime.Part) string {
 	return orNone(part.PID)
 }
 
-func lastColumn(part runtime.Part) string {
+func lastColumn(part rundir.Part) string {
 	switch {
 	case part.Error != "":
 		return part.Error

@@ -53,7 +53,7 @@ func TestNoCrossContamination(t *testing.T) {
 func checkOwnProject(t *testing.T, cache *Cache, root, wantName, wantPkg string) {
 	t.Helper()
 
-	proj := New(root, Options{EnvName: "", PHPBin: "", Cache: cache})
+	proj := New(root, Options{EnvName: "", PHP: nil, Cache: cache})
 
 	cv, err := proj.Config("app.name")
 	if err != nil || !cv.Found || cv.Value != wantName {
@@ -67,7 +67,7 @@ func checkOwnProject(t *testing.T, cache *Cache, root, wantName, wantPkg string)
 	if !proj.HasPackage(wantPkg) {
 		t.Errorf("root %s: missing own package %s", root, wantPkg)
 	}
-	// Must NOT see the other root's package.
+
 	otherPkg := "vendor/bravo"
 	if wantPkg == otherPkg {
 		otherPkg = "vendor/alpha"
@@ -96,7 +96,7 @@ func TestCacheInvalidation(t *testing.T) {
 		t.Fatalf("got %v, want First", cv.Value)
 	}
 
-	testfs.Write(t, env, "APP_NAME=SecondLonger\n") // different size → cache miss
+	testfs.Write(t, env, "APP_NAME=SecondLonger\n")
 
 	if cv, _ := proj.Config("app.name"); cv.Value != "SecondLonger" {
 		t.Fatalf("after edit got %v, want SecondLonger", cv.Value)

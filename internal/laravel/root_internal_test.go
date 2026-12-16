@@ -12,7 +12,7 @@ func TestFindRootWalksUp(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	testfs.Write(t, filepath.Join(dir, artisanFile), "<?php\n")
+	testfs.Write(t, filepath.Join(dir, ArtisanFile), "<?php\n")
 
 	sub := filepath.Join(dir, "app", "Http")
 	testfs.Mkdir(t, sub)
@@ -40,7 +40,7 @@ func TestIsRootRejectsArtisanDirectory(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	testfs.Mkdir(t, filepath.Join(dir, artisanFile))
+	testfs.Mkdir(t, filepath.Join(dir, ArtisanFile))
 
 	if IsRoot(dir) {
 		t.Error("IsRoot = true for a directory named artisan")

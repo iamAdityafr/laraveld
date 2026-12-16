@@ -5,7 +5,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"unicode/utf8"
+
+	"github.com/stubbedev/laraveld/internal/truncate"
 )
 
 // sensitiveKeyRe matches config keys whose values must not be surfaced verbatim
@@ -60,27 +61,12 @@ const maxToolText = 200_000
 func capResult(result toolResult) toolResult {
 	for i := range result.Content {
 		if len(result.Content[i].Text) > maxToolText {
-			result.Content[i].Text = truncateUTF8(result.Content[i].Text, maxToolText) +
+			result.Content[i].Text = truncate.UTF8(result.Content[i].Text, maxToolText) +
 				"\n…[truncated: output exceeded " + strconv.Itoa(maxToolText) + " bytes]"
 		}
 	}
 
 	return result
-}
-
-// truncateUTF8 cuts text to at most maxBytes bytes without splitting a UTF-8
-// sequence.
-func truncateUTF8(text string, maxBytes int) string {
-	if len(text) <= maxBytes {
-		return text
-	}
-
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(text[cut]) {
-		cut--
-	}
-
-	return text[:cut]
 }
 
 // lastSegment returns the final dotted segment of a config key.

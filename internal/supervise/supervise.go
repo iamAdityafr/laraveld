@@ -13,14 +13,16 @@ import (
 	"slices"
 	"time"
 
+	"github.com/stubbedev/laraveld/internal/clock"
 	"github.com/stubbedev/laraveld/internal/procgroup"
 	"github.com/stubbedev/laraveld/internal/watch"
 )
 
+// HealthyUptime is how long a process must have run for its exit not to
+// count as a crash.
+const HealthyUptime = 15 * time.Second
+
 const (
-	healthyUptime    = 15 * time.Second
-	firstBackoff     = time.Second
-	maxBackoff       = 30 * time.Second
 	maxCrashes       = 5
 	stderrLines      = 20
 	maxReportedPaths = 5
@@ -36,6 +38,7 @@ var ErrGaveUp = errors.New("supervise: gave up")
 var (
 	errNoStart       = errors.New("supervise: no Start function")
 	errChangesClosed = errors.New("supervise: change stream closed")
+	errUnknownAction = errors.New("supervise: unknown OnChange action")
 )
 
 // Action is what OnChange asks of the supervisor for a running process.
@@ -73,30 +76,13 @@ type Process struct {
 	Events func(Event)
 }
 
-type clock interface {
-	Now() time.Time
-	Timer(d time.Duration) (<-chan time.Time, func())
-}
-
-type systemClock struct{}
-
-func (systemClock) Now() time.Time {
-	return time.Now()
-}
-
-func (systemClock) Timer(d time.Duration) (<-chan time.Time, func()) {
-	t := time.NewTimer(d)
-
-	return t.C, func() { t.Stop() }
-}
-
 // Run starts p and keeps it running until ctx ends, then stops its group and
 // returns nil. It returns an error when Start fails, when the change stream
 // reports a watch error, or, without watching, wrapping ErrGaveUp once the
 // process crashed too often in a row. The group is stopped before Run returns
 // in every case.
 func Run(ctx context.Context, p Process) error {
-	return run(ctx, p, systemClock{})
+	return supervised(ctx, p, clock.System{})
 }
 
 type state func(ctx context.Context) state
@@ -111,7 +97,7 @@ type startCause struct {
 
 type supervisor struct {
 	p         Process
-	clock     clock
+	clock     clock.Clock
 	lines     *ring
 	tee       io.Writer
 	group     *procgroup.Group
@@ -123,7 +109,7 @@ type supervisor struct {
 	requested []chan<- struct{}
 }
 
-func run(ctx context.Context, proc Process, clk clock) error {
+func supervised(ctx context.Context, proc Process, clk clock.Clock) error {
 	if proc.Start == nil {
 		return fmt.Errorf("%w for %q", errNoStart, proc.Name)
 	}
@@ -135,7 +121,7 @@ func run(ctx context.Context, proc Process, clk clock) error {
 		tee = io.MultiWriter(lines, proc.Stderr)
 	}
 
-	s := &supervisor{
+	sup := &supervisor{
 		p:         proc,
 		clock:     clk,
 		lines:     lines,
@@ -147,11 +133,11 @@ func run(ctx context.Context, proc Process, clk clock) error {
 		requested: nil,
 	}
 
-	for next := s.starting(startCause{kind: Started, reason: "", paths: nil}); next != nil; {
+	for next := sup.starting(startCause{kind: Started, reason: "", paths: nil}); next != nil; {
 		next = next(ctx)
 	}
 
-	return errors.Join(s.err, s.shutdown(ctx))
+	return errors.Join(sup.err, sup.shutdown(ctx))
 }
 
 func (s *supervisor) starting(cause startCause) state {
@@ -196,19 +182,19 @@ func (s *supervisor) running(ctx context.Context) state {
 	}
 }
 
-func (s *supervisor) decide(ctx context.Context, b watch.Batch) state {
+func (s *supervisor) decide(ctx context.Context, batch watch.Batch) state {
 	action := Restart
 	if s.p.OnChange != nil {
-		action = s.p.OnChange(ctx, b, s.group)
+		action = s.p.OnChange(ctx, batch, s.group)
 	}
 
 	switch action {
 	case Ignore:
 		return s.running
 	case Restart:
-		return s.stopping(s.starting(changeCause(b)))
+		return s.stopping(s.starting(changeCause(batch)))
 	default:
-		return s.fail(fmt.Errorf("supervise: OnChange of %q returned unknown action %d", s.p.Name, action))
+		return s.fail(fmt.Errorf("%w %d from %q", errUnknownAction, action, s.p.Name))
 	}
 }
 
@@ -224,11 +210,7 @@ func (s *supervisor) stopping(next state) state {
 }
 
 func (s *supervisor) exited(ctx context.Context) state {
-	exit := &Exit{
-		Code:   s.group.ExitCode(),
-		Uptime: Millis(s.clock.Now().Sub(s.startedAt)),
-		Error:  errorText(s.group.Err()),
-	}
+	exit := ExitOf(s.group, s.clock.Now().Sub(s.startedAt))
 
 	exitedEvent := s.event(Exited)
 	exitedEvent.PID = s.group.PID()
@@ -240,7 +222,7 @@ func (s *supervisor) exited(ctx context.Context) state {
 		return s.fail(err)
 	}
 
-	if time.Duration(exit.Uptime) >= healthyUptime {
+	if time.Duration(exit.Uptime) >= HealthyUptime {
 		s.crashes = 0
 
 		return s.starting(startCause{kind: Restarted, reason: ReasonExit, paths: nil})
@@ -252,7 +234,7 @@ func (s *supervisor) exited(ctx context.Context) state {
 		return s.gaveUp(exitedEvent)
 	}
 
-	delay := backoffDelay(s.crashes)
+	delay := clock.Backoff(s.crashes)
 
 	backoffEvent := s.event(Backoff)
 	backoffEvent.Delay = Millis(delay)
@@ -282,7 +264,7 @@ func (s *supervisor) gaveUp(exited Event) state {
 func (s *supervisor) backoff(delay time.Duration) state {
 	return func(ctx context.Context) state {
 		fire, stop := s.clock.Timer(delay)
-		defer stop()
+		defer func() { _ = stop() }()
 
 		select {
 		case <-ctx.Done():
@@ -364,6 +346,7 @@ func (s *supervisor) shutdown(ctx context.Context) error {
 	stopped := s.event(Stopped)
 
 	var err error
+
 	if s.group != nil {
 		stopped.PID = s.group.PID()
 		err = s.stopGroup(context.WithoutCancel(ctx))
@@ -402,16 +385,4 @@ func changeCause(b watch.Batch) startCause {
 		reason: ReasonChange,
 		paths:  slices.Clone(b.Paths[:min(len(b.Paths), maxReportedPaths)]),
 	}
-}
-
-func backoffDelay(crashes int) time.Duration {
-	return min(firstBackoff<<(crashes-1), maxBackoff)
-}
-
-func errorText(err error) string {
-	if err == nil {
-		return ""
-	}
-
-	return err.Error()
 }

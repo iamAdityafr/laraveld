@@ -18,7 +18,6 @@ func TestScanModels(t *testing.T) {
 
 	checkUserModel(t, mustFindModel(t, scanModelsByName(dir), "User"))
 
-	// Laravel 11 casts() method form.
 	testfs.Mkdir(t, filepath.Join(dir, "app", "Models"))
 	testfs.Write(t, filepath.Join(dir, "app", "Models", "Payment.php"), `<?php
 namespace App\Models;
@@ -55,7 +54,6 @@ class Payment extends Model
 func writeUserAndInvoiceModels(t *testing.T, dir string) {
 	t.Helper()
 
-	// Braceless namespace, $-sigil properties, chained relation.
 	testfs.Write(t, filepath.Join(dir, "app", "Http", "Models", "User.php"), `<?php
 namespace App\Http\Models;
 use Illuminate\Foundation\Auth\User as Authenticatable;
@@ -70,7 +68,6 @@ class User extends Authenticatable
     }
 }
 `)
-	// Modular app, different folder, belongsTo.
 	testfs.Write(t, filepath.Join(dir, "app", "Modules", "Billing", "Models", "Invoice.php"), `<?php
 namespace App\Modules\Billing\Models;
 use App\Http\Models\BaseModel;

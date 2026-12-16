@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,19 +12,18 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/supervise"
+	"github.com/stubbedev/laraveld/internal/testfs"
+	"github.com/stubbedev/laraveld/internal/testwait"
 	"github.com/stubbedev/laraveld/internal/watch"
 )
 
 const (
-	runTimeout = 10 * time.Second
-	pollEvery  = 10 * time.Millisecond
-	testGrace  = "--" + graceFlag + "=1s"
+	testGrace = "--" + graceFlag + "=1s"
 )
 
 type lockedBuffer struct {
@@ -37,7 +35,7 @@ func (b *lockedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	return b.buf.Write(p)
+	return b.buf.Write(p) //nolint:wrapcheck // an io.Writer passes its buffer's result through unchanged
 }
 
 func (b *lockedBuffer) String() string {
@@ -58,7 +56,7 @@ type liveRun struct {
 func startRun(t *testing.T, args ...string) *liveRun {
 	t.Helper()
 
-	return startRunWith(t, map[string]string{"PATH": os.Getenv("PATH")}, args...)
+	return startRunWith(t, map[string]string{pathVar: os.Getenv(pathVar)}, args...)
 }
 
 func startRunWith(t *testing.T, environ map[string]string, args ...string) *liveRun {
@@ -80,7 +78,7 @@ func startLive(t *testing.T, environ map[string]string, main func(context.Contex
 		_ = writer.Close()
 	})
 
-	err = reader.SetReadDeadline(time.Now().Add(runTimeout))
+	err = reader.SetReadDeadline(time.Now().Add(testwait.Timeout))
 	if err != nil {
 		t.Fatalf("set read deadline: %v", err)
 	}
@@ -119,16 +117,10 @@ func (r *liveRun) line() string {
 func (r *liveRun) wait() int {
 	r.t.Helper()
 
-	select {
-	case exit := <-r.exit:
-		r.exit <- exit
+	exit, _ := testwait.Receive(r.t, r.exit)
+	r.exit <- exit
 
-		return exit
-	case <-time.After(runTimeout):
-		r.t.Fatalf("laraveld run did not exit within %v", runTimeout)
-
-		return 0
-	}
+	return exit
 }
 
 func (r *liveRun) stop() int {
@@ -139,23 +131,10 @@ func (r *liveRun) stop() int {
 	return r.wait()
 }
 
-func requireGone(t *testing.T, pid int) {
-	t.Helper()
-
-	deadline := time.Now().Add(runTimeout)
-	for !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
-		if time.Now().After(deadline) {
-			t.Fatalf("pid %d still exists after %v", pid, runTimeout)
-		}
-
-		time.Sleep(pollEvery)
-	}
-}
-
 func TestRunCancelStopsTheWholeGroupAndExitsZero(t *testing.T) {
 	t.Parallel()
 
-	root, _ := laravelApp(t)
+	root := watchedApp(t)
 	live := startRun(t, "-C", root, "run", testGrace, "--",
 		"sh", "-c", `sleep 300 & echo "$$ $! $(pwd -P) $LARAVELD"; wait`)
 
@@ -184,7 +163,7 @@ func TestRunCancelStopsTheWholeGroupAndExitsZero(t *testing.T) {
 			t.Fatalf("parse pid %q: %v", field, err)
 		}
 
-		requireGone(t, pid)
+		testwait.Gone(t, pid)
 	}
 
 	if !strings.Contains(live.stderr.String(), statusPrefix+"sh: "+string(supervise.Stopped)) {
@@ -195,8 +174,8 @@ func TestRunCancelStopsTheWholeGroupAndExitsZero(t *testing.T) {
 func TestRunJSONEmitsOneObjectPerEventLine(t *testing.T) {
 	t.Parallel()
 
-	root, _ := laravelApp(t)
-	live := startRun(t, "-C", root, "--json", "run", testGrace, "--name", "worker", "--",
+	root := watchedApp(t)
+	live := startRun(t, "-C", root, jsonArg, "run", testGrace, "--name", "worker", "--",
 		"sh", "-c", "echo child output; exec sleep 300")
 
 	decode := func(line string) map[string]any {
@@ -214,24 +193,15 @@ func TestRunJSONEmitsOneObjectPerEventLine(t *testing.T) {
 		t.Fatalf("first event %v, want started of worker", event)
 	}
 
-	err := os.WriteFile(filepath.Join(root, "app", "Changed.php"), []byte("<?php\n"), 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testfs.Write(t, filepath.Join(root, changedPath), "<?php\n")
 
 	restarted := decode(live.line())
 	if restarted["event"] != string(supervise.Restarted) || restarted["reason"] != string(supervise.ReasonChange) {
 		t.Fatalf("event after a change %v, want a restart for the change", restarted)
 	}
 
-	deadline := time.Now().Add(runTimeout)
-	for strings.Count(live.stderr.String(), "child output\n") != 2 {
-		if time.Now().After(deadline) {
-			t.Fatalf("stderr %q does not have the stdout of both children", live.stderr)
-		}
-
-		time.Sleep(pollEvery)
-	}
+	testwait.Untilf(t, func() bool { return strings.Count(live.stderr.String(), "child output\n") == 2 },
+		"stderr has the stdout of both children")
 
 	if exit := live.stop(); exit != exitOK {
 		t.Fatalf("exit = %d, want %d; stderr: %s", exit, exitOK, live.stderr)
@@ -245,17 +215,17 @@ func TestRunJSONEmitsOneObjectPerEventLine(t *testing.T) {
 func TestRunUsageErrors(t *testing.T) {
 	t.Parallel()
 
-	root, _ := laravelApp(t)
+	root := watchedApp(t)
 
 	for _, args := range [][]string{
 		{"run"},
-		{"run", "--"},
-		{"run", "sh", "-c", "true"},
-		{"run", "sh", "--", "-c", "true"},
-		{"run", "--" + noWatchFlag, "--" + watchFlag, "app", "--", "true"},
-		{"run", "--" + graceFlag + "=-1s", "--", "true"},
+		{runName, "--"},
+		{runName, "sh", "-c", trueCommand},
+		{runName, "sh", "--", "-c", trueCommand},
+		{runName, "--" + noWatchFlag, "--" + watchFlag, appDir, "--", trueCommand},
+		{runName, "--" + graceFlag + "=-1s", "--", trueCommand},
 	} {
-		got, _ := runFake(t, append([]string{"-C", root}, args...)...)
+		got := runFake(t, append([]string{"-C", root}, args...)...)
 		if got.exit != exitUsage {
 			t.Errorf("%v: exit = %d, want %d; stderr = %s", args, got.exit, exitUsage, got.stderr)
 		}
@@ -274,15 +244,15 @@ func TestRunWatchSet(t *testing.T) {
 		{flags: runFlags{watch: nil, noWatch: false, name: "", grace: 0}, envName: "", want: defaults},
 		{
 			flags:   runFlags{watch: nil, noWatch: false, name: "", grace: 0},
-			envName: "staging",
-			want:    append(slices.Clone(defaults), laravel.EnvOverlay("staging")),
+			envName: stagingEnv,
+			want:    append(slices.Clone(defaults), laravel.EnvOverlay(stagingEnv)),
 		},
 		{
-			flags:   runFlags{watch: []string{"app"}, noWatch: false, name: "", grace: 0},
-			envName: "staging",
-			want:    []string{"app"},
+			flags:   runFlags{watch: []string{appDir}, noWatch: false, name: "", grace: 0},
+			envName: stagingEnv,
+			want:    []string{appDir},
 		},
-		{flags: runFlags{watch: nil, noWatch: true, name: "", grace: 0}, envName: "staging", want: nil},
+		{flags: runFlags{watch: nil, noWatch: true, name: "", grace: 0}, envName: stagingEnv, want: nil},
 	}
 
 	for _, tc := range cases {
@@ -291,7 +261,8 @@ func TestRunWatchSet(t *testing.T) {
 		}
 	}
 
-	if !slices.Equal(watch.LaravelDefaults.Include, defaults) || slices.Contains(defaults, laravel.EnvOverlay("staging")) {
+	if !slices.Equal(watch.LaravelDefaults.Include, defaults) ||
+		slices.Contains(defaults, laravel.EnvOverlay(stagingEnv)) {
 		t.Fatalf("the default watch set was modified: %q", watch.LaravelDefaults.Include)
 	}
 }

@@ -3,8 +3,6 @@
 package laravel
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -18,22 +16,29 @@ import (
 	"strings"
 )
 
-// DefaultPHPBin is the php executable used when Options.PHPBin is empty.
+// DefaultPHPBin is the php executable artisan runs under when Options.PHP is
+// empty.
 const DefaultPHPBin = "php"
 
 // DotEnv is the app's own environment file.
 const DotEnv = ".env"
 
+// EnvExample is the template of DotEnv an app commits.
+const EnvExample = DotEnv + ".example"
+
+// ComposerLockFile is the app's composer lock file.
+const ComposerLockFile = "composer.lock"
+
 // EnvOverlay is the file that overlays DotEnv for the environment envName.
 func EnvOverlay(envName string) string { return DotEnv + "." + envName }
 
-// artisanFile is the entrypoint whose presence marks a Laravel app root.
-const artisanFile = "artisan"
+// ArtisanFile is the entrypoint whose presence marks a Laravel app root.
+const ArtisanFile = "artisan"
 
 // ArtisanCommand is the argv that runs artisan with args under php, relative
 // to the app root.
 func ArtisanCommand(php []string, args ...string) []string {
-	return slices.Concat(php, []string{artisanFile}, args)
+	return slices.Concat(php, []string{ArtisanFile}, args)
 }
 
 // Options configures a Project.
@@ -42,9 +47,9 @@ type Options struct {
 	// the live app (.env); a name overlays .env.<name> and, for "testing",
 	// phpunit.xml's <env> entries.
 	EnvName string
-	// PHPBin is the php executable artisan runs under; empty means
-	// DefaultPHPBin.
-	PHPBin string
+	// PHP is the command artisan runs under, such as php or
+	// frankenphp php-cli; empty means DefaultPHPBin.
+	PHP []string
 	// Cache holds parsed project files across Projects; nil gives the
 	// Project a cache of its own.
 	Cache *Cache
@@ -58,15 +63,15 @@ type Options struct {
 type Project struct {
 	root    string
 	envName string
-	phpBin  string
+	php     []string
 	cache   *Cache
 }
 
 // New returns the Project for the app rooted at root.
 func New(root string, opts Options) *Project {
-	phpBin := opts.PHPBin
-	if phpBin == "" {
-		phpBin = DefaultPHPBin
+	php := opts.PHP
+	if len(php) == 0 {
+		php = []string{DefaultPHPBin}
 	}
 
 	cache := opts.Cache
@@ -74,7 +79,7 @@ func New(root string, opts Options) *Project {
 		cache = NewCache()
 	}
 
-	return &Project{root: root, envName: opts.EnvName, phpBin: phpBin, cache: cache}
+	return &Project{root: root, envName: opts.EnvName, php: php, cache: cache}
 }
 
 // ErrNoRoot reports that no directory up to the filesystem root holds an
@@ -109,7 +114,7 @@ func IsRoot(dir string) bool {
 		return false
 	}
 
-	info, err := os.Stat(filepath.Join(dir, artisanFile))
+	info, err := os.Stat(filepath.Join(dir, ArtisanFile))
 
 	return err == nil && !info.IsDir()
 }
@@ -130,8 +135,6 @@ func (p *Project) Env(key, def string) string {
 
 	return def
 }
-
-// ── .env ─────────────────────────────────────────────────────────────────────
 
 // EnvFile parses one dotenv file of the app (cached, read-only). A missing
 // file is an empty map.
@@ -168,19 +171,6 @@ func (p *Project) EnvMap() map[string]string {
 	return merged
 }
 
-// phpunitEnv reads the <php><env name=… value=…> overrides from phpunit.xml (or
-// phpunit.xml.dist), the values Laravel applies when running the test suite.
-func (p *Project) phpunitEnv() map[string]string {
-	for _, name := range []string{"phpunit.xml", "phpunit.xml.dist"} {
-		env, err := loadCached(p.cache, p.Path(name), parsePhpunitEnv)
-		if err == nil && len(env) > 0 {
-			return env
-		}
-	}
-
-	return map[string]string{}
-}
-
 // phpunitDoc is the slice of phpunit.xml that carries env overrides.
 type phpunitDoc struct {
 	Php phpunitPHP `xml:"php"`
@@ -211,20 +201,11 @@ func parsePhpunitEnv(raw []byte) (map[string]string, error) {
 	return out, nil
 }
 
-// dotenv scanner buffer: start small, but allow long values (inline certs,
-// JSON blobs) up to a sane cap.
-const (
-	dotenvBufInit = 64 * 1024
-	dotenvBufMax  = 1024 * 1024
-)
-
 func parseDotEnv(raw []byte) map[string]string {
 	out := map[string]string{}
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 0, dotenvBufInit), dotenvBufMax)
 
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	for rawLine := range strings.Lines(string(raw)) {
+		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -234,20 +215,22 @@ func parseDotEnv(raw []byte) map[string]string {
 			continue
 		}
 
-		key := strings.TrimSpace(rawKey)
-		val := strings.TrimSpace(rawVal)
-		// Strip surrounding quotes (Laravel supports "..." and '...').
-		if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') && val[len(val)-1] == val[0] {
-			val = val[1 : len(val)-1]
-		}
-
-		out[key] = val
+		out[strings.TrimSpace(rawKey)] = unquoteEnv(strings.TrimSpace(rawVal))
 	}
 
 	return out
 }
 
-// ── composer ─────────────────────────────────────────────────────────────────
+// unquoteEnv strips the double or single quotes around a dotenv value.
+func unquoteEnv(val string) string {
+	for _, quote := range []string{`"`, "'"} {
+		if len(val) >= len(quote)*2 && strings.HasPrefix(val, quote) && strings.HasSuffix(val, quote) {
+			return val[len(quote) : len(val)-len(quote)]
+		}
+	}
+
+	return val
+}
 
 // ComposerPackage is one installed package as composer.lock records it.
 type ComposerPackage struct {
@@ -269,7 +252,7 @@ func (lock *ComposerLock) All() []ComposerPackage {
 
 // ComposerLock returns the parsed composer.lock (cached, read-only).
 func (p *Project) ComposerLock() (*ComposerLock, error) {
-	return loadCached(p.cache, p.Path("composer.lock"), func(raw []byte) (*ComposerLock, error) {
+	return loadCached(p.cache, p.Path(ComposerLockFile), func(raw []byte) (*ComposerLock, error) {
 		var lock ComposerLock
 
 		err := json.Unmarshal(raw, &lock)
@@ -288,12 +271,8 @@ func (p *Project) HasPackage(name string) bool {
 		return false
 	}
 
-	isName := func(pkg ComposerPackage) bool { return pkg.Name == name }
-
-	return slices.ContainsFunc(lock.Packages, isName) || slices.ContainsFunc(lock.PackagesDev, isName)
+	return slices.ContainsFunc(lock.All(), func(pkg ComposerPackage) bool { return pkg.Name == name })
 }
-
-// ── php exec ─────────────────────────────────────────────────────────────────
 
 // errArtisanFailed reads as "php artisan <args> failed: <stderr>".
 var errArtisanFailed = errors.New("failed")
@@ -301,9 +280,7 @@ var errArtisanFailed = errors.New("failed")
 // Artisan runs `php artisan <args...>` in the project root and returns trimmed
 // stdout. On failure the error includes stderr.
 func (p *Project) Artisan(ctx context.Context, args ...string) (string, error) {
-	//nolint:gosec // G204: running the user's configured php on their own artisan is the point
-	cmd := exec.CommandContext(ctx, p.phpBin, slices.Concat([]string{p.Path(artisanFile)}, args)...)
-	cmd.Dir = p.root
+	cmd := p.command(ctx, ArtisanCommand(p.php, args...))
 
 	var out, errb strings.Builder
 
@@ -326,16 +303,33 @@ func (p *Project) Artisan(ctx context.Context, args ...string) (string, error) {
 // PHPVersion returns the runtime PHP version (e.g. "8.3.10"), or "" when php
 // is unavailable.
 func (p *Project) PHPVersion(ctx context.Context) string {
-	//nolint:gosec // G204: the php binary is the caller's own setting; the script is a constant
-	cmd := exec.CommandContext(ctx, p.phpBin, "-r", "echo PHP_VERSION;")
-	cmd.Dir = p.root
-
-	out, err := cmd.Output()
+	out, err := p.command(ctx, slices.Concat(p.php, []string{"-r", "echo PHP_VERSION;"})).Output()
 	if err != nil {
 		return ""
 	}
 
 	return strings.TrimSpace(string(out))
+}
+
+// phpunitEnv reads the <php><env name=… value=…> overrides from phpunit.xml (or
+// phpunit.xml.dist), the values Laravel applies when running the test suite.
+func (p *Project) phpunitEnv() map[string]string {
+	for _, name := range []string{"phpunit.xml", "phpunit.xml.dist"} {
+		env, err := loadCached(p.cache, p.Path(name), parsePhpunitEnv)
+		if err == nil && len(env) > 0 {
+			return env
+		}
+	}
+
+	return map[string]string{}
+}
+
+func (p *Project) command(ctx context.Context, argv []string) *exec.Cmd {
+	//nolint:gosec // G204: running the user's configured php in their own app is the point
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Dir = p.root
+
+	return cmd
 }
 
 // ScalarString renders a config or JSON scalar as a string: strings as they

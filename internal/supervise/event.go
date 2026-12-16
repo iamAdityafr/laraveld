@@ -43,12 +43,14 @@ const (
 	ReasonRequest Reason = "request"
 )
 
+const decimalBase = 10
+
 // Millis is a duration that encodes to JSON as whole milliseconds.
 type Millis time.Duration
 
 // MarshalJSON encodes m as an integer number of milliseconds.
 func (m Millis) MarshalJSON() ([]byte, error) {
-	return strconv.AppendInt(nil, time.Duration(m).Milliseconds(), 10), nil
+	return strconv.AppendInt(nil, time.Duration(m).Milliseconds(), decimalBase), nil
 }
 
 // String formats m like time.Duration.
@@ -65,6 +67,26 @@ type Exit struct {
 	// Error is what went wrong while waiting for the process other than a
 	// non-zero exit, such as output cut off by a lingering descendant.
 	Error string `json:"error,omitempty"`
+}
+
+// Ended is a process that has exited, as Exit reads it.
+type Ended interface {
+	ExitCode() int
+	Err() error
+}
+
+// ExitOf is how proc ended after running for uptime.
+func ExitOf(proc Ended, uptime time.Duration) *Exit {
+	return &Exit{Code: proc.ExitCode(), Uptime: Millis(uptime), Error: ErrorText(proc.Err())}
+}
+
+// ErrorText is err's message as an event carries it: empty for nil.
+func ErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+
+	return err.Error()
 }
 
 // Event is one lifecycle event of a supervised process. Fields that do not

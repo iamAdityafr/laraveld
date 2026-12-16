@@ -27,99 +27,99 @@ type splitter struct {
 	escaped bool
 }
 
-func splitArgs(s string) ([]string, error) {
-	var sp splitter
+func splitArgs(text string) ([]string, error) {
+	var split splitter
 
-	for _, r := range s {
-		sp.step(r)
+	for _, char := range text {
+		split.step(char)
 	}
 
-	if sp.escaped {
+	if split.escaped {
 		return nil, errTrailingBackslash
 	}
 
-	if sp.quote != 0 {
+	if split.quote != 0 {
 		return nil, errUnterminatedQuote
 	}
 
-	sp.endWord()
+	split.endWord()
 
-	return sp.args, nil
+	return split.args, nil
 }
 
-func (sp *splitter) step(r rune) {
+func (split *splitter) step(char rune) {
 	switch {
-	case sp.escaped:
-		sp.escape(r)
-	case sp.quote == singleQuote:
-		sp.singleQuoted(r)
-	case sp.quote == doubleQuote:
-		sp.doubleQuoted(r)
+	case split.escaped:
+		split.escape(char)
+	case split.quote == singleQuote:
+		split.singleQuoted(char)
+	case split.quote == doubleQuote:
+		split.doubleQuoted(char)
 	default:
-		sp.unquoted(r)
+		split.unquoted(char)
 	}
 }
 
-func (sp *splitter) escape(r rune) {
-	sp.escaped = false
+func (split *splitter) escape(char rune) {
+	split.escaped = false
 
-	if r == newline {
+	if char == newline {
 		return
 	}
 
-	if sp.quote == doubleQuote && !strings.ContainsRune(doubleQuoteEscapes, r) {
-		sp.write(backslash)
+	if split.quote == doubleQuote && !strings.ContainsRune(doubleQuoteEscapes, char) {
+		split.write(backslash)
 	}
 
-	sp.write(r)
+	split.write(char)
 }
 
-func (sp *splitter) singleQuoted(r rune) {
-	if r == singleQuote {
-		sp.quote = 0
+func (split *splitter) singleQuoted(char rune) {
+	if char == singleQuote {
+		split.quote = 0
 
 		return
 	}
 
-	sp.write(r)
+	split.write(char)
 }
 
-func (sp *splitter) doubleQuoted(r rune) {
-	switch r {
+func (split *splitter) doubleQuoted(char rune) {
+	switch char {
 	case doubleQuote:
-		sp.quote = 0
+		split.quote = 0
 	case backslash:
-		sp.escaped = true
+		split.escaped = true
 	default:
-		sp.write(r)
+		split.write(char)
 	}
 }
 
-func (sp *splitter) unquoted(r rune) {
+func (split *splitter) unquoted(char rune) {
 	switch {
-	case r == backslash:
-		sp.escaped = true
-	case r == singleQuote, r == doubleQuote:
-		sp.quote = r
-		sp.inWord = true
-	case strings.ContainsRune(argSeparators, r):
-		sp.endWord()
+	case char == backslash:
+		split.escaped = true
+	case char == singleQuote, char == doubleQuote:
+		split.quote = char
+		split.inWord = true
+	case strings.ContainsRune(argSeparators, char):
+		split.endWord()
 	default:
-		sp.write(r)
+		split.write(char)
 	}
 }
 
-func (sp *splitter) write(r rune) {
-	sp.word.WriteRune(r)
-	sp.inWord = true
+func (split *splitter) write(char rune) {
+	split.word.WriteRune(char)
+	split.inWord = true
 }
 
-func (sp *splitter) endWord() {
-	if !sp.inWord {
+func (split *splitter) endWord() {
+	if !split.inWord {
 		return
 	}
 
-	sp.args = append(sp.args, sp.word.String())
-	sp.word.Reset()
-	sp.inWord = false
+	split.args = append(split.args, split.word.String())
+	split.word.Reset()
+	split.inWord = false
 }

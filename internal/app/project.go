@@ -71,7 +71,7 @@ func resolveProject(ctx context.Context, req *mcp.CallToolRequest, envName strin
 		if laravel.IsRoot(candidate) {
 			abs, _ := filepath.Abs(candidate)
 
-			return laravel.New(abs, laravel.Options{EnvName: envName, PHPBin: env.cfg.PHPBin, Cache: env.cache}), nil
+			return laravel.New(abs, laravel.Options{EnvName: envName, PHP: env.cfg.PHP, Cache: env.cache}), nil
 		}
 	}
 	// Else the first existing directory (lets tools give a precise error).

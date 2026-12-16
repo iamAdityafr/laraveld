@@ -3,6 +3,7 @@ package laravel
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -22,14 +23,12 @@ func TestEnvMapOverlay(t *testing.T) {
 
 	cache := NewCache()
 
-	// Default environment: just .env.
-	live := New(dir, Options{EnvName: "", PHPBin: "", Cache: cache})
+	live := New(dir, Options{EnvName: "", PHP: nil, Cache: cache})
 	if got := live.EnvMap()["DB_DATABASE"]; got != "app" {
 		t.Fatalf("default DB_DATABASE = %q, want app", got)
 	}
 
-	// testing: .env.testing overlays .env, phpunit.xml overlays both, base keys survive.
-	env := New(dir, Options{EnvName: "testing", PHPBin: "", Cache: cache}).EnvMap()
+	env := New(dir, Options{EnvName: "testing", PHP: nil, Cache: cache}).EnvMap()
 	if env["DB_DATABASE"] != "app_testing" {
 		t.Fatalf(".env.testing overlay: DB_DATABASE = %q", env["DB_DATABASE"])
 	}
@@ -68,5 +67,21 @@ func TestParseDotEnv(t *testing.T) {
 
 	if _, ok := env["NOEQ"]; ok {
 		t.Error("NOEQ should be skipped")
+	}
+}
+
+func TestParseDotEnvReadsPastALineOverOneMebibyte(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("x", 2<<20)
+
+	env := parseDotEnv([]byte("FIRST=1\nCERT=\"" + long + "\"\nLAST='after'\n"))
+	if env["FIRST"] != "1" || env["CERT"] != long || env["LAST"] != "after" {
+		t.Fatalf(
+			"parsed FIRST=%q, CERT of %d bytes, LAST=%q; want every key",
+			env["FIRST"],
+			len(env["CERT"]),
+			env["LAST"],
+		)
 	}
 }

@@ -5,8 +5,8 @@ package main
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 
+	"github.com/stubbedev/laraveld/internal/atomicfile"
 	"github.com/stubbedev/laraveld/internal/devconfig"
 )
 
@@ -23,38 +23,12 @@ func main() {
 func writeSchema(target string) error {
 	schema, err := devconfig.SchemaJSON()
 	if err != nil {
-		return err
+		return fmt.Errorf("generate the schema of %s: %w", devconfig.FileName, err)
 	}
 
-	tmp, err := os.CreateTemp(filepath.Dir(target), filepath.Base(target)+".*")
+	err = atomicfile.Write(target, schema, schemaPerm)
 	if err != nil {
-		return fmt.Errorf("create temp file for %s: %w", target, err)
-	}
-
-	defer func() { _ = os.Remove(tmp.Name()) }()
-
-	_, err = tmp.Write(schema)
-	if err != nil {
-		_ = tmp.Close()
-
-		return fmt.Errorf("write %s: %w", tmp.Name(), err)
-	}
-
-	err = tmp.Chmod(schemaPerm)
-	if err != nil {
-		_ = tmp.Close()
-
-		return fmt.Errorf("chmod %s: %w", tmp.Name(), err)
-	}
-
-	err = tmp.Close()
-	if err != nil {
-		return fmt.Errorf("close %s: %w", tmp.Name(), err)
-	}
-
-	err = os.Rename(tmp.Name(), target)
-	if err != nil {
-		return fmt.Errorf("rename %s to %s: %w", tmp.Name(), target, err)
+		return fmt.Errorf("write the schema of %s: %w", devconfig.FileName, err)
 	}
 
 	return nil

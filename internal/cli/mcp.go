@@ -10,9 +10,11 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/stubbedev/laraveld/internal/app"
+	"github.com/stubbedev/laraveld/version"
 )
 
 const (
+	mcpName         = "mcp"
 	httpFlag        = "http"
 	httpPathFlag    = "http-path"
 	envHTTP         = "LARAVELD_HTTP"
@@ -30,15 +32,15 @@ func newMCPCmd(env *Env) *cobra.Command {
 	var serve mcpFlags
 
 	cmd := new(cobra.Command)
-	cmd.Use = "mcp"
+	cmd.Use = mcpName
 	cmd.Short = "Serve the MCP tools on stdio or over HTTP"
 	cmd.Long = "Serve the MCP tools to an MCP client: on stdin/stdout by default, or over Streamable HTTP with " +
-		"--http.\nOver HTTP, a client names its Laravel app per request with the X-Mcp-Root header.\n\n" +
+		"--" + httpFlag + ".\nOver HTTP, a client names its Laravel app per request with the X-Mcp-Root header.\n\n" +
 		"Without the flags, " + envHTTPAddr + " (an address) or a truthy " + envHTTP + " switch HTTP on, and " +
 		envHTTPPath + " sets its path."
-	cmd.Example = "  " + programName + " mcp\n" +
-		"  " + programName + " mcp --http\n" +
-		"  " + programName + " mcp --http=0.0.0.0:9000 --http-path=/laravel"
+	cmd.Example = "  " + version.Name + " " + mcpName + "\n" +
+		"  " + version.Name + " " + mcpName + " --" + httpFlag + "\n" +
+		"  " + version.Name + " " + mcpName + " --" + httpFlag + "=0.0.0.0:9000 --" + httpPathFlag + "=/laravel"
 	cmd.Args = noArgs
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error { return serve.run(cmd.Context(), env) }
 
@@ -78,7 +80,7 @@ func (f *mcpFlags) endpoint(getenv func(string) string) (app.HTTP, bool) {
 	}
 
 	if addr == "" {
-		return app.HTTP{}, false
+		return app.HTTP{Addr: "", Path: "", Listening: nil}, false
 	}
 
 	path := cmp.Or(f.path, getenv(envHTTPPath), app.DefaultHTTPPath)

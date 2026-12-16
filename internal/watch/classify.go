@@ -1,6 +1,10 @@
 package watch
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/stubbedev/laraveld/internal/laravel"
+)
 
 // Kind is what a batch of changed paths asks of a running app, ordered from
 // weakest to strongest.
@@ -13,11 +17,6 @@ const (
 	Env
 	// Dependencies is a change to composer.lock.
 	Dependencies
-)
-
-const (
-	envFile      = ".env"
-	composerLock = "composer.lock"
 )
 
 // Classify returns the strongest Kind among paths, which are relative to the
@@ -33,9 +32,9 @@ func Classify(paths []string) Kind {
 
 func classifyPath(p string) Kind {
 	switch {
-	case p == composerLock:
+	case p == laravel.ComposerLockFile:
 		return Dependencies
-	case p == envFile || strings.HasPrefix(p, envFile+"."):
+	case p == laravel.DotEnv || strings.HasPrefix(p, laravel.EnvOverlay("")):
 		return Env
 	default:
 		return Code

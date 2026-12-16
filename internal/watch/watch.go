@@ -16,11 +16,18 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+
+	"github.com/stubbedev/laraveld/internal/laravel"
 )
 
 const defaultDebounce = 150 * time.Millisecond
 
-var errEventsClosed = errors.New("watch: event stream closed")
+var (
+	errEventsClosed     = errors.New("watch: event stream closed")
+	errNegativeDebounce = errors.New("watch: negative debounce")
+	errNoRoot           = errors.New("watch: no root")
+	errRootNotDir       = errors.New("watch: root is not a directory")
+)
 
 // Options selects what Start watches.
 type Options struct {
@@ -43,7 +50,15 @@ type Options struct {
 var LaravelDefaults = Options{
 	Root: "",
 	Include: []string{
-		"app", "bootstrap", "config", "database", "lang", "resources/views", "routes", composerLock, envFile,
+		"app",
+		"bootstrap",
+		"config",
+		"database",
+		"lang",
+		"resources/views",
+		"routes",
+		laravel.ComposerLockFile,
+		laravel.DotEnv,
 	},
 	Exclude: []string{
 		"bootstrap/cache", "storage", "vendor", "node_modules", "public", ".git", "*.log", "*.swp", "*~",
@@ -63,8 +78,8 @@ type Batch struct {
 	Err error
 }
 
-func (b Batch) merge(next Batch) Batch {
-	paths := slices.Concat(b.Paths, next.Paths)
+func (batch Batch) merge(next Batch) Batch {
+	paths := slices.Concat(batch.Paths, next.Paths)
 	slices.Sort(paths)
 
 	return Batch{Paths: slices.Compact(paths), At: next.At, Err: next.Err}
@@ -79,20 +94,29 @@ type watcher struct {
 	out      chan Batch
 }
 
+// pending collects the paths changed since the last batch and times the
+// quiet period that closes it.
+type pending struct {
+	paths map[string]struct{}
+	delay time.Duration
+	timer *time.Timer
+	fire  <-chan time.Time
+}
+
 // Start watches opts.Root until ctx is done and sends a Batch for every burst
 // of changes. A batch the consumer has not received yet absorbs later
 // changes, so no change is lost while the consumer is busy. The channel is
 // closed when ctx is done or after a batch carrying Err.
 func Start(ctx context.Context, opts Options) (<-chan Batch, error) {
-	w, err := start(ctx, opts)
+	started, err := newWatcher(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
 
-	return w.out, nil
+	return started.out, nil
 }
 
-func start(ctx context.Context, opts Options) (*watcher, error) {
+func newWatcher(ctx context.Context, opts Options) (*watcher, error) {
 	parsed, err := parseRules(opts.Include, opts.Exclude)
 	if err != nil {
 		return nil, err
@@ -113,7 +137,7 @@ func start(ctx context.Context, opts Options) (*watcher, error) {
 		return nil, watchError("start watching", root, err)
 	}
 
-	w := &watcher{
+	started := &watcher{
 		fs:       notifier,
 		root:     root,
 		rules:    parsed,
@@ -122,30 +146,30 @@ func start(ctx context.Context, opts Options) (*watcher, error) {
 		out:      make(chan Batch, 1),
 	}
 
-	_, err = w.watchTree(root)
+	_, err = started.watchTree(root)
 	if err != nil {
 		return nil, errors.Join(err, notifier.Close())
 	}
 
-	go w.run(ctx)
+	go started.run(ctx)
 
-	return w, nil
+	return started, nil
 }
 
-func debounceOf(d time.Duration) (time.Duration, error) {
+func debounceOf(debounce time.Duration) (time.Duration, error) {
 	switch {
-	case d < 0:
-		return 0, fmt.Errorf("watch: debounce %s is negative", d)
-	case d == 0:
+	case debounce < 0:
+		return 0, fmt.Errorf("%w: %s", errNegativeDebounce, debounce)
+	case debounce == 0:
 		return defaultDebounce, nil
 	default:
-		return d, nil
+		return debounce, nil
 	}
 }
 
 func rootOf(root string) (string, error) {
 	if root == "" {
-		return "", errors.New("watch: no root")
+		return "", errNoRoot
 	}
 
 	abs, err := filepath.Abs(root)
@@ -159,7 +183,7 @@ func rootOf(root string) (string, error) {
 	}
 
 	if !info.IsDir() {
-		return "", fmt.Errorf("watch: root %s is not a directory", abs)
+		return "", fmt.Errorf("%w: %s", errRootNotDir, abs)
 	}
 
 	return abs, nil
@@ -177,79 +201,99 @@ func (w *watcher) run(ctx context.Context) {
 }
 
 func (w *watcher) watchEvents(ctx context.Context) ([]string, error) {
-	pending := make(map[string]struct{})
-	pendingPaths := func() []string { return slices.Sorted(maps.Keys(pending)) }
-
-	var (
-		timer *time.Timer
-		fire  <-chan time.Time
-	)
+	changed := newPending(w.debounce)
+	defer changed.stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil, nil
-		case ev, ok := <-w.fs.Events:
+		case event, ok := <-w.fs.Events:
 			if !ok {
-				return pendingPaths(), errEventsClosed
+				return changed.sorted(), errEventsClosed
 			}
 
-			paths, err := w.handle(ev)
+			paths, err := w.handle(event)
 			if err != nil {
-				return pendingPaths(), err
+				return changed.sorted(), err
 			}
 
-			if len(paths) == 0 {
-				continue
-			}
-
-			for _, p := range paths {
-				pending[p] = struct{}{}
-			}
-
-			if timer == nil {
-				timer = time.NewTimer(w.debounce)
-				fire = timer.C
-			} else {
-				timer.Reset(w.debounce)
-			}
+			changed.add(paths)
 		case err, ok := <-w.fs.Errors:
 			if !ok {
-				return pendingPaths(), errEventsClosed
+				return changed.sorted(), errEventsClosed
 			}
 
-			return pendingPaths(), watchError("read events for", w.root, err)
-		case at := <-fire:
-			deliver(w.out, Batch{Paths: pendingPaths(), At: at, Err: nil})
-			clear(pending)
-
-			timer, fire = nil, nil
+			return changed.sorted(), watchError("read events for", w.root, err)
+		case at := <-changed.fire:
+			deliver(w.out, changed.take(at))
 		}
 	}
 }
 
-func deliver(out chan Batch, b Batch) {
+func newPending(delay time.Duration) *pending {
+	return &pending{paths: make(map[string]struct{}), delay: delay, timer: nil, fire: nil}
+}
+
+func (p *pending) add(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+
+	for _, changed := range paths {
+		p.paths[changed] = struct{}{}
+	}
+
+	if p.timer == nil {
+		p.timer = time.NewTimer(p.delay)
+		p.fire = p.timer.C
+
+		return
+	}
+
+	p.timer.Reset(p.delay)
+}
+
+func (p *pending) sorted() []string {
+	return slices.Sorted(maps.Keys(p.paths))
+}
+
+func (p *pending) take(at time.Time) Batch {
+	batch := Batch{Paths: p.sorted(), At: at, Err: nil}
+	clear(p.paths)
+	p.timer, p.fire = nil, nil
+
+	return batch
+}
+
+func (p *pending) stop() {
+	if p.timer != nil {
+		p.timer.Stop()
+	}
+}
+
+func deliver(out chan Batch, batch Batch) {
 	select {
-	case out <- b:
+	case out <- batch:
 		return
 	default:
 	}
 
 	select {
 	case prev := <-out:
-		b = prev.merge(b)
+		batch = prev.merge(batch)
 	default:
 	}
 
-	out <- b
+	out <- batch
 }
 
-func (w *watcher) handle(ev fsnotify.Event) ([]string, error) {
-	if ev.Op == fsnotify.Chmod {
+func (w *watcher) handle(event fsnotify.Event) ([]string, error) {
+	if event.Op == fsnotify.Chmod {
 		return nil, nil
 	}
 
-	rel, err := w.rel(ev.Name)
+	rel, err := w.rel(event.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -259,39 +303,50 @@ func (w *watcher) handle(ev fsnotify.Event) ([]string, error) {
 		paths = append(paths, rel)
 	}
 
-	switch {
-	case ev.Has(fsnotify.Rename):
-		err = w.unwatch(ev.Name)
-		if err != nil {
-			return nil, err
-		}
-	case ev.Has(fsnotify.Remove):
-		w.untrack(ev.Name)
-	}
-
-	if !ev.Has(fsnotify.Create) || !w.rules.watchedDir(rel) {
-		return paths, nil
-	}
-
-	info, err := os.Lstat(ev.Name)
-	if errors.Is(err, fs.ErrNotExist) {
-		return paths, nil
-	}
-
+	err = w.forget(event)
 	if err != nil {
-		return nil, fmt.Errorf("watch: inspect created %s: %w", ev.Name, err)
+		return nil, err
 	}
 
-	if !info.IsDir() {
+	if !event.Has(fsnotify.Create) || !w.rules.watchedDir(rel) {
 		return paths, nil
 	}
 
-	found, err := w.watchTree(ev.Name)
+	found, err := w.watchCreated(event.Name)
 	if err != nil {
 		return nil, err
 	}
 
 	return append(paths, found...), nil
+}
+
+func (w *watcher) forget(event fsnotify.Event) error {
+	switch {
+	case event.Has(fsnotify.Rename):
+		return w.unwatch(event.Name)
+	case event.Has(fsnotify.Remove):
+		w.untrack(event.Name)
+	default:
+	}
+
+	return nil
+}
+
+func (w *watcher) watchCreated(name string) ([]string, error) {
+	info, err := os.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("watch: inspect created %s: %w", name, err)
+	}
+
+	if !info.IsDir() {
+		return nil, nil
+	}
+
+	return w.watchTree(name)
 }
 
 func (w *watcher) rel(name string) (string, error) {
@@ -337,8 +392,11 @@ func (w *watcher) watchTree(dir string) ([]string, error) {
 
 		return nil
 	})
+	if err != nil {
+		return nil, fmt.Errorf("watch: walk %s: %w", dir, err)
+	}
 
-	return found, err
+	return found, nil
 }
 
 func (w *watcher) add(dir string) error {

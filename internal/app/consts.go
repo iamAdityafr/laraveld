@@ -1,15 +1,31 @@
 package app
 
-// Backend driver names, as Laravel's config files spell them. Database
-// drivers are dbconn.Driver values.
+// cacheDriver is a cache store's driver as config/cache.php names it.
+// Database drivers are dbconn.Driver values, queue drivers queue.Driver
+// values.
+type cacheDriver string
+
+// The cache drivers the state tool inspects.
 const (
-	driverRedis    = "redis"
-	driverDatabase = "database"
-	driverFile     = "file"
-	driverSync     = "sync"
-	driverStack    = "stack"
-	driverSingle   = "single"
-	driverDaily    = "daily"
+	cacheRedis    cacheDriver = "redis"
+	cacheDatabase cacheDriver = "database"
+	cacheFile     cacheDriver = "file"
+)
+
+// logDriver is a log channel's driver as config/logging.php names it.
+type logDriver string
+
+// The log drivers whose files the log tools read.
+const (
+	logStack  logDriver = "stack"
+	logSingle logDriver = "single"
+	logDaily  logDriver = "daily"
+)
+
+// Directories of a Laravel app that the tools read, relative to its root.
+const (
+	storageDir = "storage"
+	logsDir    = storageDir + "/logs"
 )
 
 // Output formats a tool call may ask for with `format`.

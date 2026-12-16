@@ -15,9 +15,6 @@ import (
 // maxQueryRows caps rows returned by db_query to keep results readable.
 const maxQueryRows = 500
 
-// dbMaskedPassword stands in for a configured password in db_connections.
-const dbMaskedPassword = "********"
-
 var errDBQueryRequired = errors.New("query is required")
 
 func dbConnections(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (toolResult, error) {
@@ -96,8 +93,8 @@ func maskConnections(conns map[string]any) map[string]any {
 
 		masked := make(map[string]any, len(settings))
 		for k, val := range settings {
-			if k == keyPassword && val != nil && fmt.Sprint(val) != "" {
-				masked[k] = dbMaskedPassword
+			if k == keyPassword && isNonEmptyScalar(val) {
+				masked[k] = redacted
 			} else {
 				masked[k] = val
 			}
@@ -117,7 +114,7 @@ func dbSchema(ctx context.Context, req *mcp.CallToolRequest, args map[string]any
 
 	sqlDB, err := dbconn.OpenPinged(ctx, proj, argString(args, keyConnection))
 	if err != nil {
-		return toolResult{}, err
+		return toolResult{}, fmt.Errorf("open the database: %w", err)
 	}
 
 	defer func() { _ = sqlDB.Close() }()
@@ -131,7 +128,7 @@ func dbSchema(ctx context.Context, req *mcp.CallToolRequest, args map[string]any
 		return jsonResult(ctx, detail), nil
 	}
 
-	tables, err := listTables(ctx, sqlDB.DB, sqlDB.Driver, sqlDB.Schema)
+	tables, err := listTables(ctx, sqlDB)
 	if err != nil {
 		return toolResult{}, err
 	}
@@ -148,7 +145,7 @@ func dbSchema(ctx context.Context, req *mcp.CallToolRequest, args map[string]any
 // describeTableWithPrefix describes table; for apps with a table prefix it
 // retries with the prefix if the bare name matched nothing.
 func describeTableWithPrefix(ctx context.Context, sqlDB *dbconn.DB, table string) (*tableDetail, error) {
-	detail, err := describeTable(ctx, sqlDB.DB, sqlDB.Driver, sqlDB.Schema, table)
+	detail, err := describeTable(ctx, sqlDB, table)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +155,7 @@ func describeTableWithPrefix(ctx context.Context, sqlDB *dbconn.DB, table string
 		return detail, nil
 	}
 
-	prefixed, err := describeTable(ctx, sqlDB.DB, sqlDB.Driver, sqlDB.Schema, prefix+table)
+	prefixed, err := describeTable(ctx, sqlDB, prefix+table)
 	if err == nil && hasColumns(prefixed) {
 		return prefixed, nil
 	}
@@ -189,14 +186,12 @@ func dbQuery(ctx context.Context, req *mcp.CallToolRequest, args map[string]any)
 
 	sqlDB, err := dbconn.OpenPinged(ctx, proj, argString(args, keyConnection))
 	if err != nil {
-		return toolResult{}, err
+		return toolResult{}, fmt.Errorf("open the database: %w", err)
 	}
-
-	driver := sqlDB.Driver
 
 	defer func() { _ = sqlDB.Close() }()
 
-	res, err := queryReadOnly(ctx, sqlDB.DB, driver, query)
+	res, err := queryReadOnly(ctx, sqlDB, query)
 	if err != nil {
 		return toolResult{}, err
 	}

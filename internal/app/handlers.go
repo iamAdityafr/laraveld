@@ -1,9 +1,9 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"slices"
-	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -35,13 +35,13 @@ func appInfo(ctx context.Context, req *mcp.CallToolRequest) (toolResult, error) 
 		AppName:        proj.Env("APP_NAME", ""),
 		AppEnv:         proj.Env("APP_ENV", ""),
 		AppDebug:       proj.Env("APP_DEBUG", ""),
-		Telescope:      proj.HasPackage("laravel/telescope"),
+		Telescope:      proj.HasPackage(telescopePackage),
 		Packages:       nil,
 	}
 
 	lock, lockErr := proj.ComposerLock()
 	if lockErr == nil {
-		for _, lockPkg := range lock.Packages {
+		for _, lockPkg := range lock.All() {
 			if lockPkg.Name == "laravel/framework" {
 				info.LaravelVersion = lockPkg.Version
 			}
@@ -49,11 +49,7 @@ func appInfo(ctx context.Context, req *mcp.CallToolRequest) (toolResult, error) 
 			info.Packages = append(info.Packages, pkg(lockPkg))
 		}
 
-		for _, lockPkg := range lock.PackagesDev {
-			info.Packages = append(info.Packages, pkg(lockPkg))
-		}
-
-		slices.SortFunc(info.Packages, func(a, b pkg) int { return strings.Compare(a.Name, b.Name) })
+		slices.SortFunc(info.Packages, func(a, b pkg) int { return cmp.Compare(a.Name, b.Name) })
 	}
 
 	return jsonResult(ctx, info), nil

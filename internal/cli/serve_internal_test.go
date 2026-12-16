@@ -8,14 +8,14 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
-	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/rundir"
 	"github.com/stubbedev/laraveld/internal/serve"
 	"github.com/stubbedev/laraveld/internal/supervise"
 	"github.com/stubbedev/laraveld/internal/testfs"
+	"github.com/stubbedev/laraveld/internal/testwait"
 )
 
 const (
@@ -55,8 +55,8 @@ func newFakeApp(t *testing.T, octaneServer string) fakeApp {
 func newFakePHPApp(t *testing.T, composerLock string) fakeApp {
 	t.Helper()
 
-	root, _ := laravelApp(t)
-	testfs.Write(t, filepath.Join(root, "composer.lock"), composerLock)
+	root := watchedApp(t)
+	testfs.Write(t, filepath.Join(root, laravel.ComposerLockFile), composerLock)
 
 	bin := t.TempDir()
 	php := filepath.Join(bin, "php")
@@ -72,10 +72,10 @@ func newFakePHPApp(t *testing.T, composerLock string) fakeApp {
 		root: root,
 		log:  log,
 		environ: map[string]string{
-			"PATH":               os.Getenv("PATH"),
-			phpEnv:               php,
-			fakeLogEnv:           log,
-			runtime.StateHomeEnv: shortTempDir(t),
+			pathVar:             os.Getenv(pathVar),
+			devconfig.PHPEnv:    php,
+			fakeLogEnv:          log,
+			rundir.StateHomeEnv: testfs.ShortTempDir(t),
 		},
 	}
 }
@@ -83,9 +83,9 @@ func newFakePHPApp(t *testing.T, composerLock string) fakeApp {
 func (a fakeApp) start(t *testing.T, args ...string) (*liveRun, int) {
 	t.Helper()
 
-	port := freePort(t)
+	port := testPort(t)
 	live := startRunWith(t, a.environ,
-		slices.Concat([]string{"-C", a.root, "--json", serveName, "--" + portFlag, strconv.Itoa(port)}, args)...)
+		slices.Concat([]string{"-C", a.root, jsonArg, serveName, "--" + portFlag, strconv.Itoa(port)}, args)...)
 
 	return live, port
 }
@@ -110,19 +110,11 @@ func (a fakeApp) count(t *testing.T, prefix string) int {
 func (a fakeApp) awaitLog(t *testing.T, prefix string, want int) {
 	t.Helper()
 
-	deadline := time.Now().Add(runTimeout)
-	for {
+	testwait.Untilf(t, func() bool {
 		_, err := os.Stat(a.log)
-		if err == nil && a.count(t, prefix) >= want {
-			return
-		}
 
-		if time.Now().After(deadline) {
-			t.Fatalf("the fake php did not log %d %q lines within %v", want, prefix, runTimeout)
-		}
-
-		time.Sleep(pollEvery)
-	}
+		return err == nil && a.count(t, prefix) >= want
+	}, "the fake php logs %d %q lines", want, prefix)
 }
 
 func (a fakeApp) touch(t *testing.T, rel, content string) {
@@ -158,7 +150,8 @@ func requireRestartFor(t *testing.T, live *liveRun, path string) eventLine {
 	t.Helper()
 
 	event := nextEvent(t, live)
-	if event.Event != supervise.Restarted || event.Why != supervise.ReasonChange || !slices.Equal(event.Paths, []string{path}) {
+	if event.Event != supervise.Restarted || event.Why != supervise.ReasonChange ||
+		!slices.Equal(event.Paths, []string{path}) {
 		t.Fatalf("event %+v, want a restart for %s; stderr: %s", event, path, live.stderr)
 	}
 
@@ -283,20 +276,18 @@ func TestServeExternalReloadRunsTheReloadCommand(t *testing.T) {
 	t.Parallel()
 
 	app := newFakeApp(t, "swoole")
-	app.touch(t, devconfig.FileName, `{"serve": {"reload": ["`+app.environ[phpEnv]+`", "artisan", "octane:reload"]}}`)
+	app.touch(
+		t,
+		devconfig.FileName,
+		`{"serve": {"reload": ["`+app.environ[devconfig.PHPEnv]+`", "artisan", "octane:reload"]}}`,
+	)
 
 	live := startRunWith(t, app.environ, "-C", app.root, serveName)
-	status := statusPrefix + "watching for changes, reload on change with " + app.environ[phpEnv] +
+	status := statusPrefix + "watching for changes, reload on change with " + app.environ[devconfig.PHPEnv] +
 		" artisan octane:reload (serve.reload in laraveld.json without serve.run)\n"
 
-	deadline := time.Now().Add(runTimeout)
-	for !strings.HasPrefix(live.stderr.String(), status) {
-		if time.Now().After(deadline) {
-			t.Fatalf("stderr %q does not start with the watching status line %q", live.stderr, status)
-		}
-
-		time.Sleep(pollEvery)
-	}
+	testwait.Untilf(t, func() bool { return strings.HasPrefix(live.stderr.String(), status) },
+		"stderr starts with the watching status line %q", status)
 
 	app.touch(t, changedPath, "<?php\n")
 	app.awaitLog(t, fakeReloaded, 1)
@@ -323,7 +314,8 @@ func TestServePortInUseFailsBeforeStarting(t *testing.T) {
 		t.Fatalf("exit = %d, stderr = %q; want %d and the port in use", got.exit, got.stderr, exitFailure)
 	}
 
-	if _, err := os.Stat(app.log); err == nil {
+	_, err := os.Stat(app.log)
+	if err == nil {
 		t.Fatalf("the server was started: %q", app.logLines(t))
 	}
 }
@@ -362,7 +354,7 @@ func TestServeUsageErrors(t *testing.T) {
 		{serveName, "--" + workersFlag, "0"},
 		{serveName, "--" + serverFlag, "artisan", "--" + workersFlag, "4"},
 		{serveName, "--" + serverFlag, "artisan", "--" + onChangeFlag, "reload"},
-		{serveName, "extra"},
+		{serveName, extraArg},
 	} {
 		process := testHost(t, false, app.environ, new(fakeServer).serve)
 
@@ -389,11 +381,18 @@ func TestInvalidFlagValuesNameTheFlag(t *testing.T) {
 		{args: []string{"-C", app.root, "--" + envFlag, "../x", serveName}, flag: envFlag},
 	}
 
-	for _, tc := range cases {
-		got := runWith(t, testHost(t, false, app.environ, new(fakeServer).serve), tc.args...)
-		if got.exit != exitUsage || !strings.Contains(got.stderr, "--"+tc.flag+": ") ||
+	for _, misuse := range cases {
+		got := runWith(t, testHost(t, false, app.environ, new(fakeServer).serve), misuse.args...)
+		if got.exit != exitUsage || !strings.Contains(got.stderr, "--"+misuse.flag+": ") ||
 			strings.Contains(got.stderr, devconfig.FileName) {
-			t.Errorf("%v: exit = %d, stderr = %q; want %d naming --%s", tc.args, got.exit, got.stderr, exitUsage, tc.flag)
+			t.Errorf(
+				"%v: exit = %d, stderr = %q; want %d naming --%s",
+				misuse.args,
+				got.exit,
+				got.stderr,
+				exitUsage,
+				misuse.flag,
+			)
 		}
 	}
 }

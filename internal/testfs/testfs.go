@@ -3,13 +3,36 @@ package testfs
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
 const (
-	dirPerm  = 0o750
-	filePerm = 0o600
+	dirPerm         = 0o750
+	filePerm        = 0o600
+	shortTempPrefix = "ld"
 )
+
+// ShortTempDir is a temporary directory removed when the test ends, with a
+// path short enough for a unix socket inside it, which t.TempDir's is not.
+func ShortTempDir(t *testing.T) string {
+	t.Helper()
+
+	//nolint:usetesting // t.TempDir's path is too long for a unix socket, the point of this one
+	dir, err := os.MkdirTemp("", shortTempPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		err := os.RemoveAll(dir)
+		if err != nil {
+			t.Error(err)
+		}
+	})
+
+	return dir
+}
 
 // Mkdir creates the directory p and its parents, failing the test on error.
 func Mkdir(t *testing.T, p string) {
@@ -28,5 +51,17 @@ func Write(t *testing.T, p, content string) {
 	err := os.WriteFile(p, []byte(content), filePerm)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// WriteTree writes files below root, creating their directories; the keys
+// are paths relative to root, slash separated.
+func WriteTree(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+
+	for name, content := range files {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		Mkdir(t, filepath.Dir(path))
+		Write(t, path, content)
 	}
 }

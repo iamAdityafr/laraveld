@@ -35,10 +35,7 @@ func tailBytes(path string, maxBytes int64) ([]byte, error) {
 		return nil, fmt.Errorf("reading log size: %w", err)
 	}
 
-	start := int64(0)
-	if info.Size() > maxBytes {
-		start = info.Size() - maxBytes
-	}
+	start := max(info.Size()-maxBytes, 0)
 
 	_, err = file.Seek(start, io.SeekStart)
 	if err != nil {

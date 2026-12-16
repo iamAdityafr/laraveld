@@ -36,13 +36,13 @@ return [
 	}
 
 	want := map[string]any{
-		"fallback":   "def",                                      // env() default
-		"debug":      true,                                       // env() cast to bool
-		"port":       "5544",                                     // value from .env
-		"url":        "http://localhost/app",                     // concat
-		"mode":       "unset",                                    // ternary
-		"nested.b.c": true,                                       // nested navigate
-		"storage":    filepath.Join(dir, "storage", "framework"), // storage_path
+		"fallback":   "def",
+		"debug":      true,
+		"port":       "5544",
+		"url":        "http://localhost/app",
+		"mode":       "unset",
+		"nested.b.c": true,
+		"storage":    filepath.Join(dir, "storage", "framework"),
 	}
 	for key, wantVal := range want {
 		if got, _ := proj.Config("app." + key); !reflect.DeepEqual(got.Value, wantVal) {
@@ -75,7 +75,7 @@ func TestEvalLossyDetection(t *testing.T) {
 
 // testProject is a Project on dir's live environment with a fresh cache.
 func testProject(dir string) *Project {
-	return New(dir, Options{EnvName: "", PHPBin: "", Cache: nil})
+	return New(dir, Options{EnvName: "", PHP: nil, Cache: nil})
 }
 
 // Syntax past the parser's 8.1 grammar must mark the eval lossy so the config
@@ -103,13 +103,13 @@ func TestConfigNewerSyntaxIsLossy(t *testing.T) {
 			testfs.Mkdir(t, filepath.Join(dir, "config"))
 			testfs.Write(t, filepath.Join(dir, "config", "app.php"), test.src)
 
-			cv, err := testProject(dir).Config("app.name")
+			value, err := testProject(dir).Config("app.name")
 			if err != nil {
 				t.Fatalf("config: %v", err)
 			}
 
-			if cv.Lossy != test.lossy {
-				t.Errorf("Lossy = %v, want %v", cv.Lossy, test.lossy)
+			if value.Lossy != test.lossy {
+				t.Errorf("Lossy = %v, want %v", value.Lossy, test.lossy)
 			}
 		})
 	}

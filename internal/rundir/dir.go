@@ -1,10 +1,10 @@
 //go:build unix
 
-// Package runtime is the state directory of the laraveld commands running
+// Package rundir is the state directory of the laraveld commands running
 // for one app: where it lives, the per-part locks that keep two commands off
 // one part, the state file and control socket of each command, and the logs
 // of each part.
-package runtime
+package rundir
 
 import (
 	"crypto/sha256"
@@ -18,35 +18,38 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/stubbedev/laraveld/version"
 )
 
 const (
 	// StateHomeEnv is the XDG variable for the base of state directories.
 	StateHomeEnv = "XDG_STATE_HOME"
 
-	appDir       = "laraveld"
 	keyHexDigits = 16
 	keySeparator = "-"
 	lockPrefix   = "lock."
 	dirMode      = 0o700
 	fileMode     = 0o600
 	maxPIDBytes  = 24
+	// userStateDir and stateDir make ~/.local/state, the XDG default of
+	// StateHomeEnv.
+	userStateDir = ".local"
+	stateDir     = "state"
 )
 
 // ErrLocked is a runtime directory whose lock another process holds.
 var ErrLocked = errors.New("already running")
 
-var defaultStateHome = filepath.Join(".local", "state")
-
-// LockedError is ErrLocked for the lock at Path, held by PID; PID is 0 when
+// lockedError is ErrLocked for the lock at Path, held by PID; PID is 0 when
 // the holder has not recorded it yet.
-type LockedError struct {
+type lockedError struct {
 	Path string
 	PID  int
 }
 
 // Error names the lock and its holder.
-func (e *LockedError) Error() string {
+func (e *lockedError) Error() string {
 	if e.PID == 0 {
 		return fmt.Sprintf("%s: %v", e.Path, ErrLocked)
 	}
@@ -55,7 +58,7 @@ func (e *LockedError) Error() string {
 }
 
 // Unwrap returns ErrLocked.
-func (e *LockedError) Unwrap() error { return ErrLocked }
+func (*lockedError) Unwrap() error { return ErrLocked }
 
 // StateHome is the base of state directories: $XDG_STATE_HOME when it is an
 // absolute path, as the XDG spec requires, else ~/.local/state.
@@ -69,7 +72,7 @@ func StateHome(getenv func(string) string) (string, error) {
 		return "", fmt.Errorf("find the state directory: %w", err)
 	}
 
-	return filepath.Join(home, defaultStateHome), nil
+	return filepath.Join(home, userStateDir, stateDir), nil
 }
 
 // Dir is the runtime directory of the app at root below stateHome:
@@ -89,29 +92,29 @@ func Dir(stateHome, root string) (string, error) {
 	sum := sha256.Sum256([]byte(resolved))
 	key := filepath.Base(resolved) + keySeparator + hex.EncodeToString(sum[:])[:keyHexDigits]
 
-	return filepath.Join(stateHome, appDir, key), nil
+	return filepath.Join(stateHome, version.Name, key), nil
 }
 
-// Locks are the held locks of the parts one command runs.
-type Locks struct {
+// partLocks are the held locks of the parts one command runs.
+type partLocks struct {
 	files []*os.File
 }
 
-// Acquire creates dir and takes the lock of every part in names without
+// acquire creates dir and takes the lock of every part in names without
 // waiting, all or none, recording pid in each lock file. When another process
-// holds one it returns a *LockedError.
-func Acquire(dir string, names []string, pid int) (*Locks, error) {
+// holds one it returns a *lockedError.
+func acquire(dir string, names []string, pid int) (*partLocks, error) {
 	err := os.MkdirAll(dir, dirMode)
 	if err != nil {
 		return nil, fmt.Errorf("create the runtime directory: %w", err)
 	}
 
-	locks := &Locks{files: make([]*os.File, 0, len(names))}
+	locks := &partLocks{files: make([]*os.File, 0, len(names))}
 
 	for _, name := range names {
 		file, err := lockPart(lockPath(dir, name), pid)
 		if err != nil {
-			return nil, errors.Join(err, locks.Release())
+			return nil, errors.Join(err, locks.release())
 		}
 
 		locks.files = append(locks.files, file)
@@ -120,8 +123,8 @@ func Acquire(dir string, names []string, pid int) (*Locks, error) {
 	return locks, nil
 }
 
-// Release removes the lock files and releases the locks.
-func (l *Locks) Release() error {
+// release removes the lock files and releases the locks.
+func (l *partLocks) release() error {
 	errs := make([]error, 0, len(l.files))
 
 	for _, file := range l.files {
@@ -132,11 +135,20 @@ func (l *Locks) Release() error {
 }
 
 func lockPath(dir, name string) string {
-	return filepath.Join(dir, lockPrefix+fileName(name))
+	return filepath.Join(dir, lockPrefix+escapeName(name))
 }
 
-func fileName(name string) string {
+func escapeName(name string) string {
 	return url.PathEscape(name)
+}
+
+func unescapeName(escaped string) (string, error) {
+	name, err := url.PathUnescape(escaped)
+	if err != nil {
+		return "", fmt.Errorf("file name %s: %w", escaped, err)
+	}
+
+	return name, nil
 }
 
 func lockPart(path string, pid int) (*os.File, error) {
@@ -148,7 +160,7 @@ func lockPart(path string, pid int) (*os.File, error) {
 
 		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, errors.Join(&LockedError{Path: path, PID: holder(file)}, file.Close())
+			return nil, errors.Join(&lockedError{Path: path, PID: holder(file)}, file.Close())
 		}
 
 		if err != nil {
@@ -245,7 +257,8 @@ func removeFile(path string) error {
 
 func removeEmptyDir(path string) error {
 	err := os.Remove(path)
-	if err == nil || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+	if err == nil || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTEMPTY) ||
+		errors.Is(err, syscall.EEXIST) {
 		return nil
 	}
 

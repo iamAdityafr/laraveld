@@ -46,17 +46,6 @@ func (r *ring) Write(data []byte) (int, error) {
 	}
 }
 
-func (r *ring) appendPartial(b []byte) {
-	room := maxLineBytes - len(r.partial)
-	r.partial = append(r.partial, b[:min(len(b), room)]...)
-}
-
-func (r *ring) push(line string) {
-	r.lines[r.next] = line
-	r.next = (r.next + 1) % len(r.lines)
-	r.full = r.full || r.next == 0
-}
-
 func (r *ring) Lines() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -87,6 +76,17 @@ func (r *ring) Reset() {
 	r.next = 0
 	r.full = false
 	r.partial = r.partial[:0]
+}
+
+func (r *ring) appendPartial(b []byte) {
+	room := maxLineBytes - len(r.partial)
+	r.partial = append(r.partial, b[:min(len(b), room)]...)
+}
+
+func (r *ring) push(line string) {
+	r.lines[r.next] = line
+	r.next = (r.next + 1) % len(r.lines)
+	r.full = r.full || r.next == 0
 }
 
 func lineOf(b []byte) string {

@@ -20,12 +20,17 @@ type Subscription struct {
 	conn *Conn
 }
 
+// The command that subscribes to channel patterns, and the kinds of the
+// replies a pattern subscription receives.
 const (
-	cmdPSubscribe  = "PSUBSCRIBE"
-	kindPSubscribe = "psubscribe"
-	kindPMessage   = "pmessage"
-	psubscribeLen  = 3
-	pmessageLen    = 4
+	CommandPSubscribe = "PSUBSCRIBE"
+	KindPSubscribe    = "psubscribe"
+	KindPMessage      = "pmessage"
+)
+
+const (
+	psubscribeLen = 3
+	pmessageLen   = 4
 )
 
 var errSubscriptionReply = errors.New("unexpected redis subscription reply")
@@ -39,7 +44,7 @@ func PSubscribe(ctx context.Context, target Target, pattern string) (*Subscripti
 		return nil, err
 	}
 
-	reply, err := conn.Cmd(ctx, cmdPSubscribe, pattern)
+	reply, err := conn.Cmd(ctx, CommandPSubscribe, pattern)
 	if err == nil {
 		err = confirmPSubscribe(reply, pattern)
 	}
@@ -77,8 +82,8 @@ func (s *Subscription) Close() error {
 
 func confirmPSubscribe(reply any, pattern string) error {
 	arr, ok := reply.([]any)
-	if !ok || len(arr) != psubscribeLen || arr[0] != kindPSubscribe || arr[1] != pattern {
-		return fmt.Errorf("%w to %s: %v", errSubscriptionReply, cmdPSubscribe, reply)
+	if !ok || len(arr) != psubscribeLen || arr[0] != KindPSubscribe || arr[1] != pattern {
+		return fmt.Errorf("%w to %s: %v", errSubscriptionReply, CommandPSubscribe, reply)
 	}
 
 	return nil
@@ -86,8 +91,8 @@ func confirmPSubscribe(reply any, pattern string) error {
 
 func parseMessage(reply any) (Message, error) {
 	arr, ok := reply.([]any)
-	if !ok || len(arr) != pmessageLen || arr[0] != kindPMessage {
-		return Message{}, fmt.Errorf("%w: %v, want a %s", errSubscriptionReply, reply, kindPMessage)
+	if !ok || len(arr) != pmessageLen || arr[0] != KindPMessage {
+		return Message{}, fmt.Errorf("%w: %v, want a %s", errSubscriptionReply, reply, KindPMessage)
 	}
 
 	fields := make([]string, 0, pmessageLen-1)

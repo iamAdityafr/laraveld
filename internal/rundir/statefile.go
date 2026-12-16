@@ -1,15 +1,14 @@
 //go:build unix
 
-package runtime
+package rundir
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sync"
+
+	"github.com/stubbedev/laraveld/internal/atomicfile"
 )
 
 // StateFile is one command's state file: every Update rewrites it whole, so a
@@ -87,22 +86,11 @@ func (f *StateFile) remove() error {
 	return removeFile(f.path)
 }
 
-func writeJSONAtomic(path string, v any) error {
-	temp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+func writeJSONAtomic(path string, value any) error {
+	raw, err := json.Marshal(value)
 	if err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
+		return fmt.Errorf("encode %s: %w", path, err)
 	}
 
-	err = json.NewEncoder(temp).Encode(v)
-	err = errors.Join(err, temp.Close())
-
-	if err == nil {
-		err = os.Rename(temp.Name(), path)
-	}
-
-	if err != nil {
-		return errors.Join(fmt.Errorf("write %s: %w", path, err), removeFile(temp.Name()))
-	}
-
-	return nil
+	return atomicfile.Write(path, append(raw, '\n'), fileMode) //nolint:wrapcheck // Write names path itself
 }
