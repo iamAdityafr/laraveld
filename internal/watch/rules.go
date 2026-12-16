@@ -44,7 +44,11 @@ func parseRules(include, exclude []string) (rules, error) {
 	for _, p := range exclude {
 		if suffix, ok := strings.CutPrefix(p, suffixPattern); ok {
 			if suffix == "" || strings.Contains(suffix, "/") {
-				return rules{}, fmt.Errorf("watch: exclude %q: a suffix pattern is %q followed by a file name ending", p, suffixPattern)
+				return rules{}, fmt.Errorf(
+					"watch: exclude %q: a suffix pattern is %q followed by a file name ending",
+					p,
+					suffixPattern,
+				)
 			}
 
 			parsed.excludeSuffix = append(parsed.excludeSuffix, suffix)

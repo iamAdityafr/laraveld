@@ -142,9 +142,21 @@ func TestFileLifecycleIsReported(t *testing.T) {
 		act  func() error
 		want []string
 	}{
-		{name: "create", act: func() error { return os.WriteFile(original, []byte("a"), 0o600) }, want: []string{"app/a.php"}},
-		{name: "modify", act: func() error { return os.WriteFile(original, []byte("b"), 0o600) }, want: []string{"app/a.php"}},
-		{name: "rename", act: func() error { return os.Rename(original, renamed) }, want: []string{"app/a.php", "app/b.php"}},
+		{
+			name: "create",
+			act:  func() error { return os.WriteFile(original, []byte("a"), 0o600) },
+			want: []string{"app/a.php"},
+		},
+		{
+			name: "modify",
+			act:  func() error { return os.WriteFile(original, []byte("b"), 0o600) },
+			want: []string{"app/a.php"},
+		},
+		{
+			name: "rename",
+			act:  func() error { return os.Rename(original, renamed) },
+			want: []string{"app/a.php", "app/b.php"},
+		},
 		{name: "delete", act: func() error { return os.Remove(renamed) }, want: []string{"app/b.php"}},
 	}
 

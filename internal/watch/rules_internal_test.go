@@ -75,7 +75,10 @@ func TestStartRejectsInvalidOptions(t *testing.T) {
 		opts Options
 	}{
 		{name: "no root", opts: Options{Root: "", Include: []string{"app"}, Exclude: nil, Debounce: 0}},
-		{name: "missing root", opts: Options{Root: filepath.Join(root, "missing"), Include: []string{"app"}, Exclude: nil, Debounce: 0}},
+		{
+			name: "missing root",
+			opts: Options{Root: filepath.Join(root, "missing"), Include: []string{"app"}, Exclude: nil, Debounce: 0},
+		},
 		{name: "root is a file", opts: Options{Root: file, Include: []string{"app"}, Exclude: nil, Debounce: 0}},
 		{name: "no include", opts: Options{Root: root, Include: nil, Exclude: nil, Debounce: 0}},
 		{name: "empty include", opts: Options{Root: root, Include: []string{""}, Exclude: nil, Debounce: 0}},
@@ -83,7 +86,10 @@ func TestStartRejectsInvalidOptions(t *testing.T) {
 		{name: "root include", opts: Options{Root: root, Include: []string{"."}, Exclude: nil, Debounce: 0}},
 		{name: "escaping include", opts: Options{Root: root, Include: []string{"../app"}, Exclude: nil, Debounce: 0}},
 		{name: "bare star", opts: Options{Root: root, Include: []string{"app"}, Exclude: []string{"*"}, Debounce: 0}},
-		{name: "star path", opts: Options{Root: root, Include: []string{"app"}, Exclude: []string{"*a/b"}, Debounce: 0}},
+		{
+			name: "star path",
+			opts: Options{Root: root, Include: []string{"app"}, Exclude: []string{"*a/b"}, Debounce: 0},
+		},
 		{
 			name: "negative debounce",
 			opts: Options{Root: root, Include: []string{"app"}, Exclude: nil, Debounce: -time.Second},
