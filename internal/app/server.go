@@ -51,7 +51,12 @@ func (unclosedWriter) Close() error { return nil }
 // RunMCP serves the MCP tools over transport until ctx is done or, on stdio,
 // the client goes away. Both are a clean end and return nil.
 func RunMCP(ctx context.Context, transport Transport) error {
-	return transport.serve(ctx, newToolEnv(loadConfig()))
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+
+	return transport.serve(ctx, newToolEnv(cfg))
 }
 
 // toolCallTimeout caps total wall-clock for one tool call (a php boot can be
@@ -155,6 +160,8 @@ func toolHandlers() map[string]toolHandler {
 		"state":           state,
 		sourceTelescope:   telescope,
 		"telescope_prune": telescopePrune,
+		"dev_status":      devStatus,
+		"dev_restart":     devRestart,
 	}
 }
 
@@ -192,7 +199,10 @@ const serverInstructions = "# laraveld\n" +
 	"- `db_connections` / `db_schema` / `db_query` — inspect the database directly (read-only SQL).\n" +
 	"- `models` — discover Eloquent models (table, fillable, casts, relationships) across app/, Modules/, " +
 	"src/.\n" +
-	"- `logs` — application + frontend logs (`source=app|error|browser`).\n" +
+	"- `logs` — application + frontend logs (`source=app|error|browser`), and the output of the parts " +
+	"`laraveld up` runs (`source=dev`, `name`).\n" +
+	"- `dev_status` / `dev_restart` — what `laraveld up`, `serve`, `queue`, `ws` or `run` runs for the app " +
+	"and in which state, with ports, pids and queue backlogs; restart parts and wait until they run again.\n" +
 	"- `routes` / `config` / `absolute_url` — route, config (secrets redacted), and URL introspection.\n" +
 	"- `artisan` — run allowlisted read-only artisan commands (about, db:show, migrate:status, " +
 	"queue:failed, …).\n" +

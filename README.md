@@ -118,6 +118,10 @@ laraveld <command> [flags]
 | Command | Does |
 |---|---|
 | `mcp` | Serve the MCP tools on stdio, or over HTTP with `--http`. |
+| `status` | Show what runs for the app and in which state; `--wait` blocks until every part runs and accepts connections. |
+| `logs` | Show the output of the app's running parts; `-f` follows it. |
+| `restart` | Restart parts of the running stack and wait until they run again. |
+| `stop` | Stop every command running parts of the app, as SIGTERM would. |
 | `version` | Print the version (also `--version`). |
 
 Global flags:
@@ -140,7 +144,7 @@ Exit codes:
 | 0 | Done; for a server: stopped by SIGINT/SIGTERM after a clean shutdown. |
 | 1 | The operation failed. |
 | 2 | Usage error (unknown command or flag, missing command on a terminal). |
-| 4 | Not found (no Laravel app). |
+| 4 | Not found (no Laravel app, nothing running for `status`, `logs`, `restart` or `stop`, an unknown part). |
 | 5 | Timed out. |
 | 130 | Interrupted before a clean shutdown finished. |
 
@@ -195,7 +199,7 @@ a terminal, `laraveld` without a command prints the help and exits 2.
 All tools are exposed up front. Works on any Laravel app:
 
 - `app_info` — PHP/Laravel versions, env, installed composer packages.
-- `doctor` — health check: missing `.env`/`APP_KEY`, stale config/route/event caches (which silently ignore source & `.env` edits), DB connectivity, vulnerable composer packages (`composer audit`). Set `audit=false` to skip the network call.
+- `doctor` — health check: missing `.env`/`APP_KEY`, stale config/route/event caches (which silently ignore source & `.env` edits), DB connectivity, vulnerable composer packages (`composer audit`), jobs pending while no `laraveld` worker group runs. Set `audit=false` to skip the network call.
 - `profile` — per-request profiling: total time, query breakdown, slowest queries, and **N+1 detection** (statements that ran 2+ times after normalizing bound values). Reads from **Telescope** (`telescope_entries`, grouped by request — no extra package needed), or the **Clockwork** (`storage/clockwork`) / **Debugbar** (`storage/debugbar`) storage files when present. Auto-detects the source; no app boot.
 - `state` — live backend state. `kind=cache` reads a cache entry (value + TTL) or, without a `key`, store stats/sample keys; `kind=queue` reports pending + recent failed jobs with decoded payloads. Backends: database, **redis** (built-in client — no dependency), file. Honors `env=testing`.
 - `db_connections` — every configured connection (from `config/database.php`, passwords masked).
@@ -203,7 +207,9 @@ All tools are exposed up front. Works on any Laravel app:
 - `db_query` — **read-only** SQL (SELECT/SHOW/EXPLAIN/DESCRIBE/WITH/PRAGMA only).
   - The three `db_*` tools accept `env=testing` (or any env name) to target the **test database**: it overlays `.env.testing` and, for `testing`, `phpunit.xml` `<env>` entries over `.env` — matching how Laravel resolves config under tests.
 - `models` — discover Eloquent models across `app/`, `app/Modules/`, `Modules/`, `src/` (AST parse, no PHP run): table, fillable, casts, relationships.
-- `logs` — application + frontend logs. `source=app` (default) tails the newest `laravel*.log` (resolved via `config/logging.php`, honoring a custom `LOG_CHANNEL`/path and daily rotation), filterable by `level`; `source=error` returns the last error-level entry; `source=browser` tails `storage/logs/browser.log`.
+- `logs` — application + frontend logs. `source=app` (default) tails the newest `laravel*.log` (resolved via `config/logging.php`, honoring a custom `LOG_CHANNEL`/path and daily rotation), filterable by `level`; `source=error` returns the last error-level entry; `source=browser` tails `storage/logs/browser.log`; `source=dev` tails the output of the parts `laraveld` runs (every part, each line prefixed `name | `, or one with `name`).
+- `dev_status` — what `laraveld up`, `serve`, `queue`, `ws` or `run` runs for the app: each part's state (`starting`, `running`, `backoff`, `gave_up`, `stopped`), pid, port and URL, restarts with the last reason, and for queue groups the workers and pending/reserved/delayed jobs. With nothing running: `{"running": false}` and the command that starts it.
+- `dev_restart` — restart parts by name (every part without `names`) and wait until they run again: a process restarts, a queue group drains its workers, a server `serve` does not run itself is reloaded.
 - `routes` — `php artisan route:list`, filterable.
 - `config` — read any `config/*.php` value by dotted key (native AST parse, env-resolved, **secrets redacted**); falls back to PHP when a config uses array spreads / dynamic code so nothing is omitted; omit the key to list config files.
 - `absolute_url` — build a URL from `APP_URL` (path or named route).

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/stubbedev/laraveld/internal/app"
+	"github.com/stubbedev/laraveld/internal/runtime"
 )
 
 const maxShortLength = 60
@@ -36,7 +38,20 @@ func (f *fakeServer) serve(_ context.Context, transport app.Transport) error {
 	return nil
 }
 
-func testHost(stdinTerminal bool, env map[string]string, serveMCP func(context.Context, app.Transport) error) host {
+// testHost is a host with env as its environment, plus a state home of its
+// own unless env names one.
+func testHost(t *testing.T, stdinTerminal bool, env map[string]string, serveMCP func(context.Context, app.Transport) error) host {
+	t.Helper()
+
+	if _, ok := env[runtime.StateHomeEnv]; !ok {
+		env = maps.Clone(env)
+		if env == nil {
+			env = map[string]string{}
+		}
+
+		env[runtime.StateHomeEnv] = shortTempDir(t)
+	}
+
 	return host{
 		stdin:          io.NopCloser(strings.NewReader("")),
 		stdout:         new(bytes.Buffer),
@@ -56,6 +71,25 @@ func testHost(stdinTerminal bool, env map[string]string, serveMCP func(context.C
 		serveMCP: serveMCP,
 		groups:   newGroupSet(),
 	}
+}
+
+// shortTempDir is a temporary directory short enough for control sockets
+// below it, which t.TempDir's names are not.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+
+	dir, err := os.MkdirTemp("", "ld")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+
+	return dir
 }
 
 func runWith(t *testing.T, process host, args ...string) runResult {
@@ -78,7 +112,7 @@ func runFake(t *testing.T, args ...string) (runResult, *fakeServer) {
 
 	server := new(fakeServer)
 
-	return runWith(t, testHost(false, nil, server.serve), args...), server
+	return runWith(t, testHost(t, false, nil, server.serve), args...), server
 }
 
 func TestNoCommandOnPipeSpeaksMCP(t *testing.T) {
@@ -87,7 +121,7 @@ func TestNoCommandOnPipeSpeaksMCP(t *testing.T) {
 	stdinReader, stdinWriter := io.Pipe()
 	stdoutReader, stdoutWriter := io.Pipe()
 
-	process := testHost(false, nil, app.RunMCP)
+	process := testHost(t, false, nil, app.RunMCP)
 	process.stdin = stdinReader
 	process.stdout = stdoutWriter
 
@@ -142,7 +176,7 @@ func TestNoCommandOnTerminalPrintsHelp(t *testing.T) {
 	t.Parallel()
 
 	server := new(fakeServer)
-	got := runWith(t, testHost(true, nil, server.serve))
+	got := runWith(t, testHost(t, true, nil, server.serve))
 
 	if got.exit != exitUsage {
 		t.Fatalf("exit = %d, want %d", got.exit, exitUsage)
@@ -167,7 +201,7 @@ func TestNoCommandOnTerminalWithHTTPServes(t *testing.T) {
 	t.Parallel()
 
 	server := new(fakeServer)
-	got := runWith(t, testHost(true, nil, server.serve), "--http")
+	got := runWith(t, testHost(t, true, nil, server.serve), "--http")
 
 	if got.exit != exitOK || len(server.transports) != 1 {
 		t.Fatalf("exit = %d, transports = %v; want one served transport", got.exit, server.transports)
@@ -222,7 +256,7 @@ func TestHTTPSpellings(t *testing.T) {
 			for _, args := range [][]string{tc.args, append([]string{"mcp"}, tc.args...)} {
 				server := new(fakeServer)
 
-				got := runWith(t, testHost(false, tc.env, server.serve), args...)
+				got := runWith(t, testHost(t, false, tc.env, server.serve), args...)
 				if got.exit != exitOK || len(server.transports) != 1 {
 					t.Fatalf("%v: exit = %d, transports = %v, stderr = %s", args, got.exit, server.transports, got.stderr)
 				}
@@ -245,7 +279,7 @@ func TestMCPWithoutHTTPServesStdio(t *testing.T) {
 
 	for _, args := range [][]string{nil, {"mcp"}} {
 		server := new(fakeServer)
-		process := testHost(false, map[string]string{envHTTP: "0"}, server.serve)
+		process := testHost(t, false, map[string]string{envHTTP: "0"}, server.serve)
 
 		got := runWith(t, process, args...)
 		if got.exit != exitOK || len(server.transports) != 1 {
@@ -263,7 +297,7 @@ func TestQuietSilencesListening(t *testing.T) {
 	t.Parallel()
 
 	listened := func(args ...string) string {
-		process := testHost(false, nil, func(_ context.Context, transport app.Transport) error {
+		process := testHost(t, false, nil, func(_ context.Context, transport app.Transport) error {
 			endpoint, ok := transport.(app.HTTP)
 			if !ok {
 				t.Fatalf("transport = %#v, want HTTP", transport)
@@ -308,7 +342,7 @@ func laravelApp(t *testing.T) (root, sub string) {
 func parsedEnv(t *testing.T, args ...string) *Env {
 	t.Helper()
 
-	env := newEnv(testHost(false, nil, new(fakeServer).serve))
+	env := newEnv(testHost(t, false, nil, new(fakeServer).serve))
 	root := newRootCmd(env)
 	root.SetArgs(append(args, "version"))
 	root.SetOut(io.Discard)
@@ -430,7 +464,7 @@ func TestExitCodes(t *testing.T) {
 	}
 
 	for err, want := range map[error]int{cause: exitFailure, context.Canceled: exitInterrupted} {
-		if got := runWith(t, testHost(false, nil, failing(err)), "mcp"); got.exit != want {
+		if got := runWith(t, testHost(t, false, nil, failing(err)), "mcp"); got.exit != want {
 			t.Errorf("mcp failing with %v: exit = %d, want %d", err, got.exit, want)
 		}
 	}
@@ -461,7 +495,7 @@ func TestErrorColour(t *testing.T) {
 	t.Parallel()
 
 	render := func(env map[string]string, args ...string) string {
-		process := testHost(false, env, new(fakeServer).serve)
+		process := testHost(t, false, env, new(fakeServer).serve)
 		process.stdoutTerminal = true
 		process.stderrTerminal = true
 
@@ -532,5 +566,5 @@ func TestHelpLint(t *testing.T) {
 		}
 	}
 
-	walk(newRootCmd(newEnv(testHost(false, nil, new(fakeServer).serve))))
+	walk(newRootCmd(newEnv(testHost(t, false, nil, new(fakeServer).serve))))
 }

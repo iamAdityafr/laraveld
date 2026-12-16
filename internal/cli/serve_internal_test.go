@@ -12,6 +12,7 @@ import (
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
+	"github.com/stubbedev/laraveld/internal/runtime"
 	"github.com/stubbedev/laraveld/internal/serve"
 	"github.com/stubbedev/laraveld/internal/supervise"
 	"github.com/stubbedev/laraveld/internal/testfs"
@@ -71,9 +72,10 @@ func newFakePHPApp(t *testing.T, composerLock string) fakeApp {
 		root: root,
 		log:  log,
 		environ: map[string]string{
-			"PATH":     os.Getenv("PATH"),
-			phpEnv:     php,
-			fakeLogEnv: log,
+			"PATH":               os.Getenv("PATH"),
+			phpEnv:               php,
+			fakeLogEnv:           log,
+			runtime.StateHomeEnv: shortTempDir(t),
 		},
 	}
 }
@@ -314,7 +316,7 @@ func TestServePortInUseFailsBeforeStarting(t *testing.T) {
 	app := newFakeApp(t, "swoole")
 	_, port := listen(t)
 
-	process := testHost(false, app.environ, new(fakeServer).serve)
+	process := testHost(t, false, app.environ, new(fakeServer).serve)
 	got := runWith(t, process, "-C", app.root, serveName, "--"+portFlag, strconv.Itoa(port))
 
 	if got.exit != exitFailure || !strings.Contains(got.stderr, errPortInUse.Error()) {
@@ -334,14 +336,14 @@ func TestServePortPrecedence(t *testing.T) {
 	_, held := listen(t)
 	app.environ[serve.PortVar] = strconv.Itoa(held)
 
-	process := testHost(false, app.environ, new(fakeServer).serve)
+	process := testHost(t, false, app.environ, new(fakeServer).serve)
 	got := runWith(t, process, "-C", app.root, serveName)
 
 	if got.exit != exitFailure || !strings.Contains(got.stderr, ":"+strconv.Itoa(held)+" "+errPortInUse.Error()) {
 		t.Fatalf("exit = %d, stderr = %q; want $PORT %d chosen over OCTANE_PORT", got.exit, got.stderr, held)
 	}
 
-	process = testHost(false, app.environ, new(fakeServer).serve)
+	process = testHost(t, false, app.environ, new(fakeServer).serve)
 	got = runWith(t, process, "-C", app.root, serveName, "--"+portFlag, "70000")
 
 	if got.exit != exitUsage || !strings.Contains(got.stderr, "--"+portFlag+"=70000") {
@@ -362,7 +364,7 @@ func TestServeUsageErrors(t *testing.T) {
 		{serveName, "--" + serverFlag, "artisan", "--" + onChangeFlag, "reload"},
 		{serveName, "extra"},
 	} {
-		process := testHost(false, app.environ, new(fakeServer).serve)
+		process := testHost(t, false, app.environ, new(fakeServer).serve)
 
 		got := runWith(t, process, append([]string{"-C", app.root}, args...)...)
 		if got.exit != exitUsage {
@@ -388,7 +390,7 @@ func TestInvalidFlagValuesNameTheFlag(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		got := runWith(t, testHost(false, app.environ, new(fakeServer).serve), tc.args...)
+		got := runWith(t, testHost(t, false, app.environ, new(fakeServer).serve), tc.args...)
 		if got.exit != exitUsage || !strings.Contains(got.stderr, "--"+tc.flag+": ") ||
 			strings.Contains(got.stderr, devconfig.FileName) {
 			t.Errorf("%v: exit = %d, stderr = %q; want %d naming --%s", tc.args, got.exit, got.stderr, exitUsage, tc.flag)

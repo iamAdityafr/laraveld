@@ -89,6 +89,7 @@ type runner struct {
 	cancel   context.CancelFunc
 	finished chan struct{}
 	err      error
+	restarts chan chan<- struct{}
 }
 
 func supervise(t *testing.T, start startFunc, changes <-chan watch.Batch, onChange onChangeFunc) *runner {
@@ -104,6 +105,7 @@ func supervise(t *testing.T, start startFunc, changes <-chan watch.Batch, onChan
 		cancel:   cancel,
 		finished: make(chan struct{}),
 		err:      nil,
+		restarts: make(chan chan<- struct{}),
 	}
 
 	proc := Process{
@@ -112,6 +114,7 @@ func supervise(t *testing.T, start startFunc, changes <-chan watch.Batch, onChan
 		Stderr:   io.Discard,
 		Changes:  changes,
 		OnChange: onChange,
+		Restarts: sup.restarts,
 		Grace:    testGrace,
 		Events:   func(event Event) { events <- event },
 	}
@@ -370,6 +373,47 @@ func TestChangeRestartsWithNewPID(t *testing.T) {
 	sup.stop(restarted)
 }
 
+func (sup *runner) requestRestart() <-chan struct{} {
+	sup.t.Helper()
+
+	done := make(chan struct{})
+
+	select {
+	case sup.restarts <- done:
+	case <-time.After(testTimeout):
+		sup.t.Fatalf("restart request not taken within %v", testTimeout)
+	}
+
+	return done
+}
+
+func TestARestartRequestRestartsAndIsAnsweredOnceStarted(t *testing.T) {
+	t.Parallel()
+
+	sup := supervise(t, shStart(sleepLong, nil), nil, nil)
+
+	started := sup.next(Started)
+	done := sup.requestRestart()
+	restarted := sup.restarted(ReasonRequest, started)
+
+	requireClosed(t, done)
+	requireGone(t, started.PID)
+	sup.stop(restarted)
+}
+
+func TestARestartRequestStartsAProcessThatGaveUp(t *testing.T) {
+	t.Parallel()
+
+	changes := make(chan watch.Batch, 1)
+	sup := supervise(t, shStart("exit "+strconv.Itoa(crashCode), nil), changes, nil)
+
+	gaveUp := sup.crashUntilGaveUp(sup.next(Started))
+	done := sup.requestRestart()
+
+	sup.restarted(ReasonRequest, gaveUp)
+	requireClosed(t, done)
+}
+
 func TestChangeDuringSlowStopRestartsOnceMore(t *testing.T) {
 	t.Parallel()
 
@@ -609,6 +653,7 @@ func TestRunRejectsMissingStart(t *testing.T) {
 		Stderr:   nil,
 		Changes:  nil,
 		OnChange: nil,
+		Restarts: nil,
 		Grace:    0,
 		Events:   nil,
 	})

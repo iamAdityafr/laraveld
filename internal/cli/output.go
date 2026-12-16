@@ -34,6 +34,7 @@ type Output struct {
 	mode        outputMode
 	quiet       bool
 	paint       painter
+	observe     func(fmt.Stringer) error
 }
 
 // Result writes a command's result: v as one JSON document with --json,
@@ -57,17 +58,52 @@ func (o Output) Statusf(format string, args ...any) {
 	_, _ = fmt.Fprintf(o.status, o.prefix+format+"\n", args...)
 }
 
-// Event reports one lifecycle event of a long-running command: a JSON line on
-// stdout with --json, otherwise its String form as a status line.
+// Event reports one lifecycle event of a long-running command to its
+// observer, then as a JSON line on stdout with --json, otherwise as its String
+// form in a status line.
 func (o Output) Event(event fmt.Stringer) error {
+	err := o.observe(event)
+
 	if o.mode == modeJSON {
-		return writeJSON(o.stdout, event)
+		return errors.Join(err, writeJSON(o.stdout, event))
 	}
 
 	o.Statusf("%s", event)
 
+	return err
+}
+
+// Line writes one item of a streamed result: a JSON line on stdout with
+// --json, otherwise its String form on a line of stdout.
+func (o Output) Line(item fmt.Stringer) error {
+	if o.mode == modeJSON {
+		return writeJSON(o.stdout, item)
+	}
+
+	_, err := fmt.Fprintln(o.stdout, item)
+	if err != nil {
+		return fmt.Errorf("write output: %w", err)
+	}
+
 	return nil
 }
+
+// observedBy is o with every event also given to observe.
+func (o Output) observedBy(observe func(fmt.Stringer) error) Output {
+	o.observe = observe
+
+	return o
+}
+
+// teeingChildren is o with its children's output also written to w.
+func (o Output) teeingChildren(w io.Writer) Output {
+	o.childStdout = io.MultiWriter(w, o.childStdout)
+	o.childStderr = io.MultiWriter(w, o.childStderr)
+
+	return o
+}
+
+func unobserved(fmt.Stringer) error { return nil }
 
 // ChildStdout is where a long-running command passes its children's stdout
 // through: stdout, or stderr with --json, where stdout carries the events.

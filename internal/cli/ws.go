@@ -12,15 +12,16 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
+	"github.com/stubbedev/laraveld/internal/runtime"
 	"github.com/stubbedev/laraveld/internal/serve"
 	"github.com/stubbedev/laraveld/internal/stack"
-	"github.com/stubbedev/laraveld/internal/watch"
 	"github.com/stubbedev/laraveld/internal/ws"
 )
 
 const (
 	wsName    = stack.WSName
 	debugFlag = "debug"
+	wsScheme  = "ws://"
 )
 
 type wsFlags struct {
@@ -94,7 +95,7 @@ func (f *wsFlags) run(cmd *cobra.Command, env *Env, extra []string) error {
 		watching = watchSet{include: nil, exclude: nil}
 	}
 
-	return runPart(cmd.Context(), env, app.root, watching, plan.part())
+	return runPart(cmd.Context(), env, partRun{root: app.root, command: wsName, watching: watching, part: plan.part()})
 }
 
 func configuredWS() wsRequest {
@@ -147,12 +148,24 @@ func (r wsRequest) options(app loadedApp) (ws.Options, error) {
 }
 
 func (p wsPlan) part() plannedPart {
-	return plannedPart{listens: []endpoint{{host: p.options.Host, port: p.options.Port}}, run: p.run}
+	return plannedPart{
+		parts: []runtime.Part{{
+			Name:    wsName,
+			State:   runtime.PhaseStarting,
+			Host:    p.options.Host,
+			Port:    p.options.Port,
+			URL:     wsScheme + p.options.Address(),
+			Profile: p.server.Name,
+		}},
+		run: func(ctx context.Context, outputs partOutputs, feed stack.Feed) error {
+			return p.run(ctx, outputs(wsName), feed)
+		},
+	}
 }
 
-func (p wsPlan) run(ctx context.Context, out Output, changes <-chan watch.Batch) error {
-	out.Statusf("serving websockets with %s on ws://%s, %s (%s)", p.server.Name, p.options.Address(),
+func (p wsPlan) run(ctx context.Context, out Output, feed stack.Feed) error {
+	out.Statusf("serving websockets with %s on %s%s, %s (%s)", p.server.Name, wsScheme, p.options.Address(),
 		changePhrase(serve.Restart), p.reason)
 
-	return p.command.run(ctx, out, changes)
+	return p.command.run(ctx, out, feed)
 }

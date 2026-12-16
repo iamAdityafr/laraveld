@@ -18,7 +18,9 @@ import (
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/procgroup"
 	"github.com/stubbedev/laraveld/internal/queue"
+	"github.com/stubbedev/laraveld/internal/runtime"
 	"github.com/stubbedev/laraveld/internal/stack"
+	"github.com/stubbedev/laraveld/internal/supervise"
 	"github.com/stubbedev/laraveld/internal/watch"
 )
 
@@ -173,7 +175,7 @@ func (f *queueFlags) run(cmd *cobra.Command, env *Env, args []string) error {
 		watching = watchSet{include: nil, exclude: nil}
 	}
 
-	return runPart(cmd.Context(), env, app.root, watching, plan.part())
+	return runPart(cmd.Context(), env, partRun{root: app.root, command: queueName, watching: watching, part: plan.part()})
 }
 
 func planQueue(env *Env, app loadedApp, req queueRequest) (queuePlan, error) {
@@ -228,7 +230,7 @@ func selectGroups(args []string, cfg devconfig.Queue) ([]namedGroup, error) {
 			continue
 		}
 
-		group, err := queueGroup(cfg, name)
+		group, err := stack.QueueGroup(cfg, name)
 		if errors.Is(err, devconfig.ErrUnknownGroup) {
 			return nil, &NotFoundError{Advice: Advice{}, Err: err}
 		}
@@ -241,14 +243,6 @@ func selectGroups(args []string, cfg devconfig.Queue) ([]namedGroup, error) {
 	}
 
 	return groups, nil
-}
-
-func queueGroup(cfg devconfig.Queue, name string) (devconfig.Group, error) {
-	if len(cfg.Groups) == 0 && name == stack.DefaultQueueGroup {
-		return devconfig.DefaultGroup(), nil
-	}
-
-	return cfg.Group(name)
 }
 
 func (f *queueFlags) adHoc(flags *pflag.FlagSet) devconfig.Group {
@@ -287,18 +281,16 @@ func (r *repeatedError) changed(err error) bool {
 
 func (r *repeatedError) reset() { r.last = "" }
 
-type groupOutputs func(group string) Output
-
 type queueOutput struct {
 	mu      sync.Mutex
-	outputs groupOutputs
+	outputs partOutputs
 	status  Output
 	err     error
 	probe   repeatedError
 	wake    repeatedError
 }
 
-func newQueueOutput(outputs groupOutputs, status Output) *queueOutput {
+func newQueueOutput(outputs partOutputs, status Output) *queueOutput {
 	return &queueOutput{
 		mu:      sync.Mutex{},
 		outputs: outputs,
@@ -313,7 +305,8 @@ func (o *queueOutput) event(event queue.Event) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	o.err = cmp.Or(o.err, o.outputs(event.Group).Event(groupEvent{Event: event, Name: stack.QueuePartName(event.Group)}))
+	name := stack.QueuePartName(event.Group)
+	o.err = cmp.Or(o.err, o.outputs(name).Event(groupEvent{Event: event, Name: name}))
 }
 
 func (o *queueOutput) probeFailed(err error) { o.reportChanged(&o.probe, err) }
@@ -383,6 +376,10 @@ func (r *groupRun) emitTo(out *queueOutput, idled chan<- struct{}) func(queue.Ev
 	}
 }
 
+func (r *groupRun) partName() string {
+	return stack.QueuePartName(r.group.Name())
+}
+
 func (r *groupRun) interval(stretched bool) time.Duration {
 	if stretched && r.idle.Load() {
 		return max(queue.WakeIdlePoll, r.group.Poll())
@@ -427,9 +424,10 @@ func earliestDue(depths []queue.Depth, now time.Time) time.Time {
 }
 
 type pollFeeds struct {
-	changes <-chan watch.Batch
-	wakes   <-chan []string
-	ended   <-chan error
+	changes  <-chan watch.Batch
+	restarts <-chan stack.Restart
+	wakes    <-chan []string
+	ended    <-chan error
 }
 
 type poller struct {
@@ -442,15 +440,15 @@ type poller struct {
 }
 
 func (p queuePlan) part() plannedPart {
-	return plannedPart{
-		listens: nil,
-		run: func(ctx context.Context, out Output, changes <-chan watch.Batch) error {
-			return p.run(ctx, func(string) Output { return out }, changes)
-		},
+	parts := make([]runtime.Part, len(p.groups))
+	for i, group := range p.groups {
+		parts[i] = runtime.Part{Name: stack.QueuePartName(group.Name()), State: runtime.PhaseStarting}
 	}
+
+	return plannedPart{parts: parts, run: p.run}
 }
 
-func (p queuePlan) run(ctx context.Context, outputs groupOutputs, changes <-chan watch.Batch) error {
+func (p queuePlan) run(ctx context.Context, outputs partOutputs, feed stack.Feed) error {
 	probe, err := queue.NewProbe(ctx, p.project, p.workers.Connection)
 	if err != nil {
 		return err
@@ -459,11 +457,11 @@ func (p queuePlan) run(ctx context.Context, outputs groupOutputs, changes <-chan
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	out := newQueueOutput(outputs, outputs(p.groups[0].Name()))
+	out := newQueueOutput(outputs, outputs(stack.QueuePartName(p.groups[0].Name())))
 	idled := make(chan struct{}, 1)
 	runs := p.groupRuns(out, idled)
 	errs := make([]error, len(runs))
-	feeds := pollFeeds{changes: changes, wakes: nil, ended: nil}
+	feeds := pollFeeds{changes: feed.Changes, restarts: feed.Restarts, wakes: nil, ended: nil}
 
 	var wg sync.WaitGroup
 
@@ -488,9 +486,9 @@ func (p queuePlan) run(ctx context.Context, outputs groupOutputs, changes <-chan
 	cancel()
 	wg.Wait()
 
-	stopErrs := make([]error, len(p.groups))
-	for i, group := range p.groups {
-		stopErrs[i] = outputs(group.Name()).Event(stoppedEvent(stack.QueuePartName(group.Name())))
+	stopErrs := make([]error, len(runs))
+	for i, run := range runs {
+		stopErrs[i] = outputs(run.partName()).Event(partEvent(supervise.Stopped, run.partName()))
 	}
 
 	return errors.Join(pollErr, errors.Join(errs...), out.err, errors.Join(stopErrs...), probe.Close())
@@ -533,9 +531,10 @@ func (p queuePlan) groupRuns(out *queueOutput, idled chan<- struct{}) []*groupRu
 	runs := make([]*groupRun, len(p.groups))
 
 	for i, group := range p.groups {
+		output := out.outputs(stack.QueuePartName(group.Name()))
 		spec := p.spec
-		spec.Stdout = out.outputs(group.Name()).ChildStdout()
-		spec.Stderr = out.outputs(group.Name()).ChildStderr()
+		spec.Stdout = output.ChildStdout()
+		spec.Stderr = output.ChildStderr()
 
 		run := &groupRun{
 			group:    group,
@@ -593,6 +592,9 @@ func (p *poller) step(ctx context.Context, fired <-chan time.Time, feeds pollFee
 
 		feeds.wakes, feeds.ended = nil, nil
 	case <-p.idled:
+	case restart := <-feeds.restarts:
+		p.drain(p.selectRuns(func(run *groupRun) bool { return run.partName() == restart.Name }))
+		close(restart.Done)
 	case batch, ok := <-feeds.changes:
 		if !ok {
 			feeds.changes = nil
@@ -604,7 +606,7 @@ func (p *poller) step(ctx context.Context, fired <-chan time.Time, feeds pollFee
 			return feeds, fmt.Errorf("watch for changes: %w", batch.Err)
 		}
 
-		p.drainAll()
+		p.drain(p.runs)
 	}
 
 	return feeds, nil
@@ -620,8 +622,8 @@ func (p *poller) selectRuns(keep func(*groupRun) bool) []*groupRun {
 	return slices.DeleteFunc(slices.Clone(p.runs), func(run *groupRun) bool { return !keep(run) })
 }
 
-func (p *poller) drainAll() {
-	for _, run := range p.runs {
+func (p *poller) drain(runs []*groupRun) {
+	for _, run := range runs {
 		select {
 		case run.drains <- struct{}{}:
 		default:

@@ -114,6 +114,21 @@ func QueuePartName(group string) string {
 	return QueueName + nameSeparator + group
 }
 
+// IsQueuePart says whether the part called name runs a queue group.
+func IsQueuePart(name string) bool {
+	return strings.HasPrefix(name, QueueName+nameSeparator)
+}
+
+// QueueGroup is the queue group called name: the configured one, or
+// devconfig.DefaultGroup as DefaultQueueGroup when none is configured.
+func QueueGroup(cfg devconfig.Queue, name string) (devconfig.Group, error) {
+	if len(cfg.Groups) == 0 && name == DefaultQueueGroup {
+		return devconfig.DefaultGroup(), nil
+	}
+
+	return cfg.Group(name)
+}
+
 func detect(p *laravel.Project, cfg devconfig.Config) ([]Part, error) {
 	parts := []Part{builtIn(ServeName, Serve)}
 

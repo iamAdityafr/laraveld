@@ -36,7 +36,7 @@ func stackApp(t *testing.T, composerLock string) fakeApp {
 	}
 
 	app.touch(t, devconfig.FileName, `{"processes": {`+part(partA)+`, `+part(partB)+`}}`)
-	app.environ[runtime.StateHomeEnv] = t.TempDir()
+	app.environ[runtime.StateHomeEnv] = shortTempDir(t)
 	app.environ[serve.PortVar] = strconv.Itoa(freePort(t))
 
 	return app
@@ -132,7 +132,7 @@ func TestASecondUpIsRefusedWhileTheFirstRuns(t *testing.T) {
 	live := app.up(t, "--json", "--"+onlyFlag, partA)
 	awaitEvents(t, live, supervise.Started, partA)
 
-	got := runWith(t, testHost(false, app.environ, new(fakeServer).serve), "-C", app.root, upName)
+	got := runWith(t, testHost(t, false, app.environ, new(fakeServer).serve), "-C", app.root, upName)
 	if got.exit != exitFailure || !strings.Contains(got.stderr, "pid "+strconv.Itoa(os.Getpid())) ||
 		!strings.Contains(got.stderr, programName+" "+statusName) {
 		t.Fatalf("exit = %d, stderr = %q; want %d naming the first up's pid and %s", got.exit, got.stderr,
@@ -149,7 +149,7 @@ func TestUpPortClashFailsBeforeAnyProcessStarts(t *testing.T) {
 
 	app := stackApp(t, reverbLockJSON)
 
-	got := runWith(t, testHost(false, app.environ, new(fakeServer).serve), "-C", app.root, upName)
+	got := runWith(t, testHost(t, false, app.environ, new(fakeServer).serve), "-C", app.root, upName)
 	if got.exit != exitFailure || !strings.Contains(got.stderr, errPortClash.Error()) {
 		t.Fatalf("exit = %d, stderr = %q; want %d and a port clash", got.exit, got.stderr, exitFailure)
 	}
@@ -164,7 +164,7 @@ func TestUpUnknownPartIsNotFoundWithTheList(t *testing.T) {
 
 	app := stackApp(t, plainLockJSON)
 
-	got := runWith(t, testHost(false, app.environ, new(fakeServer).serve), "-C", app.root, upName,
+	got := runWith(t, testHost(t, false, app.environ, new(fakeServer).serve), "-C", app.root, upName,
 		"--"+exceptFlag, "nope")
 	if got.exit != exitNotFound || !strings.Contains(got.stderr, stack.ErrUnknownPart.Error()) ||
 		!strings.Contains(got.stderr, strings.Join([]string{serveName, partA, partB}, ", ")) {
@@ -218,7 +218,7 @@ func TestGroupSetKillsEveryLiveGroupAndRefusesNewOnes(t *testing.T) {
 	t.Parallel()
 
 	groups := newGroupSet()
-	spec := childSpec(&Env{process: testHost(false, nil, nil), dir: "", envName: "", json: false, plain: false,
+	spec := childSpec(&Env{process: testHost(t, false, nil, nil), dir: "", envName: "", json: false, plain: false,
 		quiet: false}, t.TempDir(), []string{"sleep", "300"}, nil)
 
 	group, err := groups.start(spec)

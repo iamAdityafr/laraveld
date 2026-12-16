@@ -61,29 +61,34 @@ func TestStateHomeIgnoresARelativeXDGStateHome(t *testing.T) {
 	}
 }
 
-func TestASecondLockIsRefusedWithTheHoldersPID(t *testing.T) {
+func TestAPartLockedByAnotherCommandIsRefusedWithTheHoldersPID(t *testing.T) {
 	t.Parallel()
 
 	dir := filepath.Join(t.TempDir(), "app")
 
-	first, err := Acquire(dir, 4100)
+	first, err := Acquire(dir, []string{"serve", "queue:default"}, 4100)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	_, err = Acquire(dir, 4200)
+	_, err = Acquire(dir, []string{"ws", "serve"}, 4200)
 
 	var locked *LockedError
 	if !errors.As(err, &locked) || !errors.Is(err, ErrLocked) || locked.PID != 4100 {
 		t.Fatalf("second acquire: %v, want ErrLocked held by 4100", err)
 	}
 
-	err = first.Release()
+	other, err := Acquire(dir, []string{"ws"}, 4200)
+	if err != nil {
+		t.Fatalf("acquire a part nobody holds: %v; the failed acquire must not keep ws", err)
+	}
+
+	err = errors.Join(first.Release(), other.Release())
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	again, err := Acquire(dir, 4300)
+	again, err := Acquire(dir, []string{"serve"}, 4300)
 	if err != nil {
 		t.Fatalf("acquire after release: %v", err)
 	}

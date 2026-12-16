@@ -14,6 +14,9 @@ const (
 	maxLineBytes    = 64 << 10
 )
 
+// Prefixed is line as the output of the part called name, unpadded.
+func Prefixed(name, line string) string { return name + prefixSeparator + line }
+
 //nolint:gochecknoglobals // the fixed palette parts are coloured from, in order
 var palette = []string{"36", "33", "32", "35", "34", "96", "93", "92", "95", "94"}
 

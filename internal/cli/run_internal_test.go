@@ -86,7 +86,7 @@ func startLive(t *testing.T, environ map[string]string, main func(context.Contex
 	}
 
 	stderr := new(lockedBuffer)
-	process := testHost(false, environ, new(fakeServer).serve)
+	process := testHost(t, false, environ, new(fakeServer).serve)
 	process.stdout = writer
 	process.stderr = stderr
 

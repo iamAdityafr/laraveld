@@ -123,13 +123,36 @@ func TestWatchReload(t *testing.T) {
 	changes <- batch("composer.lock")
 	close(changes)
 
-	err = WatchReload(t.Context(), changes, profile.OnChange, fake.reloader(profile.Reload(Options{})))
+	err = WatchReload(t.Context(), changes, nil, profile.OnChange, fake.reloader(profile.Reload(Options{})))
 	if !errors.Is(err, errChangesClosed) {
 		t.Fatalf("err = %v, want the closed change stream", err)
 	}
 
 	if len(fake.runs) != 2 || len(fake.reports) != 2 {
 		t.Fatalf("ran %q with reports %v, want two reloads that kept watching after failing", fake.runs, fake.reports)
+	}
+}
+
+func TestWatchReloadReloadsOnARestartRequest(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	fake := &fakeReload{runs: nil, reports: nil, err: nil}
+	restarts := make(chan chan<- struct{})
+	finished := make(chan error, 1)
+
+	go func() {
+		finished <- WatchReload(ctx, nil, restarts, codeOr(Reload, Reload), fake.reloader([]string{"true"}))
+	}()
+
+	done := make(chan struct{})
+	restarts <- done
+	<-done
+	cancel()
+
+	err := <-finished
+	if err != nil || len(fake.runs) != 1 {
+		t.Fatalf("err = %v, runs %q; want one reload", err, fake.runs)
 	}
 }
 
@@ -140,7 +163,7 @@ func TestWatchReloadStopsOnWatchError(t *testing.T) {
 	changes := make(chan watch.Batch, 1)
 	changes <- watch.Batch{Paths: nil, At: time.Time{}, Err: errReloadFailed}
 
-	err := WatchReload(t.Context(), changes, codeOr(Reload, Reload), fake.reloader([]string{"true"}))
+	err := WatchReload(t.Context(), changes, nil, codeOr(Reload, Reload), fake.reloader([]string{"true"}))
 	if !errors.Is(err, errReloadFailed) {
 		t.Fatalf("err = %v, want the watch error", err)
 	}

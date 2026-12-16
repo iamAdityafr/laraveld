@@ -10,9 +10,24 @@ import (
 	"github.com/stubbedev/laraveld/internal/watch"
 )
 
-// Runner runs a part until ctx ends. changes are the app's file changes, nil
-// for a part that does not watch them.
-type Runner func(ctx context.Context, changes <-chan watch.Batch) error
+// Restart asks the part named Name to restart. Done is closed once the part
+// has started again, or has stopped trying.
+type Restart struct {
+	Name string
+	Done chan<- struct{}
+}
+
+// Feed is what a running unit reacts to besides its context.
+type Feed struct {
+	// Changes are the app's file changes, nil for a unit that does not
+	// watch them.
+	Changes <-chan watch.Batch
+	// Restarts are requests to restart parts of the unit.
+	Restarts <-chan Restart
+}
+
+// Runner runs a unit until ctx ends.
+type Runner func(ctx context.Context, feed Feed) error
 
 // Unit is planned parts that run as one, as Bundle sets them, and what runs
 // them.
@@ -78,12 +93,15 @@ func (e Event) String() string {
 
 // Run runs every unit at once until ctx ends, and returns once all have
 // stopped. A unit whose Runner returns while ctx lasts is reported as Down
-// and run again on the next batch of changes it watches; the others keep
-// running. A unit watches when any of its parts does. changes are the app's file changes, fanned out to the units that
-// watch; it must be closed once ctx ends, and nil runs no unit watching.
-// Run returns the errors of the units' last runs.
-func Run(ctx context.Context, units []Unit, changes <-chan watch.Batch, report func(Event)) error {
-	feeds := feedsOf(units, changes)
+// and run again on the next batch of changes it watches, or on a request to
+// restart one of its parts; the others keep running. A unit watches when any
+// of its parts does. changes are the app's file changes, fanned out to the
+// units that watch; it must be closed once ctx ends, and nil runs no unit
+// watching. restarts are routed to the unit of the part they name; a request
+// for a part of no unit is closed at once. Run returns the errors of the
+// units' last runs.
+func Run(ctx context.Context, units []Unit, changes <-chan watch.Batch, restarts <-chan Restart, report func(Event)) error {
+	feeds, routes := feedsOf(units, changes)
 	errs := make([]error, len(units))
 
 	var wg sync.WaitGroup
@@ -92,15 +110,23 @@ func Run(ctx context.Context, units []Unit, changes <-chan watch.Batch, report f
 		wg.Go(func() { errs[i] = keep(ctx, unit, feeds[i], report) })
 	}
 
+	wg.Go(func() { route(ctx, units, restarts, routes) })
 	wg.Wait()
 
 	return errors.Join(errs...)
 }
 
-func feedsOf(units []Unit, changes <-chan watch.Batch) []<-chan watch.Batch {
-	feeds := make([]<-chan watch.Batch, len(units))
+func feedsOf(units []Unit, changes <-chan watch.Batch) ([]Feed, []chan<- Restart) {
+	feeds := make([]Feed, len(units))
+	routes := make([]chan<- Restart, len(units))
+
+	for i := range units {
+		restarts := make(chan Restart)
+		feeds[i].Restarts, routes[i] = restarts, restarts
+	}
+
 	if changes == nil {
-		return feeds
+		return feeds, routes
 	}
 
 	watching := 0
@@ -115,16 +141,45 @@ func feedsOf(units []Unit, changes <-chan watch.Batch) []<-chan watch.Batch {
 
 	for i, unit := range units {
 		if unit.watches() {
-			feeds[i], fanned = fanned[0], fanned[1:]
+			feeds[i].Changes, fanned = fanned[0], fanned[1:]
 		}
 	}
 
-	return feeds
+	return feeds, routes
 }
 
-func keep(ctx context.Context, unit Unit, changes <-chan watch.Batch, report func(Event)) error {
+func route(ctx context.Context, units []Unit, restarts <-chan Restart, routes []chan<- Restart) {
 	for {
-		err := unit.Run(ctx, changes)
+		var restart Restart
+
+		select {
+		case <-ctx.Done():
+			return
+		case restart = <-restarts:
+		}
+
+		i := slices.IndexFunc(units, func(unit Unit) bool {
+			return slices.ContainsFunc(unit.Parts, func(part Part) bool { return part.Name == restart.Name })
+		})
+		if i < 0 {
+			close(restart.Done)
+
+			continue
+		}
+
+		select {
+		case <-ctx.Done():
+			close(restart.Done)
+
+			return
+		case routes[i] <- restart:
+		}
+	}
+}
+
+func keep(ctx context.Context, unit Unit, feed Feed, report func(Event)) error {
+	for {
+		err := unit.Run(ctx, feed)
 		if ctx.Err() != nil {
 			return err
 		}
@@ -134,25 +189,31 @@ func keep(ctx context.Context, unit Unit, changes <-chan watch.Batch, report fun
 			report(Event{At: at, Kind: Down, Name: part.Name, Error: errorText(err)})
 		}
 
-		if !nextChange(ctx, changes) {
+		if !nextRun(ctx, feed) {
 			return nil
 		}
 	}
 }
 
-func nextChange(ctx context.Context, changes <-chan watch.Batch) bool {
-	select {
-	case <-ctx.Done():
-		return false
-	case batch, ok := <-changes:
-		if ok && batch.Err == nil {
+func nextRun(ctx context.Context, feed Feed) bool {
+	changes := feed.Changes
+
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case restart := <-feed.Restarts:
+			close(restart.Done)
+
 			return true
+		case batch, ok := <-changes:
+			if ok && batch.Err == nil {
+				return true
+			}
+
+			changes = nil
 		}
 	}
-
-	<-ctx.Done()
-
-	return false
 }
 
 func errorText(err error) string {

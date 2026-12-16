@@ -18,7 +18,7 @@
  },
  {
   "name": "doctor",
-  "description": "Health-check the local Laravel app and report what's likely broken: missing .env or empty APP_KEY, stale config/route/event caches (which silently ignore source and .env edits), database connectivity, .env keys present in .env.example but missing from .env, pending migrations (schema lagging behind migration files), and known-vulnerable composer packages (composer audit). Pure local checks; each degrades to a clear skip when php/composer/db are unavailable.",
+  "description": "Health-check the local Laravel app and report what's likely broken: missing .env or empty APP_KEY, stale config/route/event caches (which silently ignore source and .env edits), database connectivity, .env keys present in .env.example but missing from .env, pending migrations (schema lagging behind migration files), known-vulnerable composer packages (composer audit), and jobs pending while no `laraveld` worker group runs. Pure local checks; each degrades to a clear skip when php/composer/db are unavailable.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -252,7 +252,7 @@
  },
  {
   "name": "logs",
-  "description": "Read the app's logs. source=app (default) tails the newest storage/logs/laravel*.log (single or daily driver) with optional level filter; source=error returns the most recent error-level entry; source=browser tails storage/logs/browser.log (frontend).",
+  "description": "Read the app's logs. source=app (default) tails the newest storage/logs/laravel*.log (single or daily driver) with optional level filter; source=error returns the most recent error-level entry; source=browser tails storage/logs/browser.log (frontend); source=dev tails the output of the parts `laraveld up`, `serve`, `queue`, `ws` or `run` runs (all parts, each line prefixed `name | `, or one with name).",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -261,9 +261,14 @@
      "enum": [
       "app",
       "error",
-      "browser"
+      "browser",
+      "dev"
      ],
-     "description": "app=recent entries (default), error=last error-level entry, browser=frontend log."
+     "description": "app=recent entries (default), error=last error-level entry, browser=frontend log, dev=output of the running laraveld parts."
+    },
+    "name": {
+     "type": "string",
+     "description": "dev only: the part whose output to show, e.g. serve or queue:default. Default: every part."
     },
     "level": {
      "type": "string",
@@ -272,6 +277,45 @@
     "limit": {
      "type": "number",
      "description": "Max entries/lines (default 50, max 200)."
+    },
+    "format": {
+     "type": "string",
+     "enum": [
+      "toon",
+      "json"
+     ]
+    }
+   }
+  }
+ },
+ {
+  "name": "dev_status",
+  "description": "Show what `laraveld up`, `serve`, `queue`, `ws` or `run` runs for the app, from the runtime directory those commands keep: each running command, and each part with its state (starting, running, backoff, gave_up, stopped), pid, host/port/url, profile, restarts with the last reason, exit code, next start, error, and for queue groups the workers, draining workers and pending/reserved/delayed jobs. With nothing running: {\"running\": false} and the command that starts the stack.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "format": {
+     "type": "string",
+     "enum": [
+      "toon",
+      "json"
+     ]
+    }
+   }
+  }
+ },
+ {
+  "name": "dev_restart",
+  "description": "Restart parts of the app's running laraveld stack and wait until they run again: a process is stopped and started, a queue group drains its workers, a server that `serve` does not run itself is reloaded. Returns the parts' new states. Names come from dev_status; none restarts every part.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "names": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "The parts to restart, e.g. [\"serve\", \"queue:default\"]. Default: every part."
     },
     "format": {
      "type": "string",

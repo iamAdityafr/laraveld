@@ -39,6 +39,8 @@ const (
 	ReasonExit Reason = "exit"
 	// ReasonRetry is the end of a backoff after a crash.
 	ReasonRetry Reason = "retry"
+	// ReasonRequest is a request to restart, as `laraveld restart` sends.
+	ReasonRequest Reason = "request"
 )
 
 // Millis is a duration that encodes to JSON as whole milliseconds.

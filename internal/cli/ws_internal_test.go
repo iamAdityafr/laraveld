@@ -107,7 +107,7 @@ func TestWSWithoutAServerIsNotFound(t *testing.T) {
 	t.Parallel()
 
 	app := newFakePHPApp(t, plainLockJSON)
-	process := testHost(false, app.environ, new(fakeServer).serve)
+	process := testHost(t, false, app.environ, new(fakeServer).serve)
 	got := runWith(t, process, "-C", app.root, wsName)
 
 	if got.exit != exitNotFound || !strings.Contains(got.stderr, ws.ErrNotFound.Error()) {
@@ -121,7 +121,7 @@ func TestWSPortInUseFailsBeforeStarting(t *testing.T) {
 	app := newFakePHPApp(t, reverbLockJSON)
 	_, port := listen(t)
 
-	process := testHost(false, app.environ, new(fakeServer).serve)
+	process := testHost(t, false, app.environ, new(fakeServer).serve)
 	got := runWith(t, process, "-C", app.root, wsName, "--"+portFlag, strconv.Itoa(port))
 
 	if got.exit != exitFailure || !strings.Contains(got.stderr, errPortInUse.Error()) {
@@ -140,7 +140,7 @@ func TestWSUsageErrors(t *testing.T) {
 		{wsName, "--" + portFlag, "70000"},
 		{wsName, "--" + debugFlag},
 	} {
-		process := testHost(false, app.environ, new(fakeServer).serve)
+		process := testHost(t, false, app.environ, new(fakeServer).serve)
 
 		got := runWith(t, process, append([]string{"-C", app.root}, args...)...)
 		if got.exit != exitUsage {

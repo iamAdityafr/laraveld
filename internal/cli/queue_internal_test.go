@@ -16,7 +16,6 @@ import (
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/queue"
 	"github.com/stubbedev/laraveld/internal/resp/resptest"
-	"github.com/stubbedev/laraveld/internal/runtime"
 	"github.com/stubbedev/laraveld/internal/stack"
 	"github.com/stubbedev/laraveld/internal/testfs"
 )
@@ -391,8 +390,7 @@ func TestUpRunsEveryQueueGroupOnOneConnection(t *testing.T) {
 	srv := resptest.Start(t)
 	srv.RefuseConfigSet()
 
-	environ := map[string]string{"PATH": os.Getenv("PATH"), runtime.StateHomeEnv: t.TempDir()}
-	live := startRunWith(t, environ, "-C", queueApp(t, srv.Port()), "--json", upName, "--"+onlyFlag, queueName)
+	live := startRun(t, "-C", queueApp(t, srv.Port()), "--json", upName, "--"+onlyFlag, queueName)
 
 	groups := map[string]bool{}
 	for len(groups) < 2 {
@@ -478,5 +476,7 @@ func runQueueOn(ctx context.Context, env *Env, clock queueClock) error {
 
 	plan.clock = clock
 
-	return plan.part().run(ctx, env.Output(), nil)
+	out := env.Output()
+
+	return plan.part().run(ctx, func(string) Output { return out }, stack.Feed{Changes: nil, Restarts: nil})
 }

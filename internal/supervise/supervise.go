@@ -26,6 +26,9 @@ const (
 	maxReportedPaths = 5
 )
 
+//nolint:gochecknoglobals // a constant cause; Go has no struct constants
+var requestCause = startCause{kind: Restarted, reason: ReasonRequest, paths: nil}
+
 // ErrGaveUp is returned by Run when a process without watching crashed too
 // often in a row.
 var ErrGaveUp = errors.New("supervise: gave up")
@@ -60,6 +63,10 @@ type Process struct {
 	// restarts it. It is not asked while no process runs: then any batch
 	// starts it.
 	OnChange func(ctx context.Context, b watch.Batch, g *procgroup.Group) Action
+	// Restarts delivers requests to restart the process, crashed or not: each
+	// is a channel closed once the process has started again, or once Run
+	// returns. nil disables them.
+	Restarts <-chan chan<- struct{}
 	// Grace is how long a stop waits after SIGTERM before SIGKILL.
 	Grace time.Duration
 	// Events receives every lifecycle event; nil drops them.
@@ -111,6 +118,9 @@ type supervisor struct {
 	startedAt time.Time
 	crashes   int
 	err       error
+	// requested are the restart requests to answer once the process has
+	// started again.
+	requested []chan<- struct{}
 }
 
 func run(ctx context.Context, proc Process, clk clock) error {
@@ -134,6 +144,7 @@ func run(ctx context.Context, proc Process, clk clock) error {
 		startedAt: time.Time{},
 		crashes:   0,
 		err:       nil,
+		requested: nil,
 	}
 
 	for next := s.starting(startCause{kind: Started, reason: "", paths: nil}); next != nil; {
@@ -164,6 +175,7 @@ func (s *supervisor) starting(cause startCause) state {
 		started.Reason = cause.reason
 		started.Paths = cause.paths
 		s.emit(started)
+		s.answerRequests()
 
 		return s.running
 	}
@@ -177,6 +189,10 @@ func (s *supervisor) running(ctx context.Context) state {
 		return s.exited
 	case b, ok := <-s.p.Changes:
 		return s.received(ctx, b, ok, s.decide)
+	case done := <-s.p.Restarts:
+		s.requested = append(s.requested, done)
+
+		return s.stopping(s.starting(requestCause))
 	}
 }
 
@@ -275,6 +291,8 @@ func (s *supervisor) backoff(delay time.Duration) state {
 			return s.starting(startCause{kind: Restarted, reason: ReasonRetry, paths: nil})
 		case b, ok := <-s.p.Changes:
 			return s.received(ctx, b, ok, s.restartIdle)
+		case done := <-s.p.Restarts:
+			return s.restartRequested(done)
 		}
 	}
 }
@@ -285,7 +303,24 @@ func (s *supervisor) waiting(ctx context.Context) state {
 		return nil
 	case b, ok := <-s.p.Changes:
 		return s.received(ctx, b, ok, s.restartIdle)
+	case done := <-s.p.Restarts:
+		return s.restartRequested(done)
 	}
+}
+
+func (s *supervisor) restartRequested(done chan<- struct{}) state {
+	s.crashes = 0
+	s.requested = append(s.requested, done)
+
+	return s.starting(requestCause)
+}
+
+func (s *supervisor) answerRequests() {
+	for _, done := range s.requested {
+		close(done)
+	}
+
+	s.requested = nil
 }
 
 func (s *supervisor) restartIdle(_ context.Context, b watch.Batch) state {
@@ -335,6 +370,7 @@ func (s *supervisor) shutdown(ctx context.Context) error {
 	}
 
 	s.emit(stopped)
+	s.answerRequests()
 
 	return err
 }

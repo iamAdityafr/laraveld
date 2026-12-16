@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -18,6 +19,8 @@ import (
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/procgroup"
+	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/stack"
 	"github.com/stubbedev/laraveld/internal/supervise"
 	"github.com/stubbedev/laraveld/internal/watch"
 )
@@ -28,6 +31,7 @@ const (
 	watchFlag    = "watch"
 	noWatchFlag  = "no-watch"
 	nameFlag     = "name"
+	runName      = "run"
 	graceFlag    = "grace"
 	noWatchUsage = "do not watch files; restart only after a crash"
 )
@@ -45,14 +49,11 @@ type runFlags struct {
 	grace   time.Duration
 }
 
-type plannedPart struct {
-	listens []endpoint
-	run     func(ctx context.Context, out Output, changes <-chan watch.Batch) error
-}
+type partOutputs func(name string) Output
 
-type endpoint struct {
-	host string
-	port int
+type plannedPart struct {
+	parts []runtime.Part
+	run   func(ctx context.Context, outputs partOutputs, feed stack.Feed) error
 }
 
 type watchSet struct {
@@ -72,7 +73,7 @@ func newRunCmd(env *Env) *cobra.Command {
 	var flags runFlags
 
 	cmd := new(cobra.Command)
-	cmd.Use = "run [flags] -- <command> [args...]"
+	cmd.Use = runName + " [flags] -- <command> [args...]"
 	cmd.Short = "Keep a command running, restarting it on code changes"
 	cmd.Long = "Run a command in the Laravel app's root as its own process group and keep it running: restart it " +
 		"when the app's files change, and after a crash with a growing delay.\n" +
@@ -123,7 +124,7 @@ func (f *runFlags) run(cmd *cobra.Command, env *Env, argv []string) error {
 	}
 	watching := watchSet{include: f.include(env.EnvName()), exclude: watch.LaravelDefaults.Exclude}
 
-	return runPart(cmd.Context(), env, root, watching, command.part())
+	return runPart(cmd.Context(), env, partRun{root: root, command: runName, watching: watching, part: command.part()})
 }
 
 func (f *runFlags) include(envName string) []string {
@@ -168,23 +169,49 @@ func processCommand(env *Env, root, name string, process devconfig.Process) supe
 	}
 }
 
-func runPart(ctx context.Context, env *Env, root string, watching watchSet, part plannedPart) error {
-	for _, address := range part.listens {
-		err := checkPortFree(address.host, address.port)
+type partRun struct {
+	root     string
+	command  string
+	watching watchSet
+	part     plannedPart
+}
+
+func runPart(ctx context.Context, env *Env, run partRun) error {
+	return withDevSession(ctx, env, devOwner{root: run.root, command: run.command, parts: run.part.parts},
+		func(ctx context.Context, dev *devSession) error {
+			err := checkListening(run.part.parts)
+			if err != nil {
+				return err
+			}
+
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			changes, err := run.watching.start(ctx, run.root)
+			if err != nil {
+				return err
+			}
+
+			base := env.Output()
+			outputs := dev.partOutputs(func(string) Output { return base })
+
+			return run.part.run(ctx, outputs, stack.Feed{Changes: changes, Restarts: dev.restarts})
+		})
+}
+
+func checkListening(parts []runtime.Part) error {
+	for _, part := range parts {
+		if part.Port == 0 {
+			continue
+		}
+
+		err := checkPortFree(part.Host, part.Port)
 		if err != nil {
-			return err
+			return fmt.Errorf("%s: %w", part.Name, err)
 		}
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	changes, err := watching.start(ctx, root)
-	if err != nil {
-		return err
-	}
-
-	return part.run(ctx, env.Output(), changes)
+	return nil
 }
 
 func (w watchSet) start(ctx context.Context, root string) (<-chan watch.Batch, error) {
@@ -206,12 +233,29 @@ func (w watchSet) start(ctx context.Context, root string) (<-chan watch.Batch, e
 }
 
 func (c supervisedCommand) part() plannedPart {
-	return plannedPart{listens: nil, run: c.run}
+	return c.partAs(runtime.Part{Name: c.name, State: runtime.PhaseStarting})
 }
 
-func (c supervisedCommand) run(ctx context.Context, out Output, changes <-chan watch.Batch) error {
+func (c supervisedCommand) partAs(part runtime.Part) plannedPart {
+	return plannedPart{
+		parts: []runtime.Part{part},
+		run: func(ctx context.Context, outputs partOutputs, feed stack.Feed) error {
+			return c.run(ctx, outputs(c.name), feed)
+		},
+	}
+}
+
+func (c supervisedCommand) run(ctx context.Context, out Output, feed stack.Feed) error {
 	spec := c.spec
 	spec.Stdout = out.ChildStdout()
+
+	ctx, cancel := context.WithCancel(ctx)
+	restarts, answering := answered(ctx, feed.Restarts)
+
+	defer func() {
+		cancel()
+		answering.Wait()
+	}()
 
 	var eventErr error
 
@@ -224,13 +268,44 @@ func (c supervisedCommand) run(ctx context.Context, out Output, changes <-chan w
 			return c.groups.start(started)
 		},
 		Stderr:   out.ChildStderr(),
-		Changes:  changes,
+		Changes:  feed.Changes,
 		OnChange: c.onChange,
+		Restarts: restarts,
 		Grace:    c.grace,
 		Events:   func(event supervise.Event) { eventErr = cmp.Or(eventErr, out.Event(event)) },
 	})
 
 	return errors.Join(runErr, eventErr)
+}
+
+// answered passes on each request of restarts as the channel to close once
+// it is answered, until ctx ends; then a request taken but not passed on is
+// answered at once. The WaitGroup is done once it has stopped.
+func answered(ctx context.Context, restarts <-chan stack.Restart) (<-chan chan<- struct{}, *sync.WaitGroup) {
+	out := make(chan chan<- struct{})
+	answering := new(sync.WaitGroup)
+
+	answering.Go(func() {
+		for {
+			var restart stack.Restart
+
+			select {
+			case <-ctx.Done():
+				return
+			case restart = <-restarts:
+			}
+
+			select {
+			case <-ctx.Done():
+				close(restart.Done)
+
+				return
+			case out <- restart.Done:
+			}
+		}
+	})
+
+	return out, answering
 }
 
 func childSpec(env *Env, dir string, argv, extraEnv []string) procgroup.Spec {
@@ -243,11 +318,11 @@ func childSpec(env *Env, dir string, argv, extraEnv []string) procgroup.Spec {
 	}
 }
 
-func stoppedEvent(name string) supervise.Event {
+func partEvent(kind supervise.Kind, name string) supervise.Event {
 	return supervise.Event{
 		Exit:    nil,
 		At:      time.Now().UTC(),
-		Kind:    supervise.Stopped,
+		Kind:    kind,
 		Name:    name,
 		PID:     0,
 		Reason:  "",

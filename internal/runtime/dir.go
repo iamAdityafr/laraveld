@@ -1,7 +1,9 @@
 //go:build unix
 
-// Package runtime is the state directory of a running laraveld for one app:
-// where it lives, and the lock that keeps a second command off the same app.
+// Package runtime is the state directory of the laraveld commands running
+// for one app: where it lives, the per-part locks that keep two commands off
+// one part, the state file and control socket of each command, and the logs
+// of each part.
 package runtime
 
 import (
@@ -9,6 +11,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,7 +27,7 @@ const (
 	appDir       = "laraveld"
 	keyHexDigits = 16
 	keySeparator = "-"
-	lockFile     = "lock"
+	lockPrefix   = "lock."
 	dirMode      = 0o700
 	fileMode     = 0o600
 	maxPIDBytes  = 24
@@ -88,63 +92,164 @@ func Dir(stateHome, root string) (string, error) {
 	return filepath.Join(stateHome, appDir, key), nil
 }
 
-// Lock is the held lock of a runtime directory.
-type Lock struct {
-	file *os.File
+// Locks are the held locks of the parts one command runs.
+type Locks struct {
+	files []*os.File
 }
 
-// Acquire creates dir and takes its lock without waiting, recording pid in
-// the lock file. When another process holds the lock it returns a
-// *LockedError.
-func Acquire(dir string, pid int) (*Lock, error) {
+// Acquire creates dir and takes the lock of every part in names without
+// waiting, all or none, recording pid in each lock file. When another process
+// holds one it returns a *LockedError.
+func Acquire(dir string, names []string, pid int) (*Locks, error) {
 	err := os.MkdirAll(dir, dirMode)
 	if err != nil {
 		return nil, fmt.Errorf("create the runtime directory: %w", err)
 	}
 
-	path := filepath.Join(dir, lockFile)
+	locks := &Locks{files: make([]*os.File, 0, len(names))}
 
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, fileMode) //nolint:gosec // G304: our own runtime file
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", path, err)
+	for _, name := range names {
+		file, err := lockPart(lockPath(dir, name), pid)
+		if err != nil {
+			return nil, errors.Join(err, locks.Release())
+		}
+
+		locks.files = append(locks.files, file)
 	}
 
-	err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	return locks, nil
+}
+
+// Release removes the lock files and releases the locks.
+func (l *Locks) Release() error {
+	errs := make([]error, 0, len(l.files))
+
+	for _, file := range l.files {
+		errs = append(errs, removeFile(file.Name()), file.Close())
+	}
+
+	return errors.Join(errs...)
+}
+
+func lockPath(dir, name string) string {
+	return filepath.Join(dir, lockPrefix+fileName(name))
+}
+
+func fileName(name string) string {
+	return url.PathEscape(name)
+}
+
+func lockPart(path string, pid int) (*os.File, error) {
+	for {
+		file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, fileMode) //nolint:gosec // G304: our own runtime file
+		if err != nil {
+			return nil, fmt.Errorf("open %s: %w", path, err)
+		}
+
+		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errors.Join(&LockedError{Path: path, PID: holder(file)}, file.Close())
+		}
+
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("lock %s: %w", path, err), file.Close())
+		}
+
+		current, err := stillAt(file, path)
+		if err != nil {
+			return nil, errors.Join(err, file.Close())
+		}
+
+		if !current {
+			err = file.Close()
+			if err != nil {
+				return nil, fmt.Errorf("close %s: %w", path, err)
+			}
+
+			continue
+		}
+
+		err = record(file, strconv.Itoa(pid)+"\n")
+		if err != nil {
+			return nil, errors.Join(err, file.Close())
+		}
+
+		return file, nil
+	}
+}
+
+func stillAt(file *os.File, path string) (bool, error) {
+	opened, err := file.Stat()
+	if err != nil {
+		return false, fmt.Errorf("stat %s: %w", path, err)
+	}
+
+	named, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("stat %s: %w", path, err)
+	}
+
+	return os.SameFile(opened, named), nil
+}
+
+func lockFree(path string) (bool, error) {
+	file, err := os.Open(path) //nolint:gosec // G304: our own runtime file
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("open %s: %w", path, err)
+	}
+
+	defer func() { _ = file.Close() }()
+
+	err = syscall.Flock(int(file.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
-		return nil, errors.Join(&LockedError{Path: path, PID: holder(file)}, file.Close())
+		return false, nil
 	}
 
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("lock %s: %w", path, err), file.Close())
+		return false, fmt.Errorf("lock %s: %w", path, err)
 	}
 
-	lock := &Lock{file: file}
-
-	err = lock.record(strconv.Itoa(pid) + "\n")
-	if err != nil {
-		return nil, errors.Join(err, file.Close())
-	}
-
-	return lock, nil
+	return true, nil
 }
 
-// Release clears the recorded pid and releases the lock.
-func (l *Lock) Release() error {
-	return errors.Join(l.record(""), l.file.Close())
-}
-
-func (l *Lock) record(content string) error {
-	err := l.file.Truncate(0)
+func record(file *os.File, content string) error {
+	err := file.Truncate(0)
 	if err != nil {
-		return fmt.Errorf("clear %s: %w", l.file.Name(), err)
+		return fmt.Errorf("clear %s: %w", file.Name(), err)
 	}
 
-	_, err = l.file.WriteAt([]byte(content), 0)
+	_, err = file.WriteAt([]byte(content), 0)
 	if err != nil {
-		return fmt.Errorf("write %s: %w", l.file.Name(), err)
+		return fmt.Errorf("write %s: %w", file.Name(), err)
 	}
 
 	return nil
+}
+
+func removeFile(path string) error {
+	err := os.Remove(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove %s: %w", path, err)
+	}
+
+	return nil
+}
+
+func removeEmptyDir(path string) error {
+	err := os.Remove(path)
+	if err == nil || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+		return nil
+	}
+
+	return fmt.Errorf("remove %s: %w", path, err)
 }
 
 func holder(file *os.File) int {

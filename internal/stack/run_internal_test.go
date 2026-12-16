@@ -58,19 +58,19 @@ func TestRunRetriesAPartThatWentDownOnTheNextChangeOnly(t *testing.T) {
 	runs := make(chan string, 16)
 	failure := errors.New("crashed")
 
-	flaky := unit("flaky", true, func(ctx context.Context, _ <-chan watch.Batch) error {
+	flaky := unit("flaky", true, func(ctx context.Context, _ Feed) error {
 		runs <- "flaky"
 
 		return failure
 	})
-	steady := unit("steady", true, func(ctx context.Context, changes <-chan watch.Batch) error {
+	steady := unit("steady", true, func(ctx context.Context, feed Feed) error {
 		runs <- "steady"
 		<-ctx.Done()
 
 		return nil
 	})
-	silent := unit("silent", false, func(ctx context.Context, changes <-chan watch.Batch) error {
-		if changes != nil {
+	silent := unit("silent", false, func(ctx context.Context, feed Feed) error {
+		if feed.Changes != nil {
 			t.Error("a part that does not watch got changes")
 		}
 
@@ -82,7 +82,7 @@ func TestRunRetriesAPartThatWentDownOnTheNextChangeOnly(t *testing.T) {
 	events := newRecorder()
 	done := make(chan error, 1)
 
-	go func() { done <- Run(ctx, []Unit{flaky, steady, silent}, changes, events.report) }()
+	go func() { done <- Run(ctx, []Unit{flaky, steady, silent}, changes, nil, events.report) }()
 
 	if down := events.next(t); down.Kind != Down || down.Name != "flaky" || down.Error != failure.Error() {
 		t.Fatalf("event %+v, want flaky down", down)
@@ -150,13 +150,13 @@ func TestRunReportsEveryPartOfAUnitThatWentDown(t *testing.T) {
 	defer cancel()
 
 	failure := errors.New("crashed")
-	both := unit("first", false, func(context.Context, <-chan watch.Batch) error { return failure })
+	both := unit("first", false, func(context.Context, Feed) error { return failure })
 	both.Parts = append(both.Parts, unit("second", false, nil).Parts...)
 
 	events := newRecorder()
 	done := make(chan error, 1)
 
-	go func() { done <- Run(ctx, []Unit{both}, nil, events.report) }()
+	go func() { done <- Run(ctx, []Unit{both}, nil, nil, events.report) }()
 
 	for _, name := range []string{"first", "second"} {
 		if down := events.next(t); down.Kind != Down || down.Name != name || down.Error != failure.Error() {
@@ -168,5 +168,81 @@ func TestRunReportsEveryPartOfAUnitThatWentDown(t *testing.T) {
 
 	if err := <-done; err != nil {
 		t.Fatalf("Run = %v, want nil once the stack stops", err)
+	}
+}
+
+func TestRunRoutesRestartsToTheRunningUnitAndRerunsADownOne(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	asked := make(chan string, 1)
+	runs := make(chan string, 4)
+
+	steady := unit("steady", false, func(ctx context.Context, feed Feed) error {
+		runs <- "steady"
+
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case restart := <-feed.Restarts:
+				asked <- restart.Name
+
+				close(restart.Done)
+			}
+		}
+	})
+	flaky := unit("flaky", false, func(context.Context, Feed) error {
+		runs <- "flaky"
+
+		return errors.New("crashed")
+	})
+
+	restarts := make(chan Restart)
+	events := newRecorder()
+	done := make(chan error, 1)
+
+	go func() { done <- Run(ctx, []Unit{steady, flaky}, nil, restarts, events.report) }()
+
+	if down := events.next(t); down.Name != "flaky" {
+		t.Fatalf("event %+v, want flaky down", down)
+	}
+
+	for _, name := range []string{"steady", "flaky", "nope"} {
+		answered := make(chan struct{})
+		restarts <- Restart{Name: name, Done: answered}
+
+		select {
+		case <-answered:
+		case <-time.After(runTimeout):
+			t.Fatalf("restart of %s not answered", name)
+		}
+	}
+
+	if name := <-asked; name != "steady" {
+		t.Fatalf("running unit asked to restart %s, want steady", name)
+	}
+
+	if down := events.next(t); down.Name != "flaky" {
+		t.Fatalf("event %+v, want flaky down again after its restart", down)
+	}
+
+	cancel()
+
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	close(runs)
+
+	counts := map[string]int{}
+	for name := range runs {
+		counts[name]++
+	}
+
+	if counts["flaky"] != 2 || counts["steady"] != 1 {
+		t.Fatalf("runs %v, want flaky twice and steady once", counts)
 	}
 }

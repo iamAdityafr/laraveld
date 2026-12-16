@@ -57,16 +57,25 @@ func OnChange(
 }
 
 // WatchReload runs the reloader for every batch on changes that react does
-// not answer with Nothing, for a server serve does not run itself. A failed
+// not answer with Nothing, and for every request on restarts, which it closes
+// once the reload ran; for a server serve does not run itself. A failed
 // reload is reported and watching goes on. It returns nil once ctx ends, and
 // an error when watching fails.
 func WatchReload(
-	ctx context.Context, changes <-chan watch.Batch, react func(watch.Kind) Reaction, reloader Reloader,
+	ctx context.Context,
+	changes <-chan watch.Batch,
+	restarts <-chan chan<- struct{},
+	react func(watch.Kind) Reaction,
+	reloader Reloader,
 ) error {
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case done := <-restarts:
+			_ = reloader.reload(ctx, nil)
+
+			close(done)
 		case batch, ok := <-changes:
 			switch {
 			case !ok && ctx.Err() != nil:

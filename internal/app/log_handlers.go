@@ -136,7 +136,8 @@ func newestMatch(globs []string) string {
 
 // logs reads application or frontend logs. source=app (default) tails the newest
 // laravel*.log; source=error returns the last error-level entry from it;
-// source=browser tails storage/logs/browser.log.
+// source=browser tails storage/logs/browser.log; source=dev tails the output of
+// the parts laraveld runs.
 func logs(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (toolResult, error) {
 	proj, err := resolveProject(ctx, req, liveEnv)
 	if err != nil {
@@ -149,12 +150,19 @@ func logs(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (t
 	}
 
 	switch source {
+	case sourceDev:
+		dir, err := runtimeDirOf(ctx, proj)
+		if err != nil {
+			return toolResult{}, err
+		}
+
+		return devLog(dir, args)
 	case sourceBrowser:
 		return browserLog(proj, args)
 	case sourceApp, sourceError:
 		return appLog(ctx, proj, source, args)
 	default:
-		return toolErrResult("Refused: unknown source " + source + " (use app, error, or browser)."), nil
+		return toolErrResult("Refused: unknown source " + source + " (use app, error, browser, or dev)."), nil
 	}
 }
 

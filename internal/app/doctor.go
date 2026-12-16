@@ -18,6 +18,7 @@ import (
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/laravel/dbconn"
+	"github.com/stubbedev/laraveld/internal/runtime"
 )
 
 // doctor.go runs cheap, local "why isn't this working" checks: missing
@@ -32,7 +33,7 @@ const (
 	doctorCheckMigrations  = "migrations"
 	doctorCheckAudit       = "composer_audit"
 	doctorCacheTimeLayout  = "2006-01-02 15:04"
-	doctorSlowChecksNumber = 3
+	doctorSlowChecksNumber = 4
 )
 
 type doctorCheck struct {
@@ -167,9 +168,24 @@ func doctorSlowChecks(ctx context.Context, proj *laravel.Project, args map[strin
 
 		slow[2] = auditCheck(ctx, proj)
 	})
+	group.Go(func() { slow[3] = doctorWorkersCheck(ctx, proj) })
 	group.Wait()
 
 	return slow[:]
+}
+
+func doctorWorkersCheck(ctx context.Context, proj *laravel.Project) doctorCheck {
+	dir, err := runtimeDirOf(ctx, proj)
+	if err != nil {
+		return doctorCheck{doctorCheckWorkers, statusError, err.Error()}
+	}
+
+	status, err := runtime.ReadStatus(dir, proj.Root())
+	if err != nil {
+		return doctorCheck{doctorCheckWorkers, statusError, err.Error()}
+	}
+
+	return queueWorkersCheck(ctx, status, probeBacklog(proj))
 }
 
 func databaseCheck(ctx context.Context, proj *laravel.Project) doctorCheck {

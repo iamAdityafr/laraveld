@@ -13,8 +13,10 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/stubbedev/laraveld/internal/devconfig"
+	"github.com/stubbedev/laraveld/internal/runtime"
 	"github.com/stubbedev/laraveld/internal/serve"
 	"github.com/stubbedev/laraveld/internal/stack"
+	"github.com/stubbedev/laraveld/internal/supervise"
 	"github.com/stubbedev/laraveld/internal/watch"
 )
 
@@ -27,6 +29,7 @@ const (
 	onChangeFlag = "on-change"
 	phpEnv       = "LARAVELD_PHP"
 	enumSep      = "|"
+	httpScheme   = "http://"
 )
 
 var (
@@ -133,7 +136,7 @@ func (f *serveFlags) run(cmd *cobra.Command, env *Env, extra []string) error {
 		watching = watchSet{include: nil, exclude: nil}
 	}
 
-	return runPart(cmd.Context(), env, app.root, watching, plan.part())
+	return runPart(cmd.Context(), env, partRun{root: app.root, command: serveName, watching: watching, part: plan.part()})
 }
 
 func (f *serveFlags) request(flags *pflag.FlagSet, file devconfig.Serve, extra []string) serveRequest {
@@ -269,20 +272,33 @@ func phpCommand(getenv func(string) string, configured devconfig.Command) (devco
 }
 
 func (p servePlan) part() plannedPart {
+	state := runtime.Part{Name: serveName, State: runtime.PhaseStarting, Profile: p.profile.Name}
 	if !p.profile.Managed() {
-		return plannedPart{listens: nil, run: p.reloadOnChange}
+		return plannedPart{
+			parts: []runtime.Part{state},
+			run: func(ctx context.Context, outputs partOutputs, feed stack.Feed) error {
+				return p.reloadOnChange(ctx, outputs(serveName), feed)
+			},
+		}
 	}
 
-	return plannedPart{listens: []endpoint{{host: p.options.Host, port: p.options.Port}}, run: p.serve}
+	state.Host, state.Port, state.URL = p.options.Host, p.options.Port, httpScheme+p.options.Address()
+
+	return plannedPart{
+		parts: []runtime.Part{state},
+		run: func(ctx context.Context, outputs partOutputs, feed stack.Feed) error {
+			return p.serve(ctx, outputs(serveName), feed)
+		},
+	}
 }
 
-func (p servePlan) serve(ctx context.Context, out Output, changes <-chan watch.Batch) error {
+func (p servePlan) serve(ctx context.Context, out Output, feed stack.Feed) error {
 	workers := ""
 	if p.profile.Workers {
 		workers = ", " + strconv.Itoa(p.options.Workers) + " workers"
 	}
 
-	out.Statusf("serving with %s on http://%s%s, %s (%s)", p.profile.Name, p.options.Address(), workers,
+	out.Statusf("serving with %s on %s%s%s, %s (%s)", p.profile.Name, httpScheme, p.options.Address(), workers,
 		changePhrase(p.profile.OnChange(watch.Code)), p.reason)
 
 	command := p.command
@@ -290,18 +306,27 @@ func (p servePlan) serve(ctx context.Context, out Output, changes <-chan watch.B
 		out.Statusf("%s: reload failed, restarting instead: %v", serveName, err)
 	}))
 
-	return command.run(ctx, out, changes)
+	return command.run(ctx, out, feed)
 }
 
-func (p servePlan) reloadOnChange(ctx context.Context, out Output, changes <-chan watch.Batch) error {
+func (p servePlan) reloadOnChange(ctx context.Context, out Output, feed stack.Feed) error {
 	out.Statusf("watching for changes, %s with %s (%s)", changePhrase(p.profile.OnChange(watch.Code)),
 		strings.Join(p.profile.Reload(p.options), " "), p.reason)
 
-	err := serve.WatchReload(ctx, changes, p.profile.OnChange, p.reloader(out, func(err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	restarts, answering := answered(ctx, feed.Restarts)
+
+	defer func() {
+		cancel()
+		answering.Wait()
+	}()
+
+	startErr := out.Event(partEvent(supervise.Started, serveName))
+	err := serve.WatchReload(ctx, feed.Changes, restarts, p.profile.OnChange, p.reloader(out, func(err error) {
 		out.Statusf("%s: reload failed: %v", serveName, err)
 	}))
 
-	return errors.Join(err, out.Event(stoppedEvent(serveName)))
+	return errors.Join(startErr, err, out.Event(partEvent(supervise.Stopped, serveName)))
 }
 
 func (p servePlan) reloader(out Output, failed func(error)) serve.Reloader {

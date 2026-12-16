@@ -37,6 +37,7 @@ const (
 	sourceApp       = "app"
 	sourceError     = "error"
 	sourceBrowser   = "browser"
+	sourceDev       = "dev"
 )
 
 // Keys shared by tool results and the config maps they are built from.

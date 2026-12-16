@@ -171,6 +171,7 @@ func (e *Env) Output() Output {
 		mode:        mode,
 		quiet:       e.quiet,
 		paint:       paint,
+		observe:     unobserved,
 	}
 }
 

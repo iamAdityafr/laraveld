@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -23,7 +22,6 @@ const (
 	upName     = "up"
 	onlyFlag   = "only"
 	exceptFlag = "except"
-	statusName = "status"
 )
 
 var (
@@ -32,9 +30,9 @@ var (
 )
 
 type plannedUnit struct {
-	parts   []stack.Part
-	listens []endpoint
-	run     func(ctx context.Context, outputs func(part string) Output, changes <-chan watch.Batch) error
+	plannedPart
+
+	parts []stack.Part
 }
 
 type upFlags struct {
@@ -58,7 +56,8 @@ func newUpCmd(env *Env) *cobra.Command {
 		"A part that gives up stays down until the next change while the others run.\n" +
 		"Output is prefixed with the part's name; with --json, lifecycle events are JSON lines on stdout and " +
 		"the parts' output goes to stderr.\nSIGINT or SIGTERM stops every part and exits 0; a second one " +
-		"kills what is left and exits 130. One " + upName + " runs per app; a second exits 1."
+		"kills what is left and exits 130. A part runs in one command per app: " + upName + " or the part's own " +
+		"command; a second one for it exits 1."
 	cmd.Example = "  " + programName + " " + upName + "\n" +
 		"  " + programName + " " + upName + " --" + exceptFlag + " " + stack.ViteName + "\n" +
 		"  " + programName + " " + upName + " --" + onlyFlag + " " + serveName + "," + queueName
@@ -81,15 +80,6 @@ func (f *upFlags) run(ctx context.Context, env *Env) error {
 		return err
 	}
 
-	lock, err := lockStack(env, app.root)
-	if err != nil {
-		return err
-	}
-
-	return errors.Join(f.runLocked(ctx, env, app), lock.Release())
-}
-
-func (f *upFlags) runLocked(ctx context.Context, env *Env, app loadedApp) error {
 	parts, err := stack.Plan(app.project, app.cfg, f.only, f.except)
 	if errors.Is(err, stack.ErrUnknownPart) {
 		return &NotFoundError{Advice: Advice{}, Err: err}
@@ -104,79 +94,65 @@ func (f *upFlags) runLocked(ctx context.Context, env *Env, app loadedApp) error 
 		return err
 	}
 
-	err = checkListeners(units)
-	if err != nil {
-		return err
+	var states []runtime.Part
+	for _, unit := range units {
+		states = append(states, unit.plannedPart.parts...)
 	}
 
-	return runStack(ctx, env, app, parts, units)
-}
+	return withDevSession(ctx, env, devOwner{root: app.root, command: upName, parts: states},
+		func(ctx context.Context, dev *devSession) error {
+			err := checkListeners(states)
+			if err != nil {
+				return err
+			}
 
-func lockStack(env *Env, root string) (*runtime.Lock, error) {
-	home, err := runtime.StateHome(env.process.getenv)
-	if err != nil {
-		return nil, err
-	}
-
-	dir, err := runtime.Dir(home, root)
-	if err != nil {
-		return nil, err
-	}
-
-	lock, err := runtime.Acquire(dir, os.Getpid())
-	if errors.Is(err, runtime.ErrLocked) {
-		return nil, &ConflictError{
-			Advice: Advice{Alternatives: nil, Hints: []string{"run `" + programName + " " + statusName + "` to see it"}},
-			Err:    fmt.Errorf("the stack of %s: %w", root, err),
-		}
-	}
-
-	return lock, err
+			return runStack(ctx, env, app, dev, units)
+		})
 }
 
 func planUnits(env *Env, app loadedApp, bundles [][]stack.Part) ([]plannedUnit, error) {
 	units := make([]plannedUnit, len(bundles))
 
 	for i, parts := range bundles {
-		unit, err := planUnit(env, app, parts)
+		planned, err := planUnit(env, app, parts)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", unitName(parts), err)
+			return nil, fmt.Errorf("%s: %w", strings.Join(stack.Names(parts), ", "), err)
 		}
 
-		units[i] = unit
+		units[i] = plannedUnit{plannedPart: planned, parts: parts}
 	}
 
 	return units, nil
 }
 
-func planUnit(env *Env, app loadedApp, parts []stack.Part) (plannedUnit, error) {
+func planUnit(env *Env, app loadedApp, parts []stack.Part) (plannedPart, error) {
 	part := parts[0]
 
 	switch part.Kind {
 	case stack.Serve:
 		plan, err := planServe(env, app, configuredServe(app.cfg.Serve))
 		if err != nil {
-			return plannedUnit{}, err
+			return plannedPart{}, err
 		}
 
-		return singlePart(part, plan.part()), nil
+		return plan.part(), nil
 	case stack.Queue:
 		return planQueueUnit(env, app, parts)
 	case stack.WS:
 		plan, err := planWS(env, app, configuredWS())
 		if err != nil {
-			return plannedUnit{}, err
+			return plannedPart{}, err
 		}
 
-		return singlePart(part, plan.part()), nil
+		return plan.part(), nil
 	case stack.Process:
-		return singlePart(part, processCommand(env, app.root, part.Name, part.Process).part()), nil
+		return processCommand(env, app.root, part.Name, part.Process).part(), nil
 	}
 
-	return plannedUnit{}, fmt.Errorf("%w %d", errUnknownKind, part.Kind)
+	return plannedPart{}, fmt.Errorf("%w %d", errUnknownKind, part.Kind)
 }
 
-func planQueueUnit(env *Env, app loadedApp, parts []stack.Part) (plannedUnit, error) {
+func planQueueUnit(env *Env, app loadedApp, parts []stack.Part) (plannedPart, error) {
 	names := make([]string, len(parts))
 	for i, part := range parts {
 		names[i] = part.Group
@@ -184,7 +160,7 @@ func planQueueUnit(env *Env, app loadedApp, parts []stack.Part) (plannedUnit, er
 
 	groups, err := selectGroups(names, app.cfg.Queue)
 	if err != nil {
-		return plannedUnit{}, err
+		return plannedPart{}, err
 	}
 
 	plan, err := planQueue(env, app, queueRequest{
@@ -194,75 +170,49 @@ func planQueueUnit(env *Env, app loadedApp, parts []stack.Part) (plannedUnit, er
 		wake:       app.cfg.Queue.Wake,
 	})
 	if err != nil {
-		return plannedUnit{}, err
+		return plannedPart{}, err
 	}
 
-	return plannedUnit{
-		parts:   parts,
-		listens: nil,
-		run: func(ctx context.Context, outputs func(string) Output, changes <-chan watch.Batch) error {
-			return plan.run(ctx, func(group string) Output { return outputs(stack.QueuePartName(group)) }, changes)
-		},
-	}, nil
+	return plan.part(), nil
 }
 
-func singlePart(part stack.Part, planned plannedPart) plannedUnit {
-	return plannedUnit{
-		parts:   []stack.Part{part},
-		listens: planned.listens,
-		run: func(ctx context.Context, outputs func(string) Output, changes <-chan watch.Batch) error {
-			return planned.run(ctx, outputs(part.Name), changes)
-		},
-	}
-}
-
-func unitName(parts []stack.Part) string {
-	return strings.Join(stack.Names(parts), ", ")
-}
-
-func checkListeners(units []plannedUnit) error {
+func checkListeners(parts []runtime.Part) error {
 	owners := map[int]string{}
 
-	for _, unit := range units {
-		name := unitName(unit.parts)
+	for _, part := range parts {
+		if part.Port == 0 {
+			continue
+		}
 
-		for _, address := range unit.listens {
-			if owner, taken := owners[address.port]; taken {
-				return &ConflictError{
-					Advice: Advice{},
-					Err:    fmt.Errorf("%s and %s %w %d", owner, name, errPortClash, address.port),
-				}
-			}
-
-			owners[address.port] = name
-
-			err := checkPortFree(address.host, address.port)
-			if err != nil {
-				return fmt.Errorf("%s: %w", name, err)
+		if owner, taken := owners[part.Port]; taken {
+			return &ConflictError{
+				Advice: Advice{},
+				Err:    fmt.Errorf("%s and %s %w %d", owner, part.Name, errPortClash, part.Port),
 			}
 		}
+
+		owners[part.Port] = part.Name
 	}
 
-	return nil
+	return checkListening(parts)
 }
 
-func runStack(ctx context.Context, env *Env, app loadedApp, parts []stack.Part, planned []plannedUnit) error {
-	names := stack.Names(parts)
-	outputs := env.Output().forStack(names)
-	lifecycle := outputs.lifecycle
-
-	byName := make(map[string]Output, len(names))
-	for _, name := range names {
-		byName[name] = outputs.part(name)
+func runStack(ctx context.Context, env *Env, app loadedApp, dev *devSession, planned []plannedUnit) error {
+	var parts []stack.Part
+	for _, unit := range planned {
+		parts = append(parts, unit.parts...)
 	}
 
-	outputOf := func(name string) Output { return byName[name] }
+	names := stack.Names(parts)
+	outputs := env.Output().observedBy(dev.observe).forStack(names)
+	lifecycle := outputs.lifecycle
+	outputOf := dev.partOutputs(outputs.part)
 
 	units := make([]stack.Unit, len(planned))
 	for i, unit := range planned {
 		units[i] = stack.Unit{
 			Parts: unit.parts,
-			Run:   func(ctx context.Context, changes <-chan watch.Batch) error { return unit.run(ctx, outputOf, changes) },
+			Run:   func(ctx context.Context, feed stack.Feed) error { return unit.run(ctx, outputOf, feed) },
 		}
 	}
 
@@ -287,7 +237,7 @@ func runStack(ctx context.Context, env *Env, app loadedApp, parts []stack.Part, 
 		eventErr error
 	)
 
-	runErr := stack.Run(ctx, units, changes, func(event stack.Event) {
+	runErr := stack.Run(ctx, units, changes, dev.restarts, func(event stack.Event) {
 		err := lifecycle.Event(event)
 
 		mu.Lock()
