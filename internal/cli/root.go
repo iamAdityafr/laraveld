@@ -1,0 +1,93 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/spf13/cobra"
+)
+
+const (
+	programName        = "laraveld"
+	suggestionDistance = 2
+)
+
+var (
+	errUnknownCommand = errors.New("unknown command")
+	errNoCommand      = errors.New("no command given")
+)
+
+func newRootCmd(env *Env) *cobra.Command {
+	var serve mcpFlags
+
+	root := new(cobra.Command)
+	root.Use = programName
+	root.Short = "Laravel development tooling and MCP server"
+	root.Long = programName + " is tooling for local Laravel development and an MCP server that exposes it.\n\n" +
+		"Without a command and with stdin not a terminal (an MCP client starting it), it serves MCP on stdio\n" +
+		"as `" + programName + " mcp` does; --" + httpFlag + " and --" + httpPathFlag + " are accepted here as " +
+		"spellings of `" + programName + " mcp --" + httpFlag + "`."
+	root.Example = "  " + programName + " mcp\n  " + programName + " mcp --" + httpFlag + "\n  " + programName + " --version"
+	root.Version = versionString()
+	root.SilenceErrors = true
+	root.SilenceUsage = true
+	root.Args = rejectUnknownCommand
+	root.SuggestionsMinimumDistance = suggestionDistance
+	root.PersistentPreRunE = func(*cobra.Command, []string) error { return env.validate() }
+	root.RunE = func(cmd *cobra.Command, _ []string) error { return runWithoutCommand(cmd, env, &serve) }
+	root.SetVersionTemplate("{{.Version}}\n")
+	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error { return usageError(cmd, err) })
+
+	env.registerFlags(root.PersistentFlags())
+	serve.register(root.Flags())
+
+	root.AddCommand(newMCPCmd(env))
+	root.AddCommand(newVersionCmd(env))
+
+	return root
+}
+
+func runWithoutCommand(cmd *cobra.Command, env *Env, serve *mcpFlags) error {
+	if serve.requested(env.process.getenv) || !env.process.stdinTerminal {
+		return serve.run(cmd.Context(), env)
+	}
+
+	cmd.SetOut(env.process.stderr)
+
+	err := cmd.Help()
+	if err != nil {
+		return fmt.Errorf("print help: %w", err)
+	}
+
+	return &UsageError{
+		Advice: Advice{
+			Alternatives: nil,
+			Hints:        []string{"run `" + programName + " mcp` to serve MCP on stdio"},
+		},
+		Err: errNoCommand,
+	}
+}
+
+func rejectUnknownCommand(cmd *cobra.Command, args []string) error {
+	if len(args) == 0 {
+		return nil
+	}
+
+	return usageError(cmd, fmt.Errorf("%w %q", errUnknownCommand, args[0]), cmd.SuggestionsFor(args[0])...)
+}
+
+func noArgs(cmd *cobra.Command, args []string) error {
+	err := cobra.NoArgs(cmd, args)
+	if err != nil {
+		return usageError(cmd, err)
+	}
+
+	return nil
+}
+
+func usageError(cmd *cobra.Command, err error, alternatives ...string) *UsageError {
+	return &UsageError{
+		Advice: Advice{Alternatives: alternatives, Hints: []string{"run `" + cmd.CommandPath() + " --help` for usage"}},
+		Err:    err,
+	}
+}

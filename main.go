@@ -1,11 +1,11 @@
-// Command laraveld is a low-footprint MCP server for local Laravel
-// development. All logic lives in internal/app; this is just the entrypoint.
+// Command laraveld is tooling for local Laravel development and an MCP server
+// that exposes it. All logic lives in internal; this is just the entrypoint.
 package main
 
 import (
 	"os"
 
-	"github.com/stubbedev/laraveld/internal/app"
+	"github.com/stubbedev/laraveld/internal/cli"
 )
 
-func main() { os.Exit(app.Run()) }
+func main() { os.Exit(cli.Main(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)) }

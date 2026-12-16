@@ -30,6 +30,8 @@ linters:
             - github.com/google/jsonschema-go
             - github.com/jackc/pgx/v5
             - github.com/modelcontextprotocol/go-sdk
+            - github.com/spf13/cobra
+            - github.com/spf13/pflag
             - github.com/toon-format/toon-go
             - modernc.org/sqlite
     errcheck:

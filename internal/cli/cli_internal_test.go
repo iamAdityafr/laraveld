@@ -1,0 +1,527 @@
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+
+	"github.com/stubbedev/laraveld/internal/app"
+)
+
+const maxShortLength = 60
+
+type runResult struct {
+	exit   int
+	stdout string
+	stderr string
+}
+
+type fakeServer struct {
+	transports []app.Transport
+}
+
+func (f *fakeServer) serve(_ context.Context, transport app.Transport) error {
+	f.transports = append(f.transports, transport)
+
+	return nil
+}
+
+func testHost(stdinTerminal bool, env map[string]string, serveMCP func(context.Context, app.Transport) error) host {
+	return host{
+		stdin:          io.NopCloser(strings.NewReader("")),
+		stdout:         new(bytes.Buffer),
+		stderr:         new(bytes.Buffer),
+		stdinTerminal:  stdinTerminal,
+		stdoutTerminal: false,
+		stderrTerminal: false,
+		getenv:         func(key string) string { return env[key] },
+		serveMCP:       serveMCP,
+	}
+}
+
+func runWith(t *testing.T, process host, args ...string) runResult {
+	t.Helper()
+
+	stdout, stdoutOK := process.stdout.(*bytes.Buffer)
+	stderr, stderrOK := process.stderr.(*bytes.Buffer)
+
+	if !stdoutOK || !stderrOK {
+		t.Fatal("runWith needs buffered stdout and stderr")
+	}
+
+	exit := run(t.Context(), args, process)
+
+	return runResult{exit: exit, stdout: stdout.String(), stderr: stderr.String()}
+}
+
+func runFake(t *testing.T, args ...string) (runResult, *fakeServer) {
+	t.Helper()
+
+	server := new(fakeServer)
+
+	return runWith(t, testHost(false, nil, server.serve), args...), server
+}
+
+func TestNoCommandOnPipeSpeaksMCP(t *testing.T) {
+	t.Parallel()
+
+	stdinReader, stdinWriter := io.Pipe()
+	stdoutReader, stdoutWriter := io.Pipe()
+
+	process := testHost(false, nil, app.RunMCP)
+	process.stdin = stdinReader
+	process.stdout = stdoutWriter
+
+	exited := make(chan int, 1)
+
+	go func() {
+		exited <- run(t.Context(), nil, process)
+	}()
+
+	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18",` +
+		`"capabilities":{},"clientInfo":{"name":"test","version":"1"}}}` + "\n"
+
+	_, err := io.WriteString(stdinWriter, initialize)
+	if err != nil {
+		t.Fatalf("write initialize: %v", err)
+	}
+
+	line, err := bufio.NewReader(stdoutReader).ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read initialize response: %v", err)
+	}
+
+	var response struct {
+		ID     int `json:"id"`
+		Result struct {
+			ServerInfo struct {
+				Name string `json:"name"`
+			} `json:"serverInfo"` //nolint:tagliatelle // MCP wire format
+		} `json:"result"`
+	}
+
+	err = json.Unmarshal(line, &response)
+	if err != nil {
+		t.Fatalf("decode %s: %v", line, err)
+	}
+
+	if response.ID != 1 || response.Result.ServerInfo.Name != programName {
+		t.Fatalf("initialize response = %s", line)
+	}
+
+	err = stdinWriter.Close()
+	if err != nil {
+		t.Fatalf("close stdin: %v", err)
+	}
+
+	if exit := <-exited; exit != exitOK {
+		t.Fatalf("exit = %d after the client closed stdin, want %d", exit, exitOK)
+	}
+}
+
+func TestNoCommandOnTerminalPrintsHelp(t *testing.T) {
+	t.Parallel()
+
+	server := new(fakeServer)
+	got := runWith(t, testHost(true, nil, server.serve))
+
+	if got.exit != exitUsage {
+		t.Fatalf("exit = %d, want %d", got.exit, exitUsage)
+	}
+
+	for _, want := range []string{"Available Commands:", "mcp", "version", "Error: no command given"} {
+		if !strings.Contains(got.stderr, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, got.stderr)
+		}
+	}
+
+	if got.stdout != "" {
+		t.Errorf("stdout = %q, want nothing", got.stdout)
+	}
+
+	if len(server.transports) != 0 {
+		t.Errorf("served MCP on a terminal: %v", server.transports)
+	}
+}
+
+func TestNoCommandOnTerminalWithHTTPServes(t *testing.T) {
+	t.Parallel()
+
+	server := new(fakeServer)
+	got := runWith(t, testHost(true, nil, server.serve), "--http")
+
+	if got.exit != exitOK || len(server.transports) != 1 {
+		t.Fatalf("exit = %d, transports = %v; want one served transport", got.exit, server.transports)
+	}
+}
+
+func TestHTTPSpellings(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		args []string
+		env  map[string]string
+		want app.HTTP
+	}{
+		{
+			name: "bare",
+			args: []string{"--http"},
+			env:  nil,
+			want: app.HTTP{Addr: app.DefaultHTTPAddr, Path: app.DefaultHTTPPath, Listening: nil},
+		},
+		{
+			name: "address and path without slash",
+			args: []string{"--http=1.2.3.4:9", "--http-path=mcp2"},
+			env:  nil,
+			want: app.HTTP{Addr: "1.2.3.4:9", Path: "/mcp2", Listening: nil},
+		},
+		{
+			name: "flags win over env",
+			args: []string{"--http=1.2.3.4:9"},
+			env:  map[string]string{envHTTPAddr: "5.6.7.8:1", envHTTPPath: "/env"},
+			want: app.HTTP{Addr: "1.2.3.4:9", Path: "/env", Listening: nil},
+		},
+		{
+			name: "truthy env",
+			args: nil,
+			env:  map[string]string{envHTTP: " Yes ", envHTTPPath: "/custom"},
+			want: app.HTTP{Addr: app.DefaultHTTPAddr, Path: "/custom", Listening: nil},
+		},
+		{
+			name: "address env",
+			args: nil,
+			env:  map[string]string{envHTTPAddr: "5.6.7.8:1"},
+			want: app.HTTP{Addr: "5.6.7.8:1", Path: app.DefaultHTTPPath, Listening: nil},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			for _, args := range [][]string{tc.args, append([]string{"mcp"}, tc.args...)} {
+				server := new(fakeServer)
+
+				got := runWith(t, testHost(false, tc.env, server.serve), args...)
+				if got.exit != exitOK || len(server.transports) != 1 {
+					t.Fatalf("%v: exit = %d, transports = %v, stderr = %s", args, got.exit, server.transports, got.stderr)
+				}
+
+				endpoint, ok := server.transports[0].(app.HTTP)
+				if !ok {
+					t.Fatalf("%v: transport = %#v, want HTTP", args, server.transports[0])
+				}
+
+				if endpoint.Addr != tc.want.Addr || endpoint.Path != tc.want.Path || endpoint.Listening == nil {
+					t.Fatalf("%v: endpoint = %+v, want %+v with a Listening callback", args, endpoint, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestMCPWithoutHTTPServesStdio(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{nil, {"mcp"}} {
+		server := new(fakeServer)
+		process := testHost(false, map[string]string{envHTTP: "0"}, server.serve)
+
+		got := runWith(t, process, args...)
+		if got.exit != exitOK || len(server.transports) != 1 {
+			t.Fatalf("%v: exit = %d, transports = %v", args, got.exit, server.transports)
+		}
+
+		want := app.Stdio{In: process.stdin, Out: process.stdout}
+		if server.transports[0] != want {
+			t.Fatalf("%v: transport = %#v, want %#v", args, server.transports[0], want)
+		}
+	}
+}
+
+func TestQuietSilencesListening(t *testing.T) {
+	t.Parallel()
+
+	listened := func(args ...string) string {
+		process := testHost(false, nil, func(_ context.Context, transport app.Transport) error {
+			endpoint, ok := transport.(app.HTTP)
+			if !ok {
+				t.Fatalf("transport = %#v, want HTTP", transport)
+			}
+
+			endpoint.Listening("http://127.0.0.1:1/mcp")
+
+			return nil
+		})
+
+		return runWith(t, process, args...).stderr
+	}
+
+	if got := listened("mcp", "--http"); got != statusPrefix+"listening on http://127.0.0.1:1/mcp (MCP Streamable HTTP)\n" {
+		t.Errorf("status = %q", got)
+	}
+
+	if got := listened("-q", "mcp", "--http"); got != "" {
+		t.Errorf("status with -q = %q, want nothing", got)
+	}
+}
+
+func laravelApp(t *testing.T) (root, sub string) {
+	t.Helper()
+
+	root = t.TempDir()
+	sub = filepath.Join(root, "app", "Models")
+
+	err := os.MkdirAll(sub, 0o750)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.WriteFile(filepath.Join(root, "artisan"), []byte("<?php\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return root, sub
+}
+
+func parsedEnv(t *testing.T, args ...string) *Env {
+	t.Helper()
+
+	env := newEnv(testHost(false, nil, new(fakeServer).serve))
+	root := newRootCmd(env)
+	root.SetArgs(append(args, "version"))
+	root.SetOut(io.Discard)
+
+	err := root.ExecuteContext(t.Context())
+	if err != nil {
+		t.Fatalf("%v: %v", args, err)
+	}
+
+	return env
+}
+
+func TestRootFromDirFlag(t *testing.T) {
+	t.Parallel()
+
+	root, sub := laravelApp(t)
+
+	for _, args := range [][]string{{"-C", sub}, {"--dir=" + root}} {
+		got, err := parsedEnv(t, args...).Root()
+		if err != nil || got != root {
+			t.Fatalf("%v: Root() = %q, %v; want %q", args, got, err, root)
+		}
+	}
+}
+
+func TestRootSearchesUpFromWorkingDirectory(t *testing.T) {
+	root, sub := laravelApp(t)
+	t.Chdir(sub)
+
+	got, err := parsedEnv(t).Root()
+	if err != nil || got != root {
+		t.Fatalf("Root() = %q, %v; want %q", got, err, root)
+	}
+}
+
+func TestRootOutsideAppIsNotFound(t *testing.T) {
+	t.Parallel()
+
+	_, err := parsedEnv(t, "-C", t.TempDir()).Root()
+	if got := classify(err); got.exit != exitNotFound {
+		t.Fatalf("classify(%v) = %+v, want exit %d", err, got, exitNotFound)
+	}
+
+	if hints := adviceOf(err).Hints; len(hints) == 0 {
+		t.Fatalf("no hint on %v", err)
+	}
+
+	_, err = parsedEnv(t, "-C", filepath.Join(t.TempDir(), "missing")).Root()
+	if got := classify(err); got.exit != exitNotFound {
+		t.Fatalf("missing -C: classify(%v) = %+v, want exit %d", err, got, exitNotFound)
+	}
+}
+
+func TestJSONErrorShape(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{{"--json", "mpc"}, {"mpc", "--json"}} {
+		got, _ := runFake(t, args...)
+		if got.exit != exitUsage {
+			t.Fatalf("%v: exit = %d, want %d", args, got.exit, exitUsage)
+		}
+
+		want := `{"error":{"code":"usage","message":"unknown command \"mpc\""}}` + "\n"
+		if got.stderr != want {
+			t.Fatalf("%v: stderr = %q, want %q", args, got.stderr, want)
+		}
+	}
+}
+
+func TestUnknownCommandSuggestsClosest(t *testing.T) {
+	t.Parallel()
+
+	got, _ := runFake(t, "mpc")
+	want := statusPrefix + "Error: unknown command \"mpc\"\n" +
+		"  Did you mean this? mcp\n" +
+		"  Hint: run `laraveld --help` for usage\n"
+
+	if got.exit != exitUsage || got.stderr != want {
+		t.Fatalf("exit = %d, stderr = %q; want %d, %q", got.exit, got.stderr, exitUsage, want)
+	}
+}
+
+func TestUsageErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{{"--bogus"}, {"mcp", "extra"}, {"version", "--nope"}, {"--json", "--plain", "version"}} {
+		if got, _ := runFake(t, args...); got.exit != exitUsage {
+			t.Errorf("%v: exit = %d, want %d; stderr = %s", args, got.exit, exitUsage, got.stderr)
+		}
+	}
+}
+
+func TestExitCodes(t *testing.T) {
+	t.Parallel()
+
+	cause := errors.New("cause")
+	cases := []struct {
+		err  error
+		code string
+		exit int
+	}{
+		{err: cause, code: "failed", exit: 1},
+		{err: &UsageError{Advice: Advice{}, Err: cause}, code: "usage", exit: 2},
+		{err: &NotFoundError{Advice: Advice{}, Err: cause}, code: "not_found", exit: 4},
+		{err: &TimeoutError{Advice: Advice{}, Err: cause}, code: "timeout", exit: 5},
+		{err: context.DeadlineExceeded, code: "timeout", exit: 5},
+		{err: context.Canceled, code: "interrupted", exit: 130},
+		{err: errors.Join(cause, &NotFoundError{Advice: Advice{}, Err: cause}), code: "not_found", exit: 4},
+	}
+
+	for _, tc := range cases {
+		if got := classify(tc.err); got.code != tc.code || got.exit != tc.exit {
+			t.Errorf("classify(%v) = %+v, want %s/%d", tc.err, got, tc.code, tc.exit)
+		}
+	}
+
+	failing := func(err error) func(context.Context, app.Transport) error {
+		return func(context.Context, app.Transport) error { return err }
+	}
+
+	for err, want := range map[error]int{cause: exitFailure, context.Canceled: exitInterrupted} {
+		if got := runWith(t, testHost(false, nil, failing(err)), "mcp"); got.exit != want {
+			t.Errorf("mcp failing with %v: exit = %d, want %d", err, got.exit, want)
+		}
+	}
+}
+
+func TestVersion(t *testing.T) {
+	t.Parallel()
+
+	want := versionString() + "\n"
+
+	for _, args := range [][]string{{"--version"}, {"-v"}, {"version"}} {
+		if got, _ := runFake(t, args...); got.exit != exitOK || got.stdout != want {
+			t.Errorf("%v: exit = %d, stdout = %q; want %q", args, got.exit, got.stdout, want)
+		}
+	}
+
+	got, _ := runFake(t, "version", "--json")
+
+	var result versionResult
+
+	err := json.Unmarshal([]byte(got.stdout), &result)
+	if err != nil || result.Version == "" {
+		t.Fatalf("version --json = %q: %v", got.stdout, err)
+	}
+}
+
+func TestErrorColour(t *testing.T) {
+	t.Parallel()
+
+	render := func(env map[string]string, args ...string) string {
+		process := testHost(false, env, new(fakeServer).serve)
+		process.stdoutTerminal = true
+		process.stderrTerminal = true
+
+		return runWith(t, process, args...).stderr
+	}
+
+	if got := render(nil, "mpc"); !strings.Contains(got, "\x1b[") {
+		t.Errorf("no colour on a terminal: %q", got)
+	}
+
+	if got := render(map[string]string{noColorEnv: "1"}, "mpc"); strings.Contains(got, "\x1b[") {
+		t.Errorf("colour with NO_COLOR: %q", got)
+	}
+
+	if got := render(nil, "--plain", "mpc"); strings.Contains(got, "\x1b[") {
+		t.Errorf("colour with --plain: %q", got)
+	}
+}
+
+func TestMultiLineErrorIndents(t *testing.T) {
+	t.Parallel()
+
+	err := &UsageError{
+		Advice: Advice{Alternatives: []string{"a", "b"}, Hints: []string{"first\nsecond"}},
+		Err:    errors.New("line one\nline two"),
+	}
+	want := "laraveld: Error: line one\n" +
+		"                 line two\n" +
+		"  Did you mean one of these?\n" +
+		"      a\n" +
+		"      b\n" +
+		"  Hint: first\n" +
+		"        second\n"
+
+	if got := renderError(err, uncolored); got != want {
+		t.Fatalf("renderError =\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestHelpLint(t *testing.T) {
+	t.Parallel()
+
+	var walk func(cmd *cobra.Command)
+
+	walk = func(cmd *cobra.Command) {
+		name := cmd.CommandPath()
+
+		if cmd.Short == "" || len(cmd.Short) > maxShortLength {
+			t.Errorf("%s: Short %q must be 1 to %d characters", name, cmd.Short, maxShortLength)
+		}
+
+		if cmd.Example == "" {
+			t.Errorf("%s: no Example", name)
+		}
+
+		if cmd.Args == nil {
+			t.Errorf("%s: no Args validator", name)
+		}
+
+		cmd.LocalFlags().VisitAll(func(flag *pflag.Flag) {
+			if flag.Usage == "" {
+				t.Errorf("%s: flag --%s has no usage text", name, flag.Name)
+			}
+		})
+
+		for _, sub := range cmd.Commands() {
+			walk(sub)
+		}
+	}
+
+	walk(newRootCmd(newEnv(testHost(false, nil, new(fakeServer).serve))))
+}

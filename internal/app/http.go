@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -12,10 +13,13 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// The endpoint HTTP serves on unless told otherwise.
 const (
-	defaultHTTPAddr = "127.0.0.1:8765"
-	defaultHTTPPath = "/mcp"
+	DefaultHTTPAddr = "127.0.0.1:8765"
+	DefaultHTTPPath = "/mcp"
+)
 
+const (
 	sessionTTL = 30 * time.Minute
 
 	// readHeaderTimeout bounds slow-loris clients; shutdownTimeout is how long
@@ -23,13 +27,6 @@ const (
 	readHeaderTimeout = 10 * time.Second
 	shutdownTimeout   = 5 * time.Second
 )
-
-// httpOptions is where serveHTTP listens and the bearer token it requires.
-type httpOptions struct {
-	addr, path string
-	// authToken, when set, is required of every client (LARAVELD_TOKEN).
-	authToken string
-}
 
 // authMiddleware enforces the bearer token want (LARAVELD_TOKEN) when
 // configured. When no token is set it is a no-op, preserving the zero-config
@@ -56,23 +53,24 @@ func authMiddleware(want string, next http.Handler) http.Handler {
 	})
 }
 
-func ensureLeadingSlash(path string) string {
-	if path == "" {
-		return defaultHTTPPath
-	}
-
-	if !strings.HasPrefix(path, "/") {
-		return "/" + path
-	}
-
-	return path
+// HTTP serves MCP over Streamable HTTP on Addr (host:port) at the endpoint
+// Path, which starts with a slash. Listening is told the endpoint's URL once
+// the server accepts connections.
+type HTTP struct {
+	Addr      string
+	Path      string
+	Listening func(url string)
 }
 
-// serveHTTP runs the MCP server over the SDK's Streamable HTTP transport on a
-// single endpoint, with idle-session reaping. The handler exposes request
-// headers to tool handlers (header-pinned roots). Shuts down when ctx is
-// cancelled. A returned error is ready to log as-is.
-func serveHTTP(ctx context.Context, getServer func(*http.Request) *mcp.Server, opts httpOptions) error {
+// serve runs the MCP server over the SDK's Streamable HTTP transport on a
+// single endpoint, with idle-session reaping and, when LARAVELD_TOKEN is set,
+// bearer auth. The handler exposes request headers to tool handlers
+// (header-pinned roots). Shuts down when ctx is cancelled.
+func (h HTTP) serve(ctx context.Context, env toolEnv) error {
+	// A fresh server per session: the SDK calls this factory only for new
+	// sessions.
+	getServer := func(*http.Request) *mcp.Server { return newServer(env) }
+
 	// The SDK defaults are what we want for everything but the session TTL.
 	streamOpts := new(mcp.StreamableHTTPOptions)
 	streamOpts.SessionTimeout = sessionTTL
@@ -80,7 +78,7 @@ func serveHTTP(ctx context.Context, getServer func(*http.Request) *mcp.Server, o
 	handler := mcp.NewStreamableHTTPHandler(getServer, streamOpts)
 
 	mux := http.NewServeMux()
-	mux.Handle(opts.path, authMiddleware(opts.authToken, handler))
+	mux.Handle(h.Path, authMiddleware(env.cfg.AuthToken, handler))
 	mux.HandleFunc("/healthz", func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		writer.WriteHeader(http.StatusOK)
@@ -89,9 +87,13 @@ func serveHTTP(ctx context.Context, getServer func(*http.Request) *mcp.Server, o
 
 	// net/http defaults for everything else; only the header timeout differs.
 	httpSrv := new(http.Server)
-	httpSrv.Addr = opts.addr
 	httpSrv.Handler = mux
 	httpSrv.ReadHeaderTimeout = readHeaderTimeout
+
+	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", h.Addr)
+	if err != nil {
+		return fmt.Errorf("serve MCP over HTTP: %w", err)
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -103,11 +105,11 @@ func serveHTTP(ctx context.Context, getServer func(*http.Request) *mcp.Server, o
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
 
-	logf("listening on http://%s%s (MCP Streamable HTTP)", opts.addr, opts.path)
+	h.Listening("http://" + listener.Addr().String() + h.Path)
 
-	err := httpSrv.ListenAndServe()
+	err = httpSrv.Serve(listener)
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return fmt.Errorf("http server error: %w", err)
+		return fmt.Errorf("serve MCP over HTTP on %s: %w", h.Addr, err)
 	}
 
 	return nil

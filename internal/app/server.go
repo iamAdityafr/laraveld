@@ -7,79 +7,51 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
-	"net/http"
+	"io"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-
-	"github.com/stubbedev/laraveld/version"
-)
-
-// Process exit codes returned by Run.
-const (
-	exitOK      = 0
-	exitFailure = 1
-	exitUsage   = 2
 )
 
 func logf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "[laraveld] "+format+"\n", args...)
+	fmt.Fprintf(os.Stderr, "laraveld: "+format+"\n", args...)
 }
 
-// Run starts the MCP server (stdio or HTTP) and returns a process exit code.
-func Run() int {
-	opt, err := parseCLI(os.Args[1:])
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return exitOK
-		}
+// Transport is how RunMCP talks to its clients: Stdio or HTTP.
+type Transport interface {
+	serve(ctx context.Context, env toolEnv) error
+}
 
-		logf("%v", err)
+// Stdio serves one MCP session over a pair of streams, normally the process's
+// stdin and stdout. In is closed when the session ends, which also unblocks a
+// pending read on shutdown; Out is left open.
+type Stdio struct {
+	In  io.ReadCloser
+	Out io.Writer
+}
 
-		return exitUsage
-	}
+func (s Stdio) serve(ctx context.Context, env toolEnv) error {
+	transport := &mcp.IOTransport{Reader: s.In, Writer: unclosedWriter{s.Out}, MaxLineLength: 0}
 
-	if opt.version {
-		_, _ = fmt.Fprintln(os.Stdout, "laraveld "+version.Version)
-
-		return exitOK
-	}
-
-	cfg := loadConfig()
-	env := newToolEnv(cfg)
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	if opt.httpOn {
-		// A fresh server per session: the SDK calls this factory only for new
-		// sessions.
-		getServer := func(*http.Request) *mcp.Server { return newServer(env) }
-
-		err = serveHTTP(ctx, getServer, httpOptions{addr: opt.httpAddr, path: opt.httpPath, authToken: cfg.AuthToken})
-		if err != nil {
-			logf("%v", err)
-
-			return exitFailure
-		}
-
-		return exitOK
-	}
-
-	err = newServer(env).Run(ctx, &mcp.StdioTransport{MaxLineLength: 0})
+	err := newServer(env).Run(ctx, transport)
 	if err != nil && ctx.Err() == nil {
-		logf("stdio server error: %v", err)
-
-		return exitFailure
+		return fmt.Errorf("stdio MCP session: %w", err)
 	}
 
-	return exitOK
+	return nil
+}
+
+type unclosedWriter struct{ io.Writer }
+
+func (unclosedWriter) Close() error { return nil }
+
+// RunMCP serves the MCP tools over transport until ctx is done or, on stdio,
+// the client goes away. Both are a clean end and return nil.
+func RunMCP(ctx context.Context, transport Transport) error {
+	return transport.serve(ctx, newToolEnv(loadConfig()))
 }
 
 // toolCallTimeout caps total wall-clock for one tool call (a php boot can be

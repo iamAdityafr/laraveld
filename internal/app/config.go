@@ -2,7 +2,6 @@ package app
 
 import (
 	"os"
-	"strings"
 
 	"github.com/stubbedev/laraveld/internal/laravel"
 )
@@ -19,10 +18,6 @@ type Config struct {
 	AuthToken string
 }
 
-// literalTrue is the canonical truthy spelling, in env vars and in the value
-// the flag package hands a bare boolean flag.
-const literalTrue = "true"
-
 func loadConfig() Config {
 	return Config{
 		PHPBin:    envOr("LARAVELD_PHP", laravel.DefaultPHPBin),
@@ -37,13 +32,4 @@ func envOr(key, def string) string {
 	}
 
 	return def
-}
-
-func truthy(s string) bool {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "1", literalTrue, "yes", "on":
-		return true
-	}
-
-	return false
 }

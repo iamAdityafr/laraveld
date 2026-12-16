@@ -14,6 +14,9 @@ use Composer\Script\ScriptEvents;
 // PHP is the installer, not the runtime — nothing wraps the binary's execution.
 final class ComposerPlugin implements PluginInterface, EventSubscriberInterface
 {
+    private const NAME = 'laraveld';
+    private const ARGS = ['mcp'];
+
     private Composer $composer;
     private IOInterface $io;
 
@@ -43,8 +46,8 @@ final class ComposerPlugin implements PluginInterface, EventSubscriberInterface
         try {
             $bin = Binary::ensure();
         } catch (\Throwable $e) {
-            $this->io->writeError("<warning>[laraveld] {$e->getMessage()}</warning>");
-            $this->io->writeError("<warning>[laraveld] Re-run 'composer install' once online to fetch the binary.</warning>");
+            $this->io->writeError("<warning>[" . self::NAME . "] {$e->getMessage()}</warning>");
+            $this->io->writeError("<warning>[" . self::NAME . "] Re-run 'composer install' once online to fetch the binary.</warning>");
             return;
         }
         $this->writeMcpConfig($bin);
@@ -60,25 +63,32 @@ final class ComposerPlugin implements PluginInterface, EventSubscriberInterface
         // that runs `composer install` (the binary lives in the vendor dir).
         $command = $this->relativePath($projectRoot, $bin);
 
+        $entry = ['command' => $command, 'args' => self::ARGS];
+
         $data = [];
         if (is_file($configPath)) {
             $decoded = json_decode((string) file_get_contents($configPath), true);
             if (!is_array($decoded)) {
-                $this->io->writeError("<warning>[laraveld] {$configPath} is not a JSON object; add {\"mcpServers\": {\"laraveld\": {\"command\": \"{$command}\"}}} yourself.</warning>");
+                $wanted = json_encode(['mcpServers' => [self::NAME => $entry]], JSON_UNESCAPED_SLASHES);
+                $this->io->writeError("<warning>[" . self::NAME . "] {$configPath} is not a JSON object; add {$wanted} yourself.</warning>");
                 return;
             }
             $data = $decoded;
         }
-        if (($data['mcpServers']['laraveld']['command'] ?? null) === $command) {
+        $existing = $data['mcpServers'][self::NAME] ?? [];
+        if (!is_array($existing)) {
+            $existing = [];
+        }
+        if (($existing['command'] ?? null) === $command && ($existing['args'] ?? null) === self::ARGS) {
             return; // already configured — avoid rewriting the file
         }
-        $data['mcpServers']['laraveld'] = ['command' => $command];
+        $data['mcpServers'][self::NAME] = array_merge($existing, $entry);
 
         file_put_contents(
             $configPath,
             json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n"
         );
-        $this->io->write("<info>[laraveld] Registered 'laraveld' in .mcp.json ({$command})</info>");
+        $this->io->write("<info>[" . self::NAME . "] Registered '" . self::NAME . "' in .mcp.json ({$command} mcp)</info>");
     }
 
     private function relativePath(string $base, string $path): string

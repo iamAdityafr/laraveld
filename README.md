@@ -60,7 +60,8 @@ project's `.mcp.json`:
 {
   "mcpServers": {
     "laraveld": {
-      "command": "vendor/stubbedev/laraveld/bin/laraveld"
+      "command": "vendor/stubbedev/laraveld/bin/laraveld",
+      "args": ["mcp"]
     }
   }
 }
@@ -108,17 +109,56 @@ go install github.com/stubbedev/laraveld@latest
 
 ## Usage
 
-stdio (run from the Laravel app directory, or set the MCP root):
+```
+laraveld <command> [flags]
+```
+
+`laraveld --help` lists the commands; `laraveld <command> --help` describes one.
+
+| Command | Does |
+|---|---|
+| `mcp` | Serve the MCP tools on stdio, or over HTTP with `--http`. |
+| `version` | Print the version (also `--version`). |
+
+Global flags:
+
+| Flag | Meaning |
+|---|---|
+| `-C`, `--dir <dir>` | The Laravel app to act on. Default: the nearest ancestor of the working directory with an `artisan` file. |
+| `--env <name>` | Overlay `.env.<name>` (and `phpunit.xml` for `testing`) on the app's `.env`. |
+| `--json` | Machine output: one JSON document per result, JSON Lines for events, `{"error": {"code": "...", "message": "..."}}` on stderr for errors. |
+| `--plain` | Plain text without colour; the default when stdout is not a terminal. |
+| `-q`, `--quiet` | No status lines on stderr. |
+
+Results go to stdout; status lines and errors go to stderr, prefixed
+`laraveld: `. Colour is used only on a terminal with `NO_COLOR` unset.
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | Done; for a server: stopped by SIGINT/SIGTERM after a clean shutdown. |
+| 1 | The operation failed. |
+| 2 | Usage error (unknown command or flag, missing command on a terminal). |
+| 4 | Not found (no Laravel app). |
+| 5 | Timed out. |
+| 130 | Interrupted before a clean shutdown finished. |
+
+### MCP server
+
+stdio (run from the Laravel app directory, or let the client pass its
+workspace root):
 
 ```sh
-laraveld
+laraveld mcp
 ```
 
 HTTP (multi-repo; pass the project per request via header):
 
 ```sh
-laraveld --http            # 127.0.0.1:8765/mcp
-# then call /mcp with header:  X-Mcp-Root: /path/to/laravel-app
+laraveld mcp --http                     # 127.0.0.1:8765/mcp
+laraveld mcp --http=0.0.0.0:9000 --http-path=/laravel
+# then call the endpoint with header:  X-Mcp-Root: /path/to/laravel-app
 ```
 
 Example MCP client config (stdio):
@@ -127,11 +167,17 @@ Example MCP client config (stdio):
 {
   "mcpServers": {
     "laraveld": {
-      "command": "laraveld"
+      "command": "laraveld",
+      "args": ["mcp"]
     }
   }
 }
 ```
+
+Configurations that start `laraveld` without a command keep working: with
+stdin not a terminal, as an MCP client starts it, `laraveld` serves MCP on
+stdio, and a top-level `--http`/`--http-path` is a spelling of `mcp --http`. In
+a terminal, `laraveld` without a command prints the help and exits 2.
 
 ## Configuration
 
