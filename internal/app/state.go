@@ -1,13 +1,13 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha1" //nolint:gosec // hashes file-cache paths like Laravel's FileStore; not a security primitive
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +15,10 @@ import (
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/stubbedev/laraveld/internal/laravel"
+	"github.com/stubbedev/laraveld/internal/laravel/dbconn"
+	"github.com/stubbedev/laraveld/internal/resp"
 )
 
 func sha1Hex(s string) string {
@@ -59,12 +63,10 @@ const (
 var errStateUnsafeName = errors.New("unsafe")
 
 func state(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (toolResult, error) {
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, argString(args, "env"))
 	if err != nil {
 		return toolResult{}, err
 	}
-
-	proj.envName = argString(args, "env")
 
 	switch strings.ToLower(argString(args, "kind")) {
 	case stateKindCache:
@@ -76,57 +78,17 @@ func state(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (
 	}
 }
 
-// ── config helpers ───────────────────────────────────────────────────────────
-
-func (p *Project) confStr(key, def string) string {
-	val, ok, err := p.config(key)
-	if err != nil || !ok || val == nil {
-		return def
-	}
-
-	if s := fmt.Sprint(val); s != "" {
-		return s
-	}
-
-	return def
-}
-
-func (p *Project) confMap(key string) map[string]any {
-	val, ok, err := p.config(key)
-	if err != nil || !ok {
-		return nil
-	}
-
-	return asMap(val)
-}
-
-// resolveRedis returns the connection target for a named redis connection from
-// config/database.php, falling back to the REDIS_* env vars.
-func (p *Project) resolveRedis(connName string) redisTarget {
-	redisCfg := p.confMap("database.redis." + connName)
-	host := orDefault(asStr(redisCfg[dbKeyHost]), p.Env("REDIS_HOST", dbDefaultHost))
-	port := orDefault(asStr(redisCfg[dbKeyPort]), p.Env("REDIS_PORT", "6379"))
-	dbIndex, _ := strconv.Atoi(orDefault(asStr(redisCfg[keyDatabase]), p.Env("REDIS_DB", "0")))
-
-	return redisTarget{
-		addr:     net.JoinHostPort(host, port),
-		username: orDefault(asStr(redisCfg[dbKeyUsername]), p.Env("REDIS_USERNAME", "")),
-		password: orDefault(asStr(redisCfg[keyPassword]), p.Env("REDIS_PASSWORD", "")),
-		db:       dbIndex,
-	}
-}
-
 // ── cache ────────────────────────────────────────────────────────────────────
 
-func stateCache(ctx context.Context, proj *Project, args map[string]any) (toolResult, error) {
+func stateCache(ctx context.Context, proj *laravel.Project, args map[string]any) (toolResult, error) {
 	store := argString(args, "store")
 	if store == "" {
-		store = proj.confStr("cache.default", proj.Env("CACHE_STORE", proj.Env("CACHE_DRIVER", driverFile)))
+		store = proj.ConfigString("cache.default", proj.Env("CACHE_STORE", proj.Env("CACHE_DRIVER", driverFile)))
 	}
 
-	scfg := proj.confMap("cache.stores." + store)
+	scfg := proj.ConfigMap("cache.stores." + store)
 
-	driver := asStr(scfg[keyDriver])
+	driver := laravel.ScalarString(scfg[keyDriver])
 	if driver == "" {
 		driver = store
 	}
@@ -148,13 +110,19 @@ func stateCache(ctx context.Context, proj *Project, args map[string]any) (toolRe
 	}
 }
 
-func cacheRedis(ctx context.Context, proj *Project, store string, scfg map[string]any, key string) (toolResult, error) {
-	conn := orDefault(asStr(scfg[keyConnection]), stateDefaultName)
-	target := proj.resolveRedis(conn)
-	prefix := proj.confStr("database.redis.options.prefix", "") +
-		proj.confStr("cache.prefix", proj.Env("CACHE_PREFIX", ""))
+func cacheRedis(
+	ctx context.Context,
+	proj *laravel.Project,
+	store string,
+	scfg map[string]any,
+	key string,
+) (toolResult, error) {
+	conn := cmp.Or(laravel.ScalarString(scfg[keyConnection]), stateDefaultName)
+	target := dbconn.RedisTarget(proj, conn)
+	prefix := proj.ConfigString("database.redis.options.prefix", "") +
+		proj.ConfigString("cache.prefix", proj.Env("CACHE_PREFIX", ""))
 
-	client, err := dialRedis(ctx, target)
+	client, err := resp.Dial(ctx, target)
 	if err != nil {
 		return toolResult{}, err
 	}
@@ -162,15 +130,15 @@ func cacheRedis(ctx context.Context, proj *Project, store string, scfg map[strin
 
 	out := map[string]any{
 		stateKeyStore: store, keyDriver: driverRedis, keyConnection: conn,
-		"address": target.addr, "db": target.db, "key_prefix": prefix,
+		"address": target.Addr, "db": target.DB, "key_prefix": prefix,
 	}
 	if key != "" {
 		return jsonResult(ctx, redisCacheLookup(client, out, prefix, key)), nil
 	}
 
-	out["dbsize"], _ = client.intCmd("DBSIZE")
+	out["dbsize"], _ = client.Int("DBSIZE")
 
-	keys, err := client.scan(prefix+"*", stateCacheSampleKeys)
+	keys, err := client.Scan(prefix+"*", stateCacheSampleKeys)
 	if err == nil {
 		out["sample_keys"] = keys
 	}
@@ -180,14 +148,14 @@ func cacheRedis(ctx context.Context, proj *Project, store string, scfg map[strin
 
 // redisCacheLookup fills out with key's value, trying it with and without the
 // cache prefix.
-func redisCacheLookup(client *redisConn, out map[string]any, prefix, key string) map[string]any {
+func redisCacheLookup(client *resp.Conn, out map[string]any, prefix, key string) map[string]any {
 	for _, candidate := range []string{prefix + key, key} {
-		val, found, err := client.getString(candidate)
+		val, found, err := client.Get(candidate)
 		if err != nil || !found {
 			continue
 		}
 
-		ttl, _ := client.intCmd("TTL", candidate)
+		ttl, _ := client.Int("TTL", candidate)
 		out["key"], out["value"], out["ttl_seconds"], out["found"] = candidate, decodeMaybe(val), ttl, true
 
 		return out
@@ -200,14 +168,14 @@ func redisCacheLookup(client *redisConn, out map[string]any, prefix, key string)
 
 func cacheDatabase(
 	ctx context.Context,
-	proj *Project,
+	proj *laravel.Project,
 	store string,
 	scfg map[string]any,
 	key string,
 ) (toolResult, error) {
-	table := orDefault(asStr(scfg[keyTable]), stateDefaultName)
+	table := cmp.Or(laravel.ScalarString(scfg[keyTable]), stateDefaultName)
 
-	res, _, err := proj.readTable(ctx, asStr(scfg[keyConnection]), table, nil, stateCacheTableLimit)
+	res, _, err := readTable(ctx, proj, laravel.ScalarString(scfg[keyConnection]), table, nil, stateCacheTableLimit)
 	if err != nil {
 		return toolResult{}, err
 	}
@@ -220,8 +188,14 @@ func cacheDatabase(
 	}), nil
 }
 
-func cacheFile(ctx context.Context, proj *Project, store string, scfg map[string]any, key string) (toolResult, error) {
-	dir := orDefault(asStr(scfg[keyPath]), proj.path("storage", "framework", "cache", "data"))
+func cacheFile(
+	ctx context.Context,
+	proj *laravel.Project,
+	store string,
+	scfg map[string]any,
+	key string,
+) (toolResult, error) {
+	dir := cmp.Or(laravel.ScalarString(scfg[keyPath]), proj.Path("storage", "framework", "cache", "data"))
 
 	out := map[string]any{stateKeyStore: store, keyDriver: driverFile, keyPath: dir}
 	if key == "" {
@@ -232,7 +206,7 @@ func cacheFile(ctx context.Context, proj *Project, store string, scfg map[string
 	}
 	// FileStore path: sha1(prefix+key) chunked into /AA/BB/<hash>. The prefix the
 	// store sees is version-dependent, so try with and without cache.prefix.
-	prefix := proj.confStr("cache.prefix", proj.Env("CACHE_PREFIX", ""))
+	prefix := proj.ConfigString("cache.prefix", proj.Env("CACHE_PREFIX", ""))
 	for _, candidate := range []string{key, prefix + key} {
 		path := fileCachePath(dir, candidate)
 
@@ -265,22 +239,22 @@ func fileCachePath(dir, key string) string {
 
 // ── queue ────────────────────────────────────────────────────────────────────
 
-func stateQueue(ctx context.Context, proj *Project, args map[string]any) (toolResult, error) {
+func stateQueue(ctx context.Context, proj *laravel.Project, args map[string]any) (toolResult, error) {
 	conn := argString(args, keyConnection)
 	if conn == "" {
-		conn = proj.confStr("queue.default", proj.Env("QUEUE_CONNECTION", driverSync))
+		conn = proj.ConfigString("queue.default", proj.Env("QUEUE_CONNECTION", driverSync))
 	}
 
-	qcfg := proj.confMap("queue.connections." + conn)
+	qcfg := proj.ConfigMap("queue.connections." + conn)
 
-	driver := asStr(qcfg[keyDriver])
+	driver := laravel.ScalarString(qcfg[keyDriver])
 	if driver == "" {
 		driver = conn
 	}
 
 	name := argString(args, keyQueue)
 	if name == "" {
-		name = orDefault(asStr(qcfg[keyQueue]), "default")
+		name = cmp.Or(laravel.ScalarString(qcfg[keyQueue]), "default")
 	}
 
 	out := map[string]any{keyConnection: conn, keyDriver: driver, keyQueue: name}
@@ -298,9 +272,9 @@ func stateQueue(ctx context.Context, proj *Project, args map[string]any) (toolRe
 	}
 
 	// Failed jobs live in the database (failed_jobs) regardless of queue driver.
-	failedConn := proj.confStr("queue.failed.database", "")
+	failedConn := proj.ConfigString("queue.failed.database", "")
 
-	res, total, err := proj.readTable(ctx, failedConn, "failed_jobs", nil, stateQueueSampleSize)
+	res, total, err := readTable(ctx, proj, failedConn, "failed_jobs", nil, stateQueueSampleSize)
 	if err == nil {
 		out["failed"], out["failed_sample"] = total, decodePayloads(rowsToMaps(res), stateQueueSampleSize)
 	}
@@ -309,11 +283,24 @@ func stateQueue(ctx context.Context, proj *Project, args map[string]any) (toolRe
 }
 
 // queuePendingDatabase adds the pending jobs of a database queue to out.
-func queuePendingDatabase(ctx context.Context, proj *Project, qcfg map[string]any, name string, out map[string]any) {
-	table := orDefault(asStr(qcfg[keyTable]), "jobs")
+func queuePendingDatabase(
+	ctx context.Context,
+	proj *laravel.Project,
+	qcfg map[string]any,
+	name string,
+	out map[string]any,
+) {
+	table := cmp.Or(laravel.ScalarString(qcfg[keyTable]), "jobs")
 	filter := &tableFilter{col: keyQueue, val: name}
 
-	res, total, err := proj.readTable(ctx, asStr(qcfg[keyConnection]), table, filter, stateQueueSampleSize)
+	res, total, err := readTable(
+		ctx,
+		proj,
+		laravel.ScalarString(qcfg[keyConnection]),
+		table,
+		filter,
+		stateQueueSampleSize,
+	)
 	if err != nil {
 		out["pending_error"] = err.Error()
 
@@ -324,13 +311,19 @@ func queuePendingDatabase(ctx context.Context, proj *Project, qcfg map[string]an
 }
 
 // queuePendingRedis adds the pending jobs of a redis queue to out.
-func queuePendingRedis(ctx context.Context, proj *Project, qcfg map[string]any, name string, out map[string]any) {
-	rconn := orDefault(asStr(qcfg[keyConnection]), "default")
-	target := proj.resolveRedis(rconn)
-	listKey := proj.confStr("database.redis.options.prefix", "") + "queues:" + name
+func queuePendingRedis(
+	ctx context.Context,
+	proj *laravel.Project,
+	qcfg map[string]any,
+	name string,
+	out map[string]any,
+) {
+	rconn := cmp.Or(laravel.ScalarString(qcfg[keyConnection]), "default")
+	target := dbconn.RedisTarget(proj, rconn)
+	listKey := proj.ConfigString("database.redis.options.prefix", "") + "queues:" + name
 	out["list_key"] = listKey
 
-	client, err := dialRedis(ctx, target)
+	client, err := resp.Dial(ctx, target)
 	if err != nil {
 		out["pending_error"] = err.Error()
 
@@ -338,9 +331,9 @@ func queuePendingRedis(ctx context.Context, proj *Project, qcfg map[string]any, 
 	}
 	defer func() { _ = client.Close() }()
 
-	out["pending"], _ = client.intCmd("LLEN", listKey)
+	out["pending"], _ = client.Int("LLEN", listKey)
 
-	items, err := client.lrange(listKey, stateQueueSampleSize)
+	items, err := client.LRange(listKey, stateQueueSampleSize)
 	if err == nil {
 		out["pending_sample"] = decodeStrings(items)
 	}
@@ -354,8 +347,9 @@ type tableFilter struct{ col, val string }
 // readTable returns up to limit rows of table, narrowed by filter when non-nil,
 // along with how many rows match in total. Table and column names are
 // validated against identRe, since they can't be bound as parameters.
-func (p *Project) readTable(
+func readTable(
 	ctx context.Context,
+	p *laravel.Project,
 	conn, table string,
 	filter *tableFilter,
 	limit int,
@@ -368,12 +362,12 @@ func (p *Project) readTable(
 		return nil, 0, fmt.Errorf("%w column name %q", errStateUnsafeName, filter.col)
 	}
 
-	sqlDB, err := p.openDBPinged(ctx, conn)
+	sqlDB, err := dbconn.OpenPinged(ctx, p, conn)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	driver := sqlDB.driver
+	driver := sqlDB.Driver
 
 	defer func() { _ = sqlDB.Close() }()
 
@@ -382,12 +376,12 @@ func (p *Project) readTable(
 		args  []any
 	)
 	if filter != nil {
-		where, args = " WHERE "+quoteIdentFor(driver, filter.col)+" = ?", []any{filter.val}
+		where, args = " WHERE "+driver.QuoteIdent(filter.col)+" = ?", []any{filter.val}
 	}
 
 	var total int
 
-	countQuery := rebind(driver, "SELECT COUNT(*) FROM "+table+where)
+	countQuery := driver.Rebind("SELECT COUNT(*) FROM " + table + where)
 
 	err = sqlDB.QueryRowContext(ctx, countQuery, args...).Scan(&total)
 	if err != nil {
@@ -396,7 +390,7 @@ func (p *Project) readTable(
 
 	// Every column: these are Laravel's own tables, whose columns vary by version.
 	//nolint:unqueryvet // table is identRe-validated; the full row is what the state tool shows
-	rowsQuery := rebind(driver, "SELECT * FROM "+table+where+" LIMIT "+strconv.Itoa(limit))
+	rowsQuery := driver.Rebind("SELECT * FROM " + table + where + " LIMIT " + strconv.Itoa(limit))
 
 	res, err := queryRows(ctx, sqlDB, rowsQuery, args...)
 	if err != nil {

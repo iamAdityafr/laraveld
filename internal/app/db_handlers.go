@@ -2,12 +2,14 @@ package app
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/stubbedev/laraveld/internal/laravel"
+	"github.com/stubbedev/laraveld/internal/laravel/dbconn"
 )
 
 // maxQueryRows caps rows returned by db_query to keep results readable.
@@ -19,12 +21,10 @@ const dbMaskedPassword = "********"
 var errDBQueryRequired = errors.New("query is required")
 
 func dbConnections(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (toolResult, error) {
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, argString(args, "env"))
 	if err != nil {
 		return toolResult{}, err
 	}
-
-	proj.envName = argString(args, "env")
 
 	// Prefer the fully-parsed config/database.php (lists every connection).
 	if out, ok := connectionsFromConfig(ctx, proj); ok {
@@ -36,19 +36,20 @@ func dbConnections(ctx context.Context, req *mcp.CallToolRequest, args map[strin
 
 // connectionsFromConfig lists every connection in config/database.php, with
 // passwords masked; false when the config can't be read.
-func connectionsFromConfig(ctx context.Context, proj *Project) (map[string]any, bool) {
-	dbcfg, found, err := proj.config(keyDatabase)
-	if err != nil || !found {
+func connectionsFromConfig(ctx context.Context, proj *laravel.Project) (map[string]any, bool) {
+	static, err := proj.Config(keyDatabase)
+	if err != nil || !static.Found {
 		return nil, false
 	}
 
+	dbcfg := static.Value
 	note := ""
 	// If connections are defined via spreads/dynamic code, re-resolve the
 	// full set via PHP so none are omitted.
-	if proj.evalLossy {
-		pv, phpFound, phpErr := proj.configViaPHP(ctx, keyDatabase)
-		if phpErr == nil && phpFound {
-			dbcfg = pv
+	if static.Lossy {
+		viaPHP, phpErr := proj.ConfigViaPHP(ctx, keyDatabase)
+		if phpErr == nil && viaPHP.Found {
+			dbcfg = viaPHP.Value
 		} else {
 			note = "some dynamically-defined connections may be omitted; PHP fallback unavailable"
 		}
@@ -71,27 +72,14 @@ func connectionsFromConfig(ctx context.Context, proj *Project) (map[string]any, 
 }
 
 // connectionsFromEnv is the fallback: the active connection from .env.
-func connectionsFromEnv(proj *Project) map[string]any {
-	masked := ""
-	if proj.Env("DB_PASSWORD", "") != "" {
-		masked = dbMaskedPassword
-	}
-
-	conn := proj.Env("DB_CONNECTION", driverMySQL)
+func connectionsFromEnv(proj *laravel.Project) map[string]any {
+	settings := dbconn.EnvSettings(proj, "")
+	conn := laravel.ScalarString(settings[keyDriver])
 
 	return map[string]any{
-		"default": conn,
-		"connections": map[string]any{
-			conn: map[string]any{
-				keyDriver:     conn,
-				dbKeyHost:     proj.Env("DB_HOST", ""),
-				dbKeyPort:     proj.Env("DB_PORT", ""),
-				keyDatabase:   proj.Env("DB_DATABASE", ""),
-				dbKeyUsername: proj.Env("DB_USERNAME", ""),
-				keyPassword:   masked,
-			},
-		},
-		keyNote: "config/database.php could not be read; showing the active connection from .env.",
+		"default":     conn,
+		"connections": maskConnections(map[string]any{conn: settings}),
+		keyNote:       "config/database.php could not be read; showing the active connection from .env.",
 	}
 }
 
@@ -122,26 +110,20 @@ func maskConnections(conns map[string]any) map[string]any {
 }
 
 func dbSchema(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (toolResult, error) {
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, argString(args, "env"))
 	if err != nil {
 		return toolResult{}, err
 	}
 
-	proj.envName = argString(args, "env")
-
-	sqlDB, err := proj.openDBPinged(ctx, argString(args, keyConnection))
+	sqlDB, err := dbconn.OpenPinged(ctx, proj, argString(args, keyConnection))
 	if err != nil {
 		return toolResult{}, err
 	}
-
-	driver, schema := sqlDB.driver, sqlDB.schema
 
 	defer func() { _ = sqlDB.Close() }()
 
-	prefix := cfgStr(proj.resolveConnConfig(ctx, argString(args, keyConnection)), keyPrefix)
-
 	if table := argString(args, keyTable); table != "" {
-		detail, describeErr := describeTableWithPrefix(ctx, sqlDB.DB, driver, schema, table, prefix)
+		detail, describeErr := describeTableWithPrefix(ctx, sqlDB, table)
 		if describeErr != nil {
 			return toolResult{}, describeErr
 		}
@@ -149,37 +131,34 @@ func dbSchema(ctx context.Context, req *mcp.CallToolRequest, args map[string]any
 		return jsonResult(ctx, detail), nil
 	}
 
-	tables, err := listTables(ctx, sqlDB.DB, driver, schema)
+	tables, err := listTables(ctx, sqlDB.DB, sqlDB.Driver, sqlDB.Schema)
 	if err != nil {
 		return toolResult{}, err
 	}
 
 	return jsonResult(ctx, struct {
-		Driver string   `json:"driver"`
-		Schema string   `json:"schema"`
-		Prefix string   `json:"table_prefix,omitempty"`
-		Tables []string `json:"tables"`
-		Count  int      `json:"count"`
-	}{driver, schema, prefix, tables, len(tables)}), nil
+		Driver dbconn.Driver `json:"driver"`
+		Schema string        `json:"schema"`
+		Prefix string        `json:"table_prefix,omitempty"`
+		Tables []string      `json:"tables"`
+		Count  int           `json:"count"`
+	}{sqlDB.Driver, sqlDB.Schema, sqlDB.Prefix, tables, len(tables)}), nil
 }
 
 // describeTableWithPrefix describes table; for apps with a table prefix it
 // retries with the prefix if the bare name matched nothing.
-func describeTableWithPrefix(
-	ctx context.Context,
-	sqlDB *sql.DB,
-	driver, schema, table, prefix string,
-) (*tableDetail, error) {
-	detail, err := describeTable(ctx, sqlDB, driver, schema, table)
+func describeTableWithPrefix(ctx context.Context, sqlDB *dbconn.DB, table string) (*tableDetail, error) {
+	detail, err := describeTable(ctx, sqlDB.DB, sqlDB.Driver, sqlDB.Schema, table)
 	if err != nil {
 		return nil, err
 	}
 
+	prefix := sqlDB.Prefix
 	if prefix == "" || hasColumns(detail) || strings.HasPrefix(table, prefix) {
 		return detail, nil
 	}
 
-	prefixed, err := describeTable(ctx, sqlDB, driver, schema, prefix+table)
+	prefixed, err := describeTable(ctx, sqlDB.DB, sqlDB.Driver, sqlDB.Schema, prefix+table)
 	if err == nil && hasColumns(prefixed) {
 		return prefixed, nil
 	}
@@ -203,19 +182,17 @@ func dbQuery(ctx context.Context, req *mcp.CallToolRequest, args map[string]any)
 			"(SELECT/SHOW/EXPLAIN/DESCRIBE/WITH/PRAGMA)."), nil
 	}
 
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, argString(args, "env"))
 	if err != nil {
 		return toolResult{}, err
 	}
 
-	proj.envName = argString(args, "env")
-
-	sqlDB, err := proj.openDBPinged(ctx, argString(args, keyConnection))
+	sqlDB, err := dbconn.OpenPinged(ctx, proj, argString(args, keyConnection))
 	if err != nil {
 		return toolResult{}, err
 	}
 
-	driver := sqlDB.driver
+	driver := sqlDB.Driver
 
 	defer func() { _ = sqlDB.Close() }()
 

@@ -24,10 +24,17 @@ const (
 	shutdownTimeout   = 5 * time.Second
 )
 
-// authMiddleware enforces the bearer token (LARAVELD_TOKEN) when configured.
-// When no token is set it is a no-op, preserving the zero-config local flow.
-func authMiddleware(next http.Handler) http.Handler {
-	want := cfg.AuthToken
+// httpOptions is where serveHTTP listens and the bearer token it requires.
+type httpOptions struct {
+	addr, path string
+	// authToken, when set, is required of every client (LARAVELD_TOKEN).
+	authToken string
+}
+
+// authMiddleware enforces the bearer token want (LARAVELD_TOKEN) when
+// configured. When no token is set it is a no-op, preserving the zero-config
+// local flow.
+func authMiddleware(want string, next http.Handler) http.Handler {
 	if want == "" {
 		return next
 	}
@@ -65,15 +72,15 @@ func ensureLeadingSlash(path string) string {
 // single endpoint, with idle-session reaping. The handler exposes request
 // headers to tool handlers (header-pinned roots). Shuts down when ctx is
 // cancelled. A returned error is ready to log as-is.
-func serveHTTP(ctx context.Context, getServer func(*http.Request) *mcp.Server, addr, path string) error {
+func serveHTTP(ctx context.Context, getServer func(*http.Request) *mcp.Server, opts httpOptions) error {
 	// The SDK defaults are what we want for everything but the session TTL.
-	opts := new(mcp.StreamableHTTPOptions)
-	opts.SessionTimeout = sessionTTL
+	streamOpts := new(mcp.StreamableHTTPOptions)
+	streamOpts.SessionTimeout = sessionTTL
 
-	handler := mcp.NewStreamableHTTPHandler(getServer, opts)
+	handler := mcp.NewStreamableHTTPHandler(getServer, streamOpts)
 
 	mux := http.NewServeMux()
-	mux.Handle(path, authMiddleware(handler))
+	mux.Handle(opts.path, authMiddleware(opts.authToken, handler))
 	mux.HandleFunc("/healthz", func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		writer.WriteHeader(http.StatusOK)
@@ -82,7 +89,7 @@ func serveHTTP(ctx context.Context, getServer func(*http.Request) *mcp.Server, a
 
 	// net/http defaults for everything else; only the header timeout differs.
 	httpSrv := new(http.Server)
-	httpSrv.Addr = addr
+	httpSrv.Addr = opts.addr
 	httpSrv.Handler = mux
 	httpSrv.ReadHeaderTimeout = readHeaderTimeout
 
@@ -96,7 +103,7 @@ func serveHTTP(ctx context.Context, getServer func(*http.Request) *mcp.Server, a
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
 
-	logf("listening on http://%s%s (MCP Streamable HTTP)", addr, path)
+	logf("listening on http://%s%s (MCP Streamable HTTP)", opts.addr, opts.path)
 
 	err := httpSrv.ListenAndServe()
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {

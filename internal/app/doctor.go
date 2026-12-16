@@ -14,6 +14,9 @@ import (
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/stubbedev/laraveld/internal/laravel"
+	"github.com/stubbedev/laraveld/internal/laravel/dbconn"
 )
 
 // doctor.go runs cheap, local "why isn't this working" checks: missing
@@ -37,7 +40,7 @@ type doctorCheck struct {
 }
 
 func doctor(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (toolResult, error) {
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, liveEnv)
 	if err != nil {
 		return toolResult{}, err
 	}
@@ -49,15 +52,15 @@ func doctor(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) 
 	return jsonResult(ctx, struct {
 		Root   string        `json:"root"`
 		Checks []doctorCheck `json:"checks"`
-	}{proj.Root, checks}), nil
+	}{proj.Root(), checks}), nil
 }
 
 // doctorEnvChecks covers .env, its keys vs .env.example, APP_KEY and the
 // environment summary.
-func doctorEnvChecks(proj *Project) []doctorCheck {
+func doctorEnvChecks(proj *laravel.Project) []doctorCheck {
 	var checks []doctorCheck
 
-	_, err := os.Stat(proj.path(".env"))
+	_, err := os.Stat(proj.Path(".env"))
 	if err != nil {
 		checks = append(checks, doctorCheck{
 			doctorCheckEnvFile, statusError, ".env missing — copy .env.example, then `php artisan key:generate`",
@@ -81,13 +84,13 @@ func doctorEnvChecks(proj *Project) []doctorCheck {
 // envKeysCheck flags keys present in .env.example but absent from .env — the
 // classic "pulled a branch that added a config var" trap. No check when there
 // is no .env.example to compare against.
-func envKeysCheck(proj *Project) []doctorCheck {
-	example := proj.envFile(".env.example")
+func envKeysCheck(proj *laravel.Project) []doctorCheck {
+	example := proj.EnvFile(".env.example")
 	if len(example) == 0 {
 		return nil
 	}
 
-	env := proj.envFile(".env")
+	env := proj.EnvFile(".env")
 
 	var missing []string
 
@@ -111,13 +114,13 @@ func envKeysCheck(proj *Project) []doctorCheck {
 // doctorCacheChecks flags stale caches: a present cache file silently
 // overrides later source/.env edits in dev — the classic "my change does
 // nothing" trap.
-func doctorCacheChecks(proj *Project) []doctorCheck {
+func doctorCacheChecks(proj *laravel.Project) []doctorCheck {
 	checks := []doctorCheck{
-		cacheCheck("config", proj.path("bootstrap", "cache", "config.php"), "config:clear"),
-		cacheCheck("event", proj.path("bootstrap", "cache", "events.php"), "event:clear"),
+		cacheCheck("config", proj.Path("bootstrap", "cache", "config.php"), "config:clear"),
+		cacheCheck("event", proj.Path("bootstrap", "cache", "events.php"), "event:clear"),
 	}
 
-	routes, _ := filepath.Glob(proj.path("bootstrap", "cache", "routes*.php"))
+	routes, _ := filepath.Glob(proj.Path("bootstrap", "cache", "routes*.php"))
 	if len(routes) == 0 {
 		return append(checks, doctorCheck{"route_cache", statusOK, ""})
 	}
@@ -127,7 +130,7 @@ func doctorCacheChecks(proj *Project) []doctorCheck {
 
 // doctorSlowChecks runs the checks that wait on the network or boot PHP
 // concurrently; each writes only its own slot, keeping the report order.
-func doctorSlowChecks(ctx context.Context, proj *Project, args map[string]any) []doctorCheck {
+func doctorSlowChecks(ctx context.Context, proj *laravel.Project, args map[string]any) []doctorCheck {
 	runAudit := !has(args, "audit") || argBool(args, "audit")
 
 	var (
@@ -151,8 +154,8 @@ func doctorSlowChecks(ctx context.Context, proj *Project, args map[string]any) [
 	return slow[:]
 }
 
-func databaseCheck(ctx context.Context, proj *Project) doctorCheck {
-	dbConn, err := proj.openDB(ctx, "")
+func databaseCheck(ctx context.Context, proj *laravel.Project) doctorCheck {
+	dbConn, err := dbconn.Open(ctx, proj, "")
 	if err != nil {
 		return doctorCheck{keyDatabase, statusError, "could not open connection: " + err.Error()}
 	}
@@ -169,8 +172,8 @@ func databaseCheck(ctx context.Context, proj *Project) doctorCheck {
 // migrationsCheck flags pending migrations: the actual DB schema lags what the
 // migrations define — the classic "table/column doesn't exist" after pulling a
 // branch.
-func migrationsCheck(ctx context.Context, proj *Project) doctorCheck {
-	out, err := proj.runArtisan(ctx, "migrate:status")
+func migrationsCheck(ctx context.Context, proj *laravel.Project) doctorCheck {
+	out, err := proj.Artisan(ctx, "migrate:status")
 	if err != nil {
 		return doctorCheck{
 			doctorCheckMigrations, statusSkip, "could not run migrate:status (needs php + a reachable DB)",
@@ -221,19 +224,19 @@ func cacheCheck(label, path, clearCmd string) doctorCheck {
 // auditCheck runs `composer audit` against composer.lock and summarizes any
 // advisories. composer exits non-zero when advisories exist, but still prints
 // the JSON on stdout, so the exit code is ignored.
-func auditCheck(ctx context.Context, proj *Project) doctorCheck {
+func auditCheck(ctx context.Context, proj *laravel.Project) doctorCheck {
 	_, err := exec.LookPath("composer")
 	if err != nil {
 		return doctorCheck{doctorCheckAudit, statusSkip, "composer not on PATH"}
 	}
 
-	_, err = os.Stat(proj.path("composer.lock"))
+	_, err = os.Stat(proj.Path("composer.lock"))
 	if err != nil {
 		return doctorCheck{doctorCheckAudit, statusSkip, "no composer.lock"}
 	}
 
 	cmd := exec.CommandContext(ctx, "composer", "audit", "--locked", "--format=json", "--no-interaction")
-	cmd.Dir = proj.Root
+	cmd.Dir = proj.Root()
 	out, _ := cmd.Output()
 
 	names, ok := parseAuditAdvisories(out)

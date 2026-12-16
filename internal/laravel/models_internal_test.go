@@ -1,24 +1,26 @@
-package app
+package laravel
 
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/stubbedev/laraveld/internal/testfs"
 )
 
 func TestScanModels(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	mkdir(t, filepath.Join(dir, "app", "Http", "Models"))
-	mkdir(t, filepath.Join(dir, "app", "Modules", "Billing", "Models"))
+	testfs.Mkdir(t, filepath.Join(dir, "app", "Http", "Models"))
+	testfs.Mkdir(t, filepath.Join(dir, "app", "Modules", "Billing", "Models"))
 
 	writeUserAndInvoiceModels(t, dir)
 
 	checkUserModel(t, mustFindModel(t, scanModelsByName(dir), "User"))
 
 	// Laravel 11 casts() method form.
-	mkdir(t, filepath.Join(dir, "app", "Models"))
-	write(t, filepath.Join(dir, "app", "Models", "Payment.php"), `<?php
+	testfs.Mkdir(t, filepath.Join(dir, "app", "Models"))
+	testfs.Write(t, filepath.Join(dir, "app", "Models", "Payment.php"), `<?php
 namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 class Payment extends Model
@@ -54,7 +56,7 @@ func writeUserAndInvoiceModels(t *testing.T, dir string) {
 	t.Helper()
 
 	// Braceless namespace, $-sigil properties, chained relation.
-	write(t, filepath.Join(dir, "app", "Http", "Models", "User.php"), `<?php
+	testfs.Write(t, filepath.Join(dir, "app", "Http", "Models", "User.php"), `<?php
 namespace App\Http\Models;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 class User extends Authenticatable
@@ -69,7 +71,7 @@ class User extends Authenticatable
 }
 `)
 	// Modular app, different folder, belongsTo.
-	write(t, filepath.Join(dir, "app", "Modules", "Billing", "Models", "Invoice.php"), `<?php
+	testfs.Write(t, filepath.Join(dir, "app", "Modules", "Billing", "Models", "Invoice.php"), `<?php
 namespace App\Modules\Billing\Models;
 use App\Http\Models\BaseModel;
 class Invoice extends BaseModel
@@ -84,16 +86,16 @@ class Invoice extends BaseModel
 }
 
 // scanModelsByName scans a fresh project at dir and indexes models by name.
-func scanModelsByName(dir string) map[string]modelInfo {
-	got := map[string]modelInfo{}
-	for _, info := range newProject(dir).scanModels() {
+func scanModelsByName(dir string) map[string]Model {
+	got := map[string]Model{}
+	for _, info := range testProject(dir).Models() {
 		got[info.Name] = info
 	}
 
 	return got
 }
 
-func mustFindModel(t *testing.T, got map[string]modelInfo, name string) modelInfo {
+func mustFindModel(t *testing.T, got map[string]Model, name string) Model {
 	t.Helper()
 
 	info, found := got[name]
@@ -104,7 +106,7 @@ func mustFindModel(t *testing.T, got map[string]modelInfo, name string) modelInf
 	return info
 }
 
-func checkUserModel(t *testing.T, user modelInfo) {
+func checkUserModel(t *testing.T, user Model) {
 	t.Helper()
 
 	if user.Class != "App\\Http\\Models\\User" {
@@ -134,8 +136,8 @@ func TestScanModelsNewerSyntaxIsPartial(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	mkdir(t, filepath.Join(dir, "app", "Models"))
-	write(t, filepath.Join(dir, "app", "Models", "Order.php"), `<?php
+	testfs.Mkdir(t, filepath.Join(dir, "app", "Models"))
+	testfs.Write(t, filepath.Join(dir, "app", "Models", "Order.php"), `<?php
 namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 class Order extends Model
@@ -143,7 +145,7 @@ class Order extends Model
     protected $table = 'orders';
 }
 `)
-	write(t, filepath.Join(dir, "app", "Models", "Product.php"), `<?php
+	testfs.Write(t, filepath.Join(dir, "app", "Models", "Product.php"), `<?php
 namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 class Product extends Model

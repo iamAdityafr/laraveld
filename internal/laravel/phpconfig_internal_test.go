@@ -1,19 +1,20 @@
-package app
+package laravel
 
 import (
-	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/stubbedev/laraveld/internal/testfs"
 )
 
 func TestConfigEval(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	mkdir(t, filepath.Join(dir, "config"))
-	write(t, filepath.Join(dir, ".env"), "APP_NAME=\"Acme\"\nDB_PORT=5544\nDEBUG_FLAG=true\n")
-	write(t, filepath.Join(dir, "config", "app.php"), `<?php
+	testfs.Mkdir(t, filepath.Join(dir, "config"))
+	testfs.Write(t, filepath.Join(dir, ".env"), "APP_NAME=\"Acme\"\nDB_PORT=5544\nDEBUG_FLAG=true\n")
+	testfs.Write(t, filepath.Join(dir, "config", "app.php"), `<?php
 return [
     'name' => env('APP_NAME', 'Laravel'),
     'fallback' => env('MISSING', 'def'),
@@ -27,11 +28,11 @@ return [
 ];
 `)
 
-	proj := newProject(dir)
+	proj := testProject(dir)
 
-	val, found, err := proj.config("app.name")
-	if err != nil || !found || val != "Acme" {
-		t.Fatalf("app.name: got %v found=%v err=%v", val, found, err)
+	cv, err := proj.Config("app.name")
+	if err != nil || !cv.Found || cv.Value != "Acme" {
+		t.Fatalf("app.name: got %v found=%v err=%v", cv.Value, cv.Found, err)
 	}
 
 	want := map[string]any{
@@ -44,12 +45,12 @@ return [
 		"storage":    filepath.Join(dir, "storage", "framework"), // storage_path
 	}
 	for key, wantVal := range want {
-		if got, _, _ := proj.config("app." + key); !reflect.DeepEqual(got, wantVal) {
-			t.Errorf("app.%s = %#v, want %#v", key, got, wantVal)
+		if got, _ := proj.Config("app." + key); !reflect.DeepEqual(got.Value, wantVal) {
+			t.Errorf("app.%s = %#v, want %#v", key, got.Value, wantVal)
 		}
 	}
 
-	if _, found, _ := proj.config("app.does.not.exist"); found {
+	if cv, _ := proj.Config("app.does.not.exist"); cv.Found {
 		t.Error("missing key should not be found")
 	}
 }
@@ -58,36 +59,23 @@ func TestEvalLossyDetection(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	mkdir(t, filepath.Join(dir, "config"))
-	write(t, filepath.Join(dir, "config", "static.php"), `<?php return ['a' => 1, 'b' => 2];`)
-	write(t, filepath.Join(dir, "config", "dynamic.php"), `<?php $extra = []; return ['a' => 1, ...$extra];`)
-	proj := newProject(dir)
+	testfs.Mkdir(t, filepath.Join(dir, "config"))
+	testfs.Write(t, filepath.Join(dir, "config", "static.php"), `<?php return ['a' => 1, 'b' => 2];`)
+	testfs.Write(t, filepath.Join(dir, "config", "dynamic.php"), `<?php $extra = []; return ['a' => 1, ...$extra];`)
+	proj := testProject(dir)
 
-	if _, _, _ = proj.config("static.a"); proj.evalLossy {
+	if cv, _ := proj.Config("static.a"); cv.Lossy {
 		t.Error("static config should not be lossy")
 	}
 
-	if _, _, _ = proj.config("dynamic.a"); !proj.evalLossy {
+	if cv, _ := proj.Config("dynamic.a"); !cv.Lossy {
 		t.Error("config with a spread must be flagged lossy (so the PHP fallback runs)")
 	}
 }
 
-func mkdir(t *testing.T, p string) {
-	t.Helper()
-
-	err := os.MkdirAll(p, 0o750)
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
-func write(t *testing.T, p, content string) {
-	t.Helper()
-
-	err := os.WriteFile(p, []byte(content), 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
+// testProject is a Project on dir's live environment with a fresh cache.
+func testProject(dir string) *Project {
+	return New(dir, Options{EnvName: "", PHPBin: "", Cache: nil})
 }
 
 // Syntax past the parser's 8.1 grammar must mark the eval lossy so the config
@@ -112,18 +100,16 @@ func TestConfigNewerSyntaxIsLossy(t *testing.T) {
 			t.Parallel()
 
 			dir := t.TempDir()
-			mkdir(t, filepath.Join(dir, "config"))
-			write(t, filepath.Join(dir, "config", "app.php"), test.src)
+			testfs.Mkdir(t, filepath.Join(dir, "config"))
+			testfs.Write(t, filepath.Join(dir, "config", "app.php"), test.src)
 
-			proj := newProject(dir)
-
-			_, _, err := proj.config("app.name")
+			cv, err := testProject(dir).Config("app.name")
 			if err != nil {
 				t.Fatalf("config: %v", err)
 			}
 
-			if proj.evalLossy != test.lossy {
-				t.Errorf("evalLossy = %v, want %v", proj.evalLossy, test.lossy)
+			if cv.Lossy != test.lossy {
+				t.Errorf("Lossy = %v, want %v", cv.Lossy, test.lossy)
 			}
 		})
 	}
@@ -135,13 +121,13 @@ func TestConfigStockExpressions(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	mkdir(t, filepath.Join(dir, "config"))
-	write(
+	testfs.Mkdir(t, filepath.Join(dir, "config"))
+	testfs.Write(
 		t,
 		filepath.Join(dir, ".env"),
 		"APP_NAME=\"My App\"\nAPP_ENV=local\nLOG_STACK=single,daily\nAPP_URL=https://shop.test:8443/\n",
 	)
-	write(t, filepath.Join(dir, "config", "stock.php"), `<?php
+	testfs.Write(t, filepath.Join(dir, "config", "stock.php"), `<?php
 use Illuminate\Support\Str;
 return [
     'cache_prefix' => env('CACHE_PREFIX', Str::slug((string) env('APP_NAME', 'laravel')).'-cache-'),
@@ -157,12 +143,12 @@ return [
 ];
 `)
 
-	proj := newProject(dir)
+	proj := testProject(dir)
 
 	want := map[string]any{
 		"cache_prefix": "my-app-cache-",
 		"redis_prefix": "my_app_database_",
-		"log_stack":    []any{driverSingle, driverDaily},
+		"log_stack":    []any{"single", "daily"},
 		"url":          "https://shop.test:8443/storage",
 		"host":         "shop.test",
 		"options":      map[string]any{"keep": "x"},
@@ -172,20 +158,20 @@ return [
 		"missing":      "pre--post",
 	}
 	for key, wantVal := range want {
-		got, found, err := proj.config("stock." + key)
-		if err != nil || !found {
-			t.Errorf("stock.%s: found=%v err=%v", key, found, err)
+		got, err := proj.Config("stock." + key)
+		if err != nil || !got.Found {
+			t.Errorf("stock.%s: found=%v err=%v", key, got.Found, err)
 
 			continue
 		}
 
-		if !reflect.DeepEqual(got, wantVal) {
-			t.Errorf("stock.%s = %#v, want %#v", key, got, wantVal)
+		if !reflect.DeepEqual(got.Value, wantVal) {
+			t.Errorf("stock.%s = %#v, want %#v", key, got.Value, wantVal)
 		}
-	}
 
-	if proj.evalLossy {
-		t.Error("evalLossy = true, want every stock expression resolved statically")
+		if got.Lossy {
+			t.Errorf("stock.%s: Lossy = true, want every stock expression resolved statically", key)
+		}
 	}
 }
 
@@ -193,18 +179,20 @@ func TestConfigUnknownExpressionIsLossy(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	mkdir(t, filepath.Join(dir, "config"))
-	write(t, filepath.Join(dir, "config", "app.php"), `<?php return ['tz' => Carbon::now()->timezoneName, 'b' => 'c'];`)
+	testfs.Mkdir(t, filepath.Join(dir, "config"))
+	testfs.Write(
+		t,
+		filepath.Join(dir, "config", "app.php"),
+		`<?php return ['tz' => Carbon::now()->timezoneName, 'b' => 'c'];`,
+	)
 
-	proj := newProject(dir)
-
-	_, _, err := proj.config("app.b")
+	cv, err := testProject(dir).Config("app.b")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if !proj.evalLossy {
-		t.Error("evalLossy = false for a method call, want true")
+	if !cv.Lossy {
+		t.Error("Lossy = false for a method call, want true")
 	}
 }
 

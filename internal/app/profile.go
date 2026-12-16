@@ -14,6 +14,9 @@ import (
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/stubbedev/laraveld/internal/laravel"
+	"github.com/stubbedev/laraveld/internal/laravel/dbconn"
 )
 
 // profile.go reads per-request profiling that Laravel profilers persist to disk
@@ -79,7 +82,7 @@ type profileFileSource struct {
 }
 
 func profile(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (toolResult, error) {
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, liveEnv)
 	if err != nil {
 		return toolResult{}, err
 	}
@@ -111,28 +114,28 @@ func profile(ctx context.Context, req *mcp.CallToolRequest, args map[string]any)
 
 // detectProfileSource prefers file-based profilers (cheap), else falls back to
 // Telescope, which records the same data in the database when installed.
-func detectProfileSource(proj *Project) string {
+func detectProfileSource(proj *laravel.Project) string {
 	switch {
-	case hasProfileData(proj.path("storage", sourceClockwork), clockworkKeep):
+	case hasProfileData(proj.Path("storage", sourceClockwork), clockworkKeep):
 		return sourceClockwork
-	case hasProfileData(proj.path("storage", sourceDebugbar), debugbarKeep):
+	case hasProfileData(proj.Path("storage", sourceDebugbar), debugbarKeep):
 		return sourceDebugbar
 	default:
 		return sourceTelescope
 	}
 }
 
-func profileFileSourceFor(proj *Project, source string) (profileFileSource, bool) {
+func profileFileSourceFor(proj *laravel.Project, source string) (profileFileSource, bool) {
 	switch source {
 	case sourceClockwork:
 		return profileFileSource{
-			dir:   proj.path("storage", sourceClockwork),
+			dir:   proj.Path("storage", sourceClockwork),
 			keep:  clockworkKeep,
 			parse: parseClockwork,
 		}, true
 	case sourceDebugbar:
 		return profileFileSource{
-			dir:   proj.path("storage", sourceDebugbar),
+			dir:   proj.Path("storage", sourceDebugbar),
 			keep:  debugbarKeep,
 			parse: parseDebugbar,
 		}, true
@@ -173,13 +176,13 @@ func profileResult(ctx context.Context, source string, reqs []profileReq) toolRe
 // profileTelescope builds the same per-request profile from Telescope's
 // telescope_entries (no Clockwork/Debugbar needed): the `request` entry gives
 // timing, and the `query` entries for that batch give the query breakdown + N+1.
-func profileTelescope(ctx context.Context, proj *Project, args map[string]any, limit int) (toolResult, error) {
-	dbConn, err := proj.openDBPinged(ctx, proj.telescopeConn(args))
+func profileTelescope(ctx context.Context, proj *laravel.Project, args map[string]any, limit int) (toolResult, error) {
+	dbConn, err := dbconn.OpenPinged(ctx, proj, telescopeConn(proj, args))
 	if err != nil {
 		return toolResult{}, err
 	}
 
-	driver := dbConn.driver
+	driver := dbConn.Driver
 	defer func() { _ = dbConn.Close() }()
 
 	if !telescopeAvailable(ctx, dbConn.DB) {
@@ -200,8 +203,10 @@ func profileTelescope(ctx context.Context, proj *Project, args map[string]any, l
 
 // telescopeRequestProfiles reads the newest `request` entries and attaches each
 // one's query breakdown. Empty when Telescope has recorded no requests yet.
-func telescopeRequestProfiles(ctx context.Context, dbConn *sql.DB, driver string, limit int) ([]profileReq, error) {
-	reqRows, err := queryRows(ctx, dbConn, rebind(driver,
+func telescopeRequestProfiles(
+	ctx context.Context, dbConn *sql.DB, driver dbconn.Driver, limit int,
+) ([]profileReq, error) {
+	reqRows, err := queryRows(ctx, dbConn, driver.Rebind(
 		"SELECT batch_id, content FROM telescope_entries WHERE type = 'request' ORDER BY sequence DESC LIMIT ?"), limit)
 	if err != nil {
 		return nil, err
@@ -228,8 +233,8 @@ func telescopeRequestProfiles(ctx context.Context, dbConn *sql.DB, driver string
 		reqs = append(reqs, profileReq{
 			Source:     sourceTelescope,
 			ID:         batch,
-			Method:     asStr(content["method"]),
-			URI:        asStr(content["uri"]),
+			Method:     laravel.ScalarString(content["method"]),
+			URI:        laravel.ScalarString(content["uri"]),
 			Status:     content["response_status"],
 			DurationMs: asFloat(content["duration"]),
 			Queries:    summarizeQueries(raws[batch]),
@@ -242,7 +247,7 @@ func telescopeRequestProfiles(ctx context.Context, dbConn *sql.DB, driver string
 // telescopeBatchQueries pulls every query for the given batches in one go,
 // grouped per batch (= per request).
 func telescopeBatchQueries(
-	ctx context.Context, dbConn *sql.DB, driver string, batches []string,
+	ctx context.Context, dbConn *sql.DB, driver dbconn.Driver, batches []string,
 ) (map[string][]rawQuery, error) {
 	placeholders := strings.TrimRight(strings.Repeat("?,", len(batches)), ",")
 
@@ -251,8 +256,7 @@ func telescopeBatchQueries(
 		qargs[i] = batch
 	}
 
-	qRows, err := queryRows(ctx, dbConn, rebind(
-		driver,
+	qRows, err := queryRows(ctx, dbConn, driver.Rebind(
 		"SELECT batch_id, content FROM telescope_entries WHERE type = 'query' AND batch_id IN ("+placeholders+")",
 	), qargs...)
 	if err != nil {
@@ -265,7 +269,7 @@ func telescopeBatchQueries(
 		batch := fmt.Sprint(row[0])
 		content := asMap(decodeMaybe(fmt.Sprint(row[1])))
 		// telescope time is ms
-		raws[batch] = append(raws[batch], rawQuery{asStr(content["sql"]), asFloat(content["time"])})
+		raws[batch] = append(raws[batch], rawQuery{laravel.ScalarString(content["sql"]), asFloat(content["time"])})
 	}
 
 	return raws, nil
@@ -347,14 +351,17 @@ func parseClockwork(data []byte) (profileReq, bool) {
 
 	for _, query := range asArr(doc["databaseQueries"]) {
 		qm := asMap(query)
-		raws = append(raws, rawQuery{asStr(qm["query"]), asFloat(qm["duration"])}) // clockwork duration is ms
+		raws = append(
+			raws,
+			rawQuery{laravel.ScalarString(qm["query"]), asFloat(qm["duration"])},
+		) // clockwork duration is ms
 	}
 
 	return profileReq{
 		Source:     sourceClockwork,
-		ID:         asStr(doc["id"]),
-		Method:     asStr(doc["method"]),
-		URI:        asStr(doc["uri"]),
+		ID:         laravel.ScalarString(doc["id"]),
+		Method:     laravel.ScalarString(doc["method"]),
+		URI:        laravel.ScalarString(doc["uri"]),
 		Status:     doc["responseStatus"],
 		DurationMs: asFloat(doc["responseDuration"]),
 		Queries:    summarizeQueries(raws),
@@ -377,14 +384,17 @@ func parseDebugbar(data []byte) (profileReq, bool) {
 
 	for _, stmt := range asArr(asMap(doc["queries"])["statements"]) {
 		sm := asMap(stmt)
-		raws = append(raws, rawQuery{asStr(sm["sql"]), asFloat(sm["duration"]) * msPerSecond}) // seconds → ms
+		raws = append(
+			raws,
+			rawQuery{laravel.ScalarString(sm["sql"]), asFloat(sm["duration"]) * msPerSecond},
+		) // seconds → ms
 	}
 
 	return profileReq{
 		Source:     sourceDebugbar,
-		ID:         asStr(meta["id"]),
-		Method:     asStr(meta["method"]),
-		URI:        asStr(meta["uri"]),
+		ID:         laravel.ScalarString(meta["id"]),
+		Method:     laravel.ScalarString(meta["method"]),
+		URI:        laravel.ScalarString(meta["uri"]),
 		Status:     nil,
 		DurationMs: asFloat(asMap(doc["time"])["duration"]) * msPerSecond, // debugbar time is seconds
 		Queries:    summarizeQueries(raws),
@@ -470,18 +480,6 @@ func slowestQueries(raws []rawQuery) []slowQ {
 }
 
 // ── any-shaped JSON helpers ──────────────────────────────────────────────────
-
-func asStr(value any) string {
-	if value == nil {
-		return ""
-	}
-
-	if s, ok := value.(string); ok {
-		return s
-	}
-
-	return fmt.Sprint(value)
-}
 
 // asFloat reads a number that may arrive as a JSON number or, as Telescope
 // writes query times (number_format), a numeric string.

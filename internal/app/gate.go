@@ -74,8 +74,8 @@ func buildRegistry() *toolRegistry {
 }
 
 // newServer builds one session's mcp.Server with the full Laravel tool set
-// exposed up front.
-func newServer() *mcp.Server {
+// exposed up front, every call served with env.
+func newServer(env toolEnv) *mcp.Server {
 	// The SDK defaults are what we want for everything but the instructions.
 	opts := new(mcp.ServerOptions)
 	opts.Instructions = serverInstructions
@@ -92,7 +92,7 @@ func newServer() *mcp.Server {
 		opts,
 	)
 	for _, def := range loadTools().tools {
-		srv.AddTool(toolFromDef(def), dispatchCall)
+		srv.AddTool(toolFromDef(def), env.dispatchCall)
 	}
 
 	return srv

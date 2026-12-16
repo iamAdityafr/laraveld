@@ -4,22 +4,34 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stubbedev/laraveld/internal/laravel"
+	"github.com/stubbedev/laraveld/internal/testfs"
 )
+
+// testProject is a Project on dir's live environment with a fresh cache.
+func testProject(dir string) *laravel.Project {
+	return laravel.New(dir, laravel.Options{EnvName: "", PHPBin: "", Cache: nil})
+}
 
 func TestResolveActionFile(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	write(t, filepath.Join(dir, "composer.json"), `{"autoload":{"psr-4":{"App\\":"app/","App\\Http\\":"app/Http/"}}}`)
-	mkdir(t, filepath.Join(dir, "app", "Http", "Controllers"))
-	write(
+	testfs.Write(
+		t,
+		filepath.Join(dir, "composer.json"),
+		`{"autoload":{"psr-4":{"App\\":"app/","App\\Http\\":"app/Http/"}}}`,
+	)
+	testfs.Mkdir(t, filepath.Join(dir, "app", "Http", "Controllers"))
+	testfs.Write(
 		t,
 		filepath.Join(dir, "app", "Http", "Controllers", "FooController.php"),
 		"<?php\nclass FooController {\n    public function index() {}\n    public function __invoke() {}\n}\n",
 	)
 
-	proj := newProject(dir)
-	psr4 := proj.psr4Map()
+	proj := testProject(dir)
+	psr4 := psr4Map(proj)
 
 	cases := map[string]string{
 		// Longest prefix App\Http\ wins.
@@ -30,7 +42,7 @@ func TestResolveActionFile(t *testing.T) {
 		`App\Nope\MissingController@x`:       "", // no such file
 	}
 	for action, want := range cases {
-		if got := proj.resolveActionFile(psr4, action); got != want {
+		if got := resolveActionFile(proj, psr4, action); got != want {
 			t.Errorf("resolveActionFile(%q) = %q, want %q", action, got, want)
 		}
 	}
@@ -42,17 +54,17 @@ func TestResolveActionFilePSR4List(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	write(t, filepath.Join(dir, "composer.json"), `{"autoload":{"psr-4":{"App\\":["src/","app/"]}}}`)
-	mkdir(t, filepath.Join(dir, "app", "Http"))
-	write(
+	testfs.Write(t, filepath.Join(dir, "composer.json"), `{"autoload":{"psr-4":{"App\\":["src/","app/"]}}}`)
+	testfs.Mkdir(t, filepath.Join(dir, "app", "Http"))
+	testfs.Write(
 		t,
 		filepath.Join(dir, "app", "Http", "BarController.php"),
 		"<?php\nclass BarController {\n    public function show() {}\n}\n",
 	)
 
-	proj := newProject(dir)
+	proj := testProject(dir)
 
-	got := proj.resolveActionFile(proj.psr4Map(), `App\Http\BarController@show`)
+	got := resolveActionFile(proj, psr4Map(proj), `App\Http\BarController@show`)
 	if want := "app/Http/BarController.php:3"; got != want {
 		t.Errorf("resolveActionFile = %q, want %q", got, want)
 	}
@@ -75,12 +87,12 @@ func TestTruncateUTF8(t *testing.T) {
 func TestResolveLossyConfigFallsBackToStatic(t *testing.T) {
 	t.Parallel()
 
-	proj := newProject(t.TempDir()) // no artisan here, so the PHP fallback fails
-	proj.evalLossy = true
+	proj := testProject(t.TempDir()) // no artisan here, so the PHP fallback fails
+	static := laravel.ConfigValue{Value: "Static", Found: true, Lossy: true}
 
-	val, found, note := proj.resolveLossyConfig(t.Context(), "app.name", "Static", true)
-	if val != "Static" || !found {
-		t.Errorf("resolveLossyConfig = %v, %v; want the static value", val, found)
+	got, note := resolveLossyConfig(t.Context(), proj, "app.name", static)
+	if got != static {
+		t.Errorf("resolveLossyConfig = %+v; want the static value", got)
 	}
 
 	if !strings.Contains(note, "config/app.php") {

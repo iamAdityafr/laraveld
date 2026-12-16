@@ -2,34 +2,6 @@ package app
 
 import "testing"
 
-func TestParseDotEnv(t *testing.T) {
-	t.Parallel()
-
-	content := "APP_NAME=Laravel\n" +
-		"# comment\n" +
-		"DB_PASSWORD=\"se cret\"\n" +
-		"DB_DATABASE='mydb'\n" +
-		"EMPTY=\n" +
-		"NOEQ\n"
-	env := parseDotEnv([]byte(content))
-
-	checks := map[string]string{
-		"APP_NAME":    "Laravel",
-		"DB_PASSWORD": "se cret",
-		"DB_DATABASE": "mydb",
-		"EMPTY":       "",
-	}
-	for k, want := range checks {
-		if env[k] != want {
-			t.Errorf("env[%q] = %q, want %q", k, env[k], want)
-		}
-	}
-
-	if _, ok := env["NOEQ"]; ok {
-		t.Error("NOEQ should be skipped")
-	}
-}
-
 func TestParseLogEntries(t *testing.T) {
 	t.Parallel()
 

@@ -17,6 +17,8 @@ import (
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/stubbedev/laraveld/internal/laravel"
 )
 
 // noOutput stands in for an empty artisan/tinker result, so the caller can
@@ -24,12 +26,12 @@ import (
 const noOutput = "(no output)"
 
 func routes(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (toolResult, error) {
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, liveEnv)
 	if err != nil {
 		return toolResult{}, err
 	}
 
-	out, err := proj.runArtisan(ctx, "route:list", "--json")
+	out, err := proj.Artisan(ctx, "route:list", "--json")
 	if err != nil {
 		return toolResult{}, err
 	}
@@ -46,9 +48,9 @@ func routes(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) 
 	// Best-effort: resolve each controller action to a clickable file:line so the
 	// caller can jump straight to the handler. Closures/unresolvable actions are
 	// left untouched.
-	psr4 := proj.psr4Map()
+	psr4 := psr4Map(proj)
 	for _, route := range all {
-		if loc := proj.resolveActionFile(psr4, fmt.Sprint(route["action"])); loc != "" {
+		if loc := resolveActionFile(proj, psr4, fmt.Sprint(route["action"])); loc != "" {
 			route["action_file"] = loc
 		}
 	}
@@ -122,8 +124,8 @@ type composerManifest struct {
 
 // psr4Map reads composer.json's PSR-4 autoload prefixes (both autoload and
 // autoload-dev) into namespace-prefix → relative dirs. Empty on any error.
-func (p *Project) psr4Map() map[string]psr4Dirs {
-	raw, err := os.ReadFile(p.path("composer.json"))
+func psr4Map(p *laravel.Project) map[string]psr4Dirs {
+	raw, err := os.ReadFile(p.Path("composer.json"))
 	if err != nil {
 		return nil
 	}
@@ -143,7 +145,7 @@ func (p *Project) psr4Map() map[string]psr4Dirs {
 // resolveActionFile maps a route action ("App\\Http\\Controllers\\X@method" or
 // an invokable "App\\Http\\Controllers\\X") to "relative/path.php:line" using the
 // PSR-4 map. Returns "" for closures or anything it can't resolve.
-func (p *Project) resolveActionFile(psr4 map[string]psr4Dirs, action string) string {
+func resolveActionFile(p *laravel.Project, psr4 map[string]psr4Dirs, action string) string {
 	if action == "" || !strings.Contains(action, "\\") {
 		return ""
 	}
@@ -163,12 +165,12 @@ func (p *Project) resolveActionFile(psr4 map[string]psr4Dirs, action string) str
 	for _, dir := range psr4[prefix] {
 		rel := filepath.Join(dir, file)
 
-		info, err := os.Stat(p.path(rel))
+		info, err := os.Stat(p.Path(rel))
 		if err != nil || info.IsDir() {
 			continue
 		}
 
-		if line := scanFuncLine(p.path(rel), method); line > 0 {
+		if line := scanFuncLine(p.Path(rel), method); line > 0 {
 			return rel + ":" + strconv.Itoa(line)
 		}
 
@@ -221,7 +223,7 @@ func configFileOf(key string) string {
 }
 
 func configValue(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (toolResult, error) {
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, liveEnv)
 	if err != nil {
 		return toolResult{}, err
 	}
@@ -233,7 +235,7 @@ func configValue(ctx context.Context, req *mcp.CallToolRequest, args map[string]
 				"or a file name like \"app\" for the whole file."), nil
 	}
 
-	val, found, err := proj.config(key)
+	static, err := proj.Config(key)
 	if errors.Is(err, fs.ErrNotExist) {
 		// No such config file: the same answer as an unset key, plus what
 		// does exist so the next call can get it right.
@@ -245,12 +247,12 @@ func configValue(ctx context.Context, req *mcp.CallToolRequest, args map[string]
 		return toolResult{}, err
 	}
 
-	val, found, note := proj.resolveLossyConfig(ctx, key, val, found)
-	if !found {
+	resolved, note := resolveLossyConfig(ctx, proj, key, static)
+	if !resolved.Found {
 		return textResult(fmt.Sprintf("config(%q) is not set.", key)), nil
 	}
 
-	res := jsonResult(ctx, redactConfigValue(key, val))
+	res := jsonResult(ctx, redactConfigValue(key, resolved.Value))
 	if note != "" {
 		res.Content = append(res.Content, contentBlock{Type: contentText, Text: note})
 	}
@@ -259,8 +261,8 @@ func configValue(ctx context.Context, req *mcp.CallToolRequest, args map[string]
 }
 
 // configListing answers with the app's config files and a note.
-func configListing(ctx context.Context, proj *Project, note string) toolResult {
-	files, err := proj.configFiles()
+func configListing(ctx context.Context, proj *laravel.Project, note string) toolResult {
+	files, err := proj.ConfigFiles()
 	if err != nil {
 		files = []string{} // no config dir: an empty listing still answers the question
 	}
@@ -272,17 +274,22 @@ func configListing(ctx context.Context, proj *Project, note string) toolResult {
 // dynamic constructs (array spreads, etc.), rather than returning a partial
 // answer. When PHP can't run, the static value is still the best answer
 // available, returned with a note saying so.
-func (p *Project) resolveLossyConfig(ctx context.Context, key string, val any, found bool) (any, bool, string) {
-	if !p.evalLossy {
-		return val, found, ""
+func resolveLossyConfig(
+	ctx context.Context,
+	proj *laravel.Project,
+	key string,
+	static laravel.ConfigValue,
+) (laravel.ConfigValue, string) {
+	if !static.Lossy {
+		return static, ""
 	}
 
-	phpVal, phpFound, phpErr := p.configViaPHP(ctx, key)
+	viaPHP, phpErr := proj.ConfigViaPHP(ctx, key)
 	if phpErr == nil {
-		return phpVal, phpFound, ""
+		return viaPHP, ""
 	}
 
-	return val, found, fmt.Sprintf(
+	return static, fmt.Sprintf(
 		"Read statically: config/%s.php uses dynamic constructs or PHP syntax newer than 8.1, "+
 			"so parts of this value may be missing. PHP could not resolve it (%v); "+
 			"make sure `php` runs in the app (LARAVELD_PHP) for the exact value.",
@@ -309,7 +316,7 @@ func redactConfigValue(key string, val any) any {
 var errRouteNotFound = errors.New("not found")
 
 func absoluteURL(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (toolResult, error) {
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, liveEnv)
 	if err != nil {
 		return toolResult{}, err
 	}
@@ -317,7 +324,7 @@ func absoluteURL(ctx context.Context, req *mcp.CallToolRequest, args map[string]
 	base := strings.TrimRight(proj.Env("APP_URL", "http://localhost"), "/")
 
 	if name := argString(args, "route"); name != "" {
-		out, rerr := proj.runArtisan(ctx, "route:list", "--json")
+		out, rerr := proj.Artisan(ctx, "route:list", "--json")
 		if rerr != nil {
 			return toolResult{}, rerr
 		}
@@ -412,12 +419,12 @@ func docsQueries(args map[string]any) []string {
 // optionally narrowed to `packages`. Docs search works without a Laravel
 // project, so any failure here just means no package context.
 func docsPackages(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) []docsPackage {
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, liveEnv)
 	if err != nil {
 		return nil
 	}
 
-	lock, err := proj.composerLock()
+	lock, err := proj.ComposerLock()
 	if err != nil {
 		return nil
 	}
@@ -429,7 +436,7 @@ func docsPackages(ctx context.Context, req *mcp.CallToolRequest, args map[string
 
 	var packages []docsPackage
 
-	for _, lockPkg := range lock.all() {
+	for _, lockPkg := range lock.All() {
 		if len(filter) > 0 && !filter[lockPkg.Name] {
 			continue
 		}
@@ -444,7 +451,12 @@ func docsPackages(ctx context.Context, req *mcp.CallToolRequest, args map[string
 
 // fetchDocs posts one search to the docs API and returns its response body.
 func fetchDocs(ctx context.Context, body []byte) (string, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.DocsURL+"/api/docs", bytes.NewReader(body))
+	env, err := toolEnvFromCtx(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, env.cfg.DocsURL+"/api/docs", bytes.NewReader(body))
 	if err != nil {
 		return "", fmt.Errorf("build docs search request: %w", err)
 	}
@@ -530,12 +542,12 @@ func artisan(ctx context.Context, req *mcp.CallToolRequest, args map[string]any)
 		)), nil
 	}
 
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, liveEnv)
 	if err != nil {
 		return toolResult{}, err
 	}
 
-	out, err := proj.runArtisan(ctx, slices.Concat([]string{command}, argStrSlice(args, "args"))...)
+	out, err := proj.Artisan(ctx, slices.Concat([]string{command}, argStrSlice(args, "args"))...)
 	if err != nil {
 		return toolResult{}, err
 	}
@@ -553,18 +565,18 @@ func tinker(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) 
 		return toolResult{}, errCodeRequired
 	}
 
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, liveEnv)
 	if err != nil {
 		return toolResult{}, err
 	}
 
-	if !proj.hasPackage("laravel/tinker") {
+	if !proj.HasPackage("laravel/tinker") {
 		return toolErrResult(
 			"laravel/tinker is not installed. Install it (composer require --dev laravel/tinker) to use this tool.",
 		), nil
 	}
 
-	out, err := proj.runArtisan(ctx, "tinker", "--execute="+code)
+	out, err := proj.Artisan(ctx, "tinker", "--execute="+code)
 	if err != nil {
 		return toolResult{}, err
 	}

@@ -1,9 +1,11 @@
-package app
+package laravel
 
 import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/stubbedev/laraveld/internal/testfs"
 )
 
 // makeApp writes a minimal Laravel-ish app with a given app name and one
@@ -11,11 +13,11 @@ import (
 func makeApp(t *testing.T, name, pkg string) string {
 	t.Helper()
 	dir := t.TempDir()
-	mkdir(t, filepath.Join(dir, "config"))
-	write(t, filepath.Join(dir, ".env"), "APP_NAME="+name+"\n")
-	write(t, filepath.Join(dir, "config", "app.php"),
+	testfs.Mkdir(t, filepath.Join(dir, "config"))
+	testfs.Write(t, filepath.Join(dir, ".env"), "APP_NAME="+name+"\n")
+	testfs.Write(t, filepath.Join(dir, "config", "app.php"),
 		`<?php return ['name' => env('APP_NAME', 'def')];`)
-	write(t, filepath.Join(dir, "composer.lock"),
+	testfs.Write(t, filepath.Join(dir, "composer.lock"),
 		`{"packages":[{"name":"`+pkg+`","version":"v1.0.0"}],"packages-dev":[]}`)
 
 	return dir
@@ -29,6 +31,8 @@ func TestNoCrossContamination(t *testing.T) {
 	alphaRoot := makeApp(t, "Alpha", "vendor/alpha")
 	bravoRoot := makeApp(t, "Bravo", "vendor/bravo")
 
+	cache := NewCache()
+
 	var group sync.WaitGroup
 	for i := range 200 {
 		group.Go(func() {
@@ -37,7 +41,7 @@ func TestNoCrossContamination(t *testing.T) {
 				root, wantName, wantPkg = bravoRoot, "Bravo", "vendor/bravo"
 			}
 
-			checkOwnProject(t, root, wantName, wantPkg)
+			checkOwnProject(t, cache, root, wantName, wantPkg)
 		})
 	}
 
@@ -46,21 +50,21 @@ func TestNoCrossContamination(t *testing.T) {
 
 // checkOwnProject asserts root resolves to its own app name and package, and
 // never to the other root's package.
-func checkOwnProject(t *testing.T, root, wantName, wantPkg string) {
+func checkOwnProject(t *testing.T, cache *Cache, root, wantName, wantPkg string) {
 	t.Helper()
 
-	proj := newProject(root)
+	proj := New(root, Options{EnvName: "", PHPBin: "", Cache: cache})
 
-	val, found, err := proj.config("app.name")
-	if err != nil || !found || val != wantName {
-		t.Errorf("root %s: config name = %v (found=%v err=%v), want %s", root, val, found, err, wantName)
+	cv, err := proj.Config("app.name")
+	if err != nil || !cv.Found || cv.Value != wantName {
+		t.Errorf("root %s: config name = %v (found=%v err=%v), want %s", root, cv.Value, cv.Found, err, wantName)
 	}
 
 	if proj.Env("APP_NAME", "") != wantName {
 		t.Errorf("root %s: env name mismatch", root)
 	}
 
-	if !proj.hasPackage(wantPkg) {
+	if !proj.HasPackage(wantPkg) {
 		t.Errorf("root %s: missing own package %s", root, wantPkg)
 	}
 	// Must NOT see the other root's package.
@@ -69,7 +73,7 @@ func checkOwnProject(t *testing.T, root, wantName, wantPkg string) {
 		otherPkg = "vendor/alpha"
 	}
 
-	if proj.hasPackage(otherPkg) {
+	if proj.HasPackage(otherPkg) {
 		t.Errorf("root %s: leaked other root's package %s", root, otherPkg)
 	}
 }
@@ -80,21 +84,21 @@ func TestCacheInvalidation(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	mkdir(t, filepath.Join(dir, "config"))
-	write(t, filepath.Join(dir, "config", "app.php"),
+	testfs.Mkdir(t, filepath.Join(dir, "config"))
+	testfs.Write(t, filepath.Join(dir, "config", "app.php"),
 		`<?php return ['name' => env('APP_NAME', 'def')];`)
 	env := filepath.Join(dir, ".env")
-	proj := newProject(dir)
+	proj := testProject(dir)
 
-	write(t, env, "APP_NAME=First\n")
+	testfs.Write(t, env, "APP_NAME=First\n")
 
-	if val, _, _ := proj.config("app.name"); val != "First" {
-		t.Fatalf("got %v, want First", val)
+	if cv, _ := proj.Config("app.name"); cv.Value != "First" {
+		t.Fatalf("got %v, want First", cv.Value)
 	}
 
-	write(t, env, "APP_NAME=SecondLonger\n") // different size → cache miss
+	testfs.Write(t, env, "APP_NAME=SecondLonger\n") // different size → cache miss
 
-	if val, _, _ := proj.config("app.name"); val != "SecondLonger" {
-		t.Fatalf("after edit got %v, want SecondLonger", val)
+	if cv, _ := proj.Config("app.name"); cv.Value != "SecondLonger" {
+		t.Fatalf("after edit got %v, want SecondLonger", cv.Value)
 	}
 }

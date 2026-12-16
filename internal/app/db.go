@@ -3,266 +3,12 @@ package app
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
-	"net"
-	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 
-	// Registered with database/sql for the connections db_query/db_schema open.
-	"github.com/go-sql-driver/mysql"
-	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" database/sql driver
-	_ "modernc.org/sqlite"             // registers the "sqlite" database/sql driver
+	"github.com/stubbedev/laraveld/internal/laravel/dbconn"
 )
-
-var (
-	errDBNameMissing       = errors.New("database name not configured (config/database.php or DB_DATABASE)")
-	errDBUnsupportedDriver = errors.New("unsupported database driver")
-)
-
-// sqliteDirPerm is the mode of a database directory openDB has to create:
-// the usual project-directory mode, which the web server user may need to
-// traverse.
-const sqliteDirPerm = 0o755
-
-// dbDefaultHost is where Laravel's stock config points when DB_HOST is unset.
-const dbDefaultHost = "127.0.0.1"
-
-// Connection settings keys in config/database.php.
-const (
-	dbKeyHost     = "host"
-	dbKeyPort     = "port"
-	dbKeyUsername = "username"
-)
-
-// appDB is an open handle on one of the app's databases. The caller owns it and
-// must Close it.
-type appDB struct {
-	*sql.DB
-
-	driver string // normalized: "mysql", "pgsql" or "sqlite"
-	schema string // schema name used for introspection
-}
-
-// openDB opens a named database connection (or the default). Connection
-// settings come from config/database.php (fully parsed, env-resolved); if that
-// can't be read it falls back to the DB_* .env variables.
-func (p *Project) openDB(ctx context.Context, connection string) (*appDB, error) {
-	connCfg := p.resolveConnConfig(ctx, connection)
-	driver := normalizeDriver(cfgStr(connCfg, keyDriver))
-
-	var (
-		sqlDB  *sql.DB
-		schema string
-		err    error
-	)
-
-	switch driver {
-	case driverMySQL:
-		sqlDB, schema, err = openMySQL(connCfg)
-	case driverPgSQL:
-		sqlDB, schema, err = openPgSQL(connCfg)
-	case driverSQLite:
-		sqlDB, schema, err = p.openSQLite(connCfg)
-	default:
-		return nil, fmt.Errorf(
-			"%w %q (supported: mysql, mariadb, pgsql, sqlite)",
-			errDBUnsupportedDriver,
-			driver,
-		)
-	}
-
-	if err != nil {
-		return nil, err
-	}
-
-	return &appDB{DB: sqlDB, driver: driver, schema: schema}, nil
-}
-
-// openMySQL opens a MySQL/MariaDB connection; the schema is the database name.
-func openMySQL(connCfg map[string]any) (*sql.DB, string, error) {
-	name := cfgStr(connCfg, keyDatabase)
-	if name == "" {
-		return nil, "", errDBNameMissing
-	}
-
-	host := orDefault(cfgStr(connCfg, dbKeyHost), dbDefaultHost)
-	port := orDefault(cfgStr(connCfg, dbKeyPort), "3306")
-	// The driver's own Config does the escaping, so credentials with '@',
-	// '/' or '?' survive intact.
-	mysqlCfg := mysql.NewConfig()
-	mysqlCfg.User = cfgStr(connCfg, dbKeyUsername)
-	mysqlCfg.Passwd = cfgStr(connCfg, keyPassword)
-	mysqlCfg.Net = "tcp"
-	mysqlCfg.Addr = net.JoinHostPort(host, port)
-	mysqlCfg.DBName = name
-	mysqlCfg.ParseTime = true
-
-	sqlDB, err := sql.Open(driverMySQL, mysqlCfg.FormatDSN())
-	if err != nil {
-		return nil, "", fmt.Errorf("open mysql connection: %w", err)
-	}
-
-	return sqlDB, name, nil
-}
-
-// openPgSQL opens a Postgres connection; the schema is the search_path.
-func openPgSQL(connCfg map[string]any) (*sql.DB, string, error) {
-	name := cfgStr(connCfg, keyDatabase)
-	if name == "" {
-		return nil, "", errDBNameMissing
-	}
-
-	host := orDefault(cfgStr(connCfg, dbKeyHost), dbDefaultHost)
-	port := orDefault(cfgStr(connCfg, dbKeyPort), "5432")
-	ssl := orDefault(cfgStr(connCfg, "sslmode"), "prefer")
-	schema := orDefault(cfgStr(connCfg, "search_path"), "public")
-
-	var dsn url.URL
-
-	dsn.Scheme = "postgres"
-	dsn.User = url.UserPassword(cfgStr(connCfg, dbKeyUsername), cfgStr(connCfg, keyPassword))
-	dsn.Host = net.JoinHostPort(host, port)
-	dsn.Path = "/" + name
-	dsn.RawQuery = url.Values{"sslmode": {ssl}}.Encode()
-
-	sqlDB, err := sql.Open("pgx", dsn.String())
-	if err != nil {
-		return nil, "", fmt.Errorf("open pgsql connection: %w", err)
-	}
-
-	return sqlDB, schema, nil
-}
-
-// openSQLite opens the app's SQLite file, creating its directory if needed.
-func (p *Project) openSQLite(connCfg map[string]any) (*sql.DB, string, error) {
-	path := cfgStr(connCfg, keyDatabase)
-	if path == "" || path == ":memory:" {
-		path = p.path(keyDatabase, "database.sqlite")
-	} else if !filepath.IsAbs(path) {
-		path = p.path(path)
-	}
-	// A fresh app has no database file yet. SQLite creates the file on
-	// first use, as `php artisan migrate` offers to; make sure its
-	// directory exists too so that works for a custom path.
-	err := os.MkdirAll(filepath.Dir(path), sqliteDirPerm)
-	if err != nil {
-		return nil, "", fmt.Errorf("create sqlite database directory: %w", err)
-	}
-
-	sqlDB, err := sql.Open(driverSQLite, path)
-	if err != nil {
-		return nil, "", fmt.Errorf("open sqlite database: %w", err)
-	}
-
-	return sqlDB, "main", nil
-}
-
-// connFromConfig looks up one connection's settings in config/database.php,
-// falling back to a PHP eval for connections defined via spreads/dynamic code.
-func (p *Project) connFromConfig(ctx context.Context, connection string) (map[string]any, bool) {
-	conn := connection
-	if conn == "" {
-		if d, found, _ := p.config("database.default"); found {
-			conn = fmt.Sprint(d)
-		}
-	}
-
-	if conn == "" {
-		return nil, false
-	}
-	// Statically-defined connection (the common case — fast, no PHP).
-	if cc, found, _ := p.config("database.connections." + conn); found {
-		if m, ok := cc.(map[string]any); ok {
-			return m, true
-		}
-	}
-	// Not found statically (e.g. a spread-generated connection) → ask PHP.
-	pv, found, err := p.configViaPHP(ctx, "database.connections."+conn)
-	if err != nil || !found {
-		return nil, false
-	}
-
-	m, ok := pv.(map[string]any)
-
-	return m, ok
-}
-
-// openDBPinged opens a connection and verifies it is reachable. On any failure
-// the (possibly opened) handle is closed and a descriptive error returned; on
-// success the caller owns the handle and must Close it.
-func (p *Project) openDBPinged(ctx context.Context, connection string) (*appDB, error) {
-	handle, err := p.openDB(ctx, connection)
-	if err != nil {
-		return nil, err
-	}
-
-	err = handle.PingContext(ctx)
-	if err != nil {
-		_ = handle.Close()
-
-		return nil, fmt.Errorf("could not connect to database: %w", err)
-	}
-
-	return handle, nil
-}
-
-// resolveConnConfig returns the settings for one connection, preferring
-// config/database.php and falling back to a map synthesized from .env.
-func (p *Project) resolveConnConfig(ctx context.Context, connection string) map[string]any {
-	if cc, ok := p.connFromConfig(ctx, connection); ok {
-		return cc
-	}
-
-	conn := connection
-	if conn == "" {
-		conn = p.Env("DB_CONNECTION", driverMySQL)
-	}
-
-	return map[string]any{
-		keyDriver:     conn,
-		dbKeyHost:     p.Env("DB_HOST", ""),
-		dbKeyPort:     p.Env("DB_PORT", ""),
-		keyDatabase:   p.Env("DB_DATABASE", ""),
-		dbKeyUsername: p.Env("DB_USERNAME", ""),
-		keyPassword:   p.Env("DB_PASSWORD", ""),
-	}
-}
-
-func normalizeDriver(name string) string {
-	switch name {
-	case driverMySQL, "mariadb":
-		return driverMySQL
-	case driverPgSQL, "postgres", "postgresql":
-		return driverPgSQL
-	case driverSQLite, "sqlite3":
-		return driverSQLite
-	default:
-		return name
-	}
-}
-
-// cfgStr reads a string-ish value from a config map (numbers stringified).
-func cfgStr(m map[string]any, key string) string {
-	v, ok := m[key]
-	if !ok || v == nil {
-		return ""
-	}
-
-	return fmt.Sprint(v)
-}
-
-func orDefault(v, def string) string {
-	if v == "" {
-		return def
-	}
-
-	return v
-}
 
 // ── Generic query → columns + rows ───────────────────────────────────────────
 
@@ -462,14 +208,14 @@ func readOnlyPragma(body string) (bool, string) {
 // always rolled back, so the database itself backs up isReadOnlyQuery: MySQL and
 // Postgres reject writes in a READ ONLY transaction, and SQLite (whose driver
 // ignores TxOptions.ReadOnly) gets query_only set on the connection instead.
-func queryReadOnly(ctx context.Context, db *sql.DB, driver, query string) (*queryResult, error) {
+func queryReadOnly(ctx context.Context, db *sql.DB, driver dbconn.Driver, query string) (*queryResult, error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("acquire database connection: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
 
-	if driver == driverSQLite {
+	if driver == dbconn.SQLite {
 		_, err = conn.ExecContext(ctx, "PRAGMA query_only = ON")
 		if err != nil {
 			return nil, fmt.Errorf("make sqlite connection read-only: %w", err)
@@ -498,32 +244,32 @@ type schemaQuery struct {
 }
 
 // listTablesQuery is the statement listing the schema's tables for a driver.
-func listTablesQuery(driver, schema string) schemaQuery {
+func listTablesQuery(driver dbconn.Driver, schema string) schemaQuery {
 	switch driver {
-	case driverMySQL:
+	case dbconn.MySQL:
 		return schemaQuery{
 			text: "SELECT table_name FROM information_schema.tables WHERE table_schema = ? ORDER BY table_name",
 			args: []any{schema},
 		}
-	case driverPgSQL:
+	case dbconn.PgSQL:
 		return schemaQuery{
 			text: "SELECT table_name FROM information_schema.tables " +
 				"WHERE table_schema = $1 AND table_type='BASE TABLE' ORDER BY table_name",
 			args: []any{schema},
 		}
-	case driverSQLite:
+	case dbconn.SQLite:
 		return schemaQuery{
 			text: "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
 			args: nil,
 		}
 	default:
-		// openDB only hands out the drivers above.
+		// dbconn.Open only hands out the drivers above.
 		return schemaQuery{text: "", args: nil}
 	}
 }
 
 // listTables returns table names for the connection's schema.
-func listTables(ctx context.Context, sqlDB *sql.DB, driver, schema string) ([]string, error) {
+func listTables(ctx context.Context, sqlDB *sql.DB, driver dbconn.Driver, schema string) ([]string, error) {
 	query := listTablesQuery(driver, schema)
 
 	res, err := queryRows(ctx, sqlDB, query.text, query.args...)
@@ -603,7 +349,7 @@ WHERE tc.constraint_type='FOREIGN KEY' AND tc.table_schema=$1 AND tc.table_name=
 }
 
 func sqliteTableQueries(table string) tableQueries {
-	quoted := quoteIdent(table)
+	quoted := dbconn.SQLite.QuoteIdent(table)
 
 	return tableQueries{
 		columns:     schemaQuery{text: "PRAGMA table_info(" + quoted + ")", args: nil},
@@ -612,16 +358,16 @@ func sqliteTableQueries(table string) tableQueries {
 	}
 }
 
-func describeTableQueries(driver, schema, table string) tableQueries {
+func describeTableQueries(driver dbconn.Driver, schema, table string) tableQueries {
 	switch driver {
-	case driverMySQL:
+	case dbconn.MySQL:
 		return mysqlTableQueries(schema, table)
-	case driverPgSQL:
+	case dbconn.PgSQL:
 		return pgsqlTableQueries(schema, table)
-	case driverSQLite:
+	case dbconn.SQLite:
 		return sqliteTableQueries(table)
 	default:
-		// openDB only hands out the drivers above.
+		// dbconn.Open only hands out the drivers above.
 		empty := schemaQuery{text: "", args: nil}
 
 		return tableQueries{columns: empty, indexes: empty, foreignKeys: empty}
@@ -629,7 +375,12 @@ func describeTableQueries(driver, schema, table string) tableQueries {
 }
 
 // describeTable returns columns, indexes, and foreign keys for one table.
-func describeTable(ctx context.Context, sqlDB *sql.DB, driver, schema, table string) (*tableDetail, error) {
+func describeTable(
+	ctx context.Context,
+	sqlDB *sql.DB,
+	driver dbconn.Driver,
+	schema, table string,
+) (*tableDetail, error) {
 	queries := describeTableQueries(driver, schema, table)
 
 	cols, err := queryRows(ctx, sqlDB, queries.columns.text, queries.columns.args...)
@@ -653,41 +404,4 @@ func queryRowsOrNil(ctx context.Context, db queryer, query schemaQuery) *queryRe
 	}
 
 	return res
-}
-
-// quoteIdent quotes a SQL identifier the standard way (pgsql, sqlite).
-func quoteIdent(s string) string {
-	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
-}
-
-// quoteIdentFor quotes a SQL identifier for the driver: MySQL uses backticks
-// unless ANSI_QUOTES is on, everything else the standard double quotes.
-func quoteIdentFor(driver, s string) string {
-	if driver == driverMySQL {
-		return "`" + strings.ReplaceAll(s, "`", "``") + "`"
-	}
-
-	return quoteIdent(s)
-}
-
-// rebind converts `?` placeholders to the driver's parameter style. mysql and
-// sqlite use `?`; pgsql uses `$1`, `$2`, ….
-func rebind(driver, query string) string {
-	if driver != driverPgSQL {
-		return query
-	}
-
-	parts := strings.Split(query, "?")
-
-	var out strings.Builder
-
-	out.WriteString(parts[0])
-
-	for idx, part := range parts[1:] {
-		out.WriteByte('$')
-		out.WriteString(strconv.Itoa(idx + 1))
-		out.WriteString(part)
-	}
-
-	return out.String()
 }

@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/stubbedev/laraveld/internal/laravel"
+	"github.com/stubbedev/laraveld/internal/laravel/dbconn"
 )
 
 const (
@@ -69,17 +72,17 @@ func telescope(ctx context.Context, req *mcp.CallToolRequest, args map[string]an
 		return toolResult{}, fmt.Errorf("%w %q", errTelescopeUnknownType, friendly)
 	}
 
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, liveEnv)
 	if err != nil {
 		return toolResult{}, err
 	}
 
-	dbConn, err := proj.openDBPinged(ctx, proj.telescopeConn(args))
+	dbConn, err := dbconn.OpenPinged(ctx, proj, telescopeConn(proj, args))
 	if err != nil {
 		return toolResult{}, err
 	}
 
-	driver := dbConn.driver
+	driver := dbConn.Driver
 	defer func() { _ = dbConn.Close() }()
 
 	if !telescopeAvailable(ctx, dbConn.DB) {
@@ -91,9 +94,9 @@ func telescope(ctx context.Context, req *mcp.CallToolRequest, args map[string]an
 		return telescopeEntryByID(ctx, dbConn.DB, driver, entryID)
 	}
 
-	query, qargs := buildTelescopeQuery(etype, args, proj.appNow())
+	query, qargs := buildTelescopeQuery(etype, args, appNow(proj))
 
-	res, err := queryRows(ctx, dbConn, rebind(driver, query), qargs...)
+	res, err := queryRows(ctx, dbConn, driver.Rebind(query), qargs...)
 	if err != nil {
 		return toolResult{}, err
 	}
@@ -106,11 +109,11 @@ func telescope(ctx context.Context, req *mcp.CallToolRequest, args map[string]an
 	return jsonResult(ctx, entries), nil
 }
 
-func telescopeEntryByID(ctx context.Context, dbConn *sql.DB, driver, entryID string) (toolResult, error) {
+func telescopeEntryByID(ctx context.Context, dbConn *sql.DB, driver dbconn.Driver, entryID string) (toolResult, error) {
 	res, err := queryRows(
 		ctx,
 		dbConn,
-		rebind(driver, "SELECT uuid, batch_id, content, created_at FROM telescope_entries WHERE uuid = ?"),
+		driver.Rebind("SELECT uuid, batch_id, content, created_at FROM telescope_entries WHERE uuid = ?"),
 		entryID,
 	)
 	if err != nil {
@@ -154,8 +157,8 @@ const telescopeTimeLayout = time.DateTime
 
 // appNow is the current time in the app's configured timezone (app.timezone),
 // which is the zone Laravel stamps created_at columns in.
-func (p *Project) appNow() time.Time {
-	loc, err := time.LoadLocation(p.confStr("app.timezone", "UTC"))
+func appNow(p *laravel.Project) time.Time {
+	loc, err := time.LoadLocation(p.ConfigString("app.timezone", "UTC"))
 	if err != nil {
 		return time.Now().UTC()
 	}
@@ -203,9 +206,9 @@ func telescopeAvailable(ctx context.Context, db *sql.DB) bool {
 	return err == nil || errors.Is(err, sql.ErrNoRows)
 }
 
-func telescopeUnavailable(p *Project) toolResult {
+func telescopeUnavailable(p *laravel.Project) toolResult {
 	msg := "Telescope is not available: the telescope_entries table was not found. "
-	if p.hasPackage("laravel/telescope") {
+	if p.HasPackage("laravel/telescope") {
 		msg += "laravel/telescope is installed — run `php artisan migrate` and ensure TELESCOPE_ENABLED is on " +
 			"and the storage driver is 'database'."
 	} else {
@@ -262,13 +265,13 @@ func isSlowQuery(content any) bool {
 
 // telescopeConn resolves which DB connection holds Telescope's entries: the
 // explicit arg, else config/telescope.php's storage connection (null = default).
-func (p *Project) telescopeConn(args map[string]any) string {
+func telescopeConn(p *laravel.Project, args map[string]any) string {
 	if conn := argString(args, keyConnection); conn != "" {
 		return conn
 	}
 
-	if v, found, _ := p.config("telescope.storage.database.connection"); found {
-		if s, ok := v.(string); ok {
+	if cv, _ := p.Config("telescope.storage.database.connection"); cv.Found {
+		if s, ok := cv.Value.(string); ok {
 			return s
 		}
 	}
@@ -277,17 +280,17 @@ func (p *Project) telescopeConn(args map[string]any) string {
 }
 
 func telescopePrune(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (toolResult, error) {
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, liveEnv)
 	if err != nil {
 		return toolResult{}, err
 	}
 
-	dbConn, err := proj.openDBPinged(ctx, proj.telescopeConn(args))
+	dbConn, err := dbconn.OpenPinged(ctx, proj, telescopeConn(proj, args))
 	if err != nil {
 		return toolResult{}, err
 	}
 
-	driver := dbConn.driver
+	driver := dbConn.Driver
 
 	defer func() { _ = dbConn.Close() }()
 
@@ -296,10 +299,10 @@ func telescopePrune(ctx context.Context, req *mcp.CallToolRequest, args map[stri
 	}
 
 	hours := argClampInt(args, "hours", telescopePruneDefaultHours, 0)
-	cutoff := proj.appNow().Add(-time.Duration(hours) * time.Hour).Format(telescopeTimeLayout)
+	cutoff := appNow(proj).Add(-time.Duration(hours) * time.Hour).Format(telescopeTimeLayout)
 	// telescope_entries_tags has an ON DELETE CASCADE FK on entry_uuid, so
 	// deleting the entries clears their tags too.
-	res, err := dbConn.ExecContext(ctx, rebind(driver, "DELETE FROM telescope_entries WHERE created_at < ?"), cutoff)
+	res, err := dbConn.ExecContext(ctx, driver.Rebind("DELETE FROM telescope_entries WHERE created_at < ?"), cutoff)
 	if err != nil {
 		return toolResult{}, fmt.Errorf("pruning telescope entries: %w", err)
 	}

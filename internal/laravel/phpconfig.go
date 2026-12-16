@@ -1,4 +1,4 @@
-package app
+package laravel
 
 import (
 	"context"
@@ -23,23 +23,6 @@ import (
 // configKeyRe restricts config keys to safe characters before embedding them in
 // a php expression for the fallback resolver.
 var configKeyRe = regexp.MustCompile(`^[A-Za-z0-9_.*-]+$`)
-
-// phpconfig.go reads Laravel `config/*.php` files WITHOUT executing PHP: it
-// parses each file to an AST and evaluates the returned array, resolving
-// `env()` calls against the project's .env and the common path helpers. This
-// covers the cases Laravel config files actually use (literals, nested arrays,
-// env(), string concat, ternaries, path helpers); anything else evaluates to a
-// descriptive placeholder rather than failing.
-
-// envLookup returns a raw .env value and whether the key is present (even if
-// empty). Only the project's own .env is consulted — never the server process
-// environment — so a config's env() calls can't leak another root's (or the
-// server's) variables.
-func (p *Project) envLookup(key string) (string, bool) {
-	val, found := p.envMap()[key]
-
-	return val, found
-}
 
 // phpParserVersion is the newest grammar php-parser implements. Syntax added
 // after it (DNF types, typed class constants, property hooks, asymmetric
@@ -78,12 +61,24 @@ var (
 	errConfigInvalidKey     = errors.New("invalid config key")
 	errConfigNonJSON        = errors.New("returned non-JSON")
 	// errConfigUnparsedReturn means the return statement itself was
-	// unparseable; evalLossy is set so the caller asks PHP instead.
+	// unparseable; the read is lossy so the caller asks PHP instead.
 	errConfigUnparsedReturn = errors.New("config return statement not parseable")
 )
 
 // configPreviewLen bounds how much of a bad artisan reply an error quotes.
 const configPreviewLen = 200
+
+// ConfigValue is a resolved config key.
+type ConfigValue struct {
+	// Value is the key's value; nil when not Found (or set to null).
+	Value any
+	// Found reports whether the key is set.
+	Found bool
+	// Lossy reports that static evaluation skipped dynamic constructs or
+	// syntax newer than the parser, so Value may be incomplete and only
+	// ConfigViaPHP gives the faithful answer.
+	Lossy bool
+}
 
 // parsedFile is a PHP file's AST. partial reports that the parser hit syntax it
 // does not understand and recovered by dropping the surrounding statement, so
@@ -93,10 +88,26 @@ type parsedFile struct {
 	partial bool
 }
 
+// evaluator evaluates config AST nodes against one project's root and
+// environment. lossy records that a dynamic construct (array spread,
+// unresolved call) was skipped, so the result is incomplete.
+type evaluator struct {
+	root  string
+	env   map[string]string
+	lossy bool
+}
+
+// newEvaluator returns an evaluator over the project's current environment.
+// Only the project's own env files are consulted, never the process
+// environment, so env() calls can't leak another root's variables.
+func (p *Project) newEvaluator() *evaluator {
+	return &evaluator{root: p.root, env: p.EnvMap(), lossy: false}
+}
+
 // parseFileAST parses any PHP file to its AST, cached by mtime/size (the lexing
 // is the expensive part).
-func (*Project) parseFileAST(path string) (parsedFile, error) {
-	return loadCached(path, func(src []byte) (parsedFile, error) {
+func (p *Project) parseFileAST(path string) (parsedFile, error) {
+	return loadCached(p.cache, path, func(src []byte) (parsedFile, error) {
 		var syntaxErrs int
 
 		root, perr := parser.Parse(src, conf.Config{
@@ -116,109 +127,136 @@ func (*Project) parseFileAST(path string) (parsedFile, error) {
 	})
 }
 
-// parseConfigAST parses config/<name>.php. Evaluation happens per-call against
-// the current .env so edits to .env are reflected without a config-file change.
-func (p *Project) parseConfigAST(name string) (parsedFile, error) {
-	return p.parseFileAST(p.path(laravelConfigDir, name+".php"))
-}
-
-// readConfigFile evaluates config/<name>.php's returned value. After it returns,
-// p.evalLossy reports whether any dynamic construct or unparseable syntax was
-// skipped.
-func (p *Project) readConfigFile(name string) (any, error) {
-	file, err := p.parseConfigAST(name)
+// readConfigFile evaluates config/<name>.php's returned value against the
+// current env, and reports whether any dynamic construct or unparseable syntax
+// was skipped.
+func (p *Project) readConfigFile(name string) (any, bool, error) {
+	file, err := p.parseFileAST(p.Path(laravelConfigDir, name+".php"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Syntax newer than the parser's grammar leaves holes in the tree, so the
 	// static result can't be trusted: route it through the PHP fallback.
-	p.evalLossy = file.partial
+	eval := p.newEvaluator()
+	eval.lossy = file.partial
+
 	for _, stmt := range file.root.Stmts {
 		if ret, isReturn := stmt.(*ast.StmtReturn); isReturn {
-			return p.evalPHP(ret.Expr), nil
+			val := eval.evalPHP(ret.Expr)
+
+			return val, eval.lossy, nil
 		}
 	}
 
 	if file.partial {
-		// The return statement itself was unparseable: no static value, and
-		// evalLossy tells the caller to ask PHP.
-		return nil, errConfigUnparsedReturn
+		return nil, true, errConfigUnparsedReturn
 	}
 
-	return nil, fmt.Errorf("config/%s.php %w", name, errConfigNoReturn)
+	return nil, false, fmt.Errorf("config/%s.php %w", name, errConfigNoReturn)
 }
 
-// configViaPHP resolves a config key by actually booting the app via artisan
-// and returning the merged value as JSON. Used when static eval is incomplete
-// (array spreads, dynamic constructs). Boots Laravel, so it is the slow path.
-func (p *Project) configViaPHP(ctx context.Context, key string) (any, bool, error) {
+// ConfigViaPHP resolves a config key by booting the app via artisan and
+// returning the merged value as JSON. It is the slow path for keys whose
+// static read is Lossy.
+func (p *Project) ConfigViaPHP(ctx context.Context, key string) (ConfigValue, error) {
+	notFound := ConfigValue{Value: nil, Found: false, Lossy: false}
+
 	if key == "" || !configKeyRe.MatchString(key) {
-		return nil, false, fmt.Errorf("%w %q", errConfigInvalidKey, key)
+		return notFound, fmt.Errorf("%w %q", errConfigInvalidKey, key)
 	}
 
-	out, err := p.runArtisan(ctx, "tinker", "--execute=echo json_encode(config('"+key+"'));")
+	out, err := p.Artisan(ctx, "tinker", "--execute=echo json_encode(config('"+key+"'));")
 	if err != nil {
-		return nil, false, err
+		return notFound, err
 	}
 
 	out = strings.TrimSpace(out)
 	if out == "" || out == phpLitNull {
-		return nil, false, nil
+		return notFound, nil
 	}
 
 	var val any
 
 	err = json.Unmarshal([]byte(out), &val)
 	if err != nil {
-		return nil, false, fmt.Errorf("php config(%q) %w: %s", key, errConfigNonJSON, truncate(out, configPreviewLen))
+		return notFound, fmt.Errorf("php config(%q) %w: %s", key, errConfigNonJSON, preview(out))
 	}
 
-	return val, true, nil
+	return ConfigValue{Value: val, Found: true, Lossy: false}, nil
 }
 
-func truncate(s string, n int) string {
-	if len(s) > n {
-		return truncateUTF8(s, n) + "…"
+// preview cuts s to configPreviewLen bytes without leaving a split UTF-8
+// sequence, marking the cut.
+func preview(s string) string {
+	if len(s) <= configPreviewLen {
+		return s
 	}
 
-	return s
+	return strings.ToValidUTF8(s[:configPreviewLen], "") + "…"
 }
 
-// config resolves a dotted config key (file.path.into.array). The first segment
-// is the config file; the rest navigate the returned structure.
-func (p *Project) config(key string) (any, bool, error) {
+// Config statically resolves a dotted config key (file.path.into.array): the
+// first segment is the config file, the rest navigate the returned structure.
+func (p *Project) Config(key string) (ConfigValue, error) {
 	segs := strings.Split(key, ".")
 
-	val, err := p.readConfigFile(segs[0])
+	val, lossy, err := p.readConfigFile(segs[0])
 	if errors.Is(err, errConfigUnparsedReturn) {
-		// No static value; evalLossy is already set, so callers ask PHP.
+		// No static value; the read is lossy, so callers ask PHP.
 		val, err = nil, nil
 	}
 
 	if err != nil {
-		return nil, false, err
+		return ConfigValue{Value: nil, Found: false, Lossy: lossy}, err
 	}
 
 	for _, seg := range segs[1:] {
 		obj, isMap := val.(map[string]any)
 		if !isMap {
-			return nil, false, nil
+			return ConfigValue{Value: nil, Found: false, Lossy: lossy}, nil
 		}
 
 		var present bool
 
 		val, present = obj[seg]
 		if !present {
-			return nil, false, nil
+			return ConfigValue{Value: nil, Found: false, Lossy: lossy}, nil
 		}
 	}
 
-	return val, true, nil
+	return ConfigValue{Value: val, Found: true, Lossy: lossy}, nil
 }
 
-// configFiles lists available config file names (without .php).
-func (p *Project) configFiles() ([]string, error) {
-	entries, err := os.ReadDir(p.path(laravelConfigDir))
+// ConfigString returns a config value as a string, falling back to def when it
+// is unset, null, empty or unreadable.
+func (p *Project) ConfigString(key, def string) string {
+	cv, err := p.Config(key)
+	if err != nil || !cv.Found || cv.Value == nil {
+		return def
+	}
+
+	if s := fmt.Sprint(cv.Value); s != "" {
+		return s
+	}
+
+	return def
+}
+
+// ConfigMap returns a config value that is an array with string keys, or nil.
+func (p *Project) ConfigMap(key string) map[string]any {
+	cv, err := p.Config(key)
+	if err != nil || !cv.Found {
+		return nil
+	}
+
+	obj, _ := cv.Value.(map[string]any)
+
+	return obj
+}
+
+// ConfigFiles lists the app's config file names (without .php).
+func (p *Project) ConfigFiles() ([]string, error) {
+	entries, err := os.ReadDir(p.Path(laravelConfigDir))
 	if err != nil {
 		return nil, fmt.Errorf("list config files: %w", err)
 	}
@@ -263,39 +301,39 @@ func evalScalar(node ast.Vertex) (any, bool) {
 }
 
 // evalPHP evaluates a config AST node to a Go value.
-func (p *Project) evalPHP(node ast.Vertex) any {
+func (e *evaluator) evalPHP(node ast.Vertex) any {
 	if val, ok := evalScalar(node); ok {
 		return val
 	}
 
 	switch expr := node.(type) {
 	case *ast.ExprArray:
-		return p.evalArray(expr)
+		return e.evalArray(expr)
 	case *ast.ExprFunctionCall:
-		return p.evalCall(nameString(expr.Function), expr.Args)
+		return e.evalCall(nameString(expr.Function), expr.Args)
 	case *ast.ExprStaticCall:
-		return p.evalStaticCall(nameString(expr.Class), identString(expr.Call), expr.Args)
+		return e.evalStaticCall(nameString(expr.Class), identString(expr.Call), expr.Args)
 	default:
-		return p.evalOperator(node)
+		return e.evalOperator(node)
 	}
 }
 
 // evalOperator handles constant/operator/expression nodes. Anything it doesn't
 // model marks the eval lossy, so callers ask PHP instead of trusting the nil.
-func (p *Project) evalOperator(node ast.Vertex) any {
+func (e *evaluator) evalOperator(node ast.Vertex) any {
 	if val, ok := evalConstant(node); ok {
 		return val
 	}
 
-	if val, ok := p.evalConversion(node); ok {
+	if val, ok := e.evalConversion(node); ok {
 		return val
 	}
 
-	if val, ok := p.evalControl(node); ok {
+	if val, ok := e.evalControl(node); ok {
 		return val
 	}
 
-	p.evalLossy = true
+	e.lossy = true
 
 	return nil
 }
@@ -336,20 +374,20 @@ func constFetchValue(name string) any {
 }
 
 // evalConversion handles casts, unary minus and string concatenation.
-func (p *Project) evalConversion(node ast.Vertex) (any, bool) {
+func (e *evaluator) evalConversion(node ast.Vertex) (any, bool) {
 	switch expr := node.(type) {
 	case *ast.ExprUnaryMinus:
-		return phpNegate(p.evalPHP(expr.Expr)), true
+		return phpNegate(e.evalPHP(expr.Expr)), true
 	case *ast.ExprBinaryConcat:
-		return phpString(p.evalPHP(expr.Left)) + phpString(p.evalPHP(expr.Right)), true
+		return phpString(e.evalPHP(expr.Left)) + phpString(e.evalPHP(expr.Right)), true
 	case *ast.ExprCastString:
-		return phpString(p.evalPHP(expr.Expr)), true
+		return phpString(e.evalPHP(expr.Expr)), true
 	case *ast.ExprCastBool:
-		return phpTruthy(p.evalPHP(expr.Expr)), true
+		return phpTruthy(e.evalPHP(expr.Expr)), true
 	case *ast.ExprCastInt:
-		return int64(phpFloat(p.evalPHP(expr.Expr))), true
+		return int64(phpFloat(e.evalPHP(expr.Expr))), true
 	case *ast.ExprCastDouble:
-		return phpFloat(p.evalPHP(expr.Expr)), true
+		return phpFloat(e.evalPHP(expr.Expr)), true
 	default:
 		return nil, false
 	}
@@ -368,34 +406,34 @@ func phpNegate(val any) any {
 }
 
 // evalControl handles ??, parentheses, ternaries and boolean not.
-func (p *Project) evalControl(node ast.Vertex) (any, bool) {
+func (e *evaluator) evalControl(node ast.Vertex) (any, bool) {
 	switch expr := node.(type) {
 	case *ast.ExprBinaryCoalesce:
-		if left := p.evalPHP(expr.Left); left != nil {
+		if left := e.evalPHP(expr.Left); left != nil {
 			return left, true
 		}
 
-		return p.evalPHP(expr.Right), true
+		return e.evalPHP(expr.Right), true
 	case *ast.ExprBrackets:
-		return p.evalPHP(expr.Expr), true
+		return e.evalPHP(expr.Expr), true
 	case *ast.ExprTernary:
-		return p.evalTernary(expr), true
+		return e.evalTernary(expr), true
 	case *ast.ExprBooleanNot:
-		return !phpTruthy(p.evalPHP(expr.Expr)), true
+		return !phpTruthy(e.evalPHP(expr.Expr)), true
 	default:
 		return nil, false
 	}
 }
 
 // evalTernary evaluates `a ? b : c` and the short `a ?: c` form.
-func (p *Project) evalTernary(expr *ast.ExprTernary) any {
-	cond := p.evalPHP(expr.Cond)
+func (e *evaluator) evalTernary(expr *ast.ExprTernary) any {
+	cond := e.evalPHP(expr.Cond)
 	if !phpTruthy(cond) {
-		return p.evalPHP(expr.IfFalse)
+		return e.evalPHP(expr.IfFalse)
 	}
 
 	if expr.IfTrue != nil {
-		return p.evalPHP(expr.IfTrue)
+		return e.evalPHP(expr.IfTrue)
 	}
 
 	return cond
@@ -477,8 +515,8 @@ var leadingNumber = regexp.MustCompile(`^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?`)
 // evalStaticCall handles the static helpers Laravel's stock config files call,
 // such as Str::slug(env('APP_NAME', 'laravel'), '_') for cache and redis key
 // prefixes. Any other call marks the eval lossy.
-func (p *Project) evalStaticCall(class, method string, args []ast.Vertex) any {
-	vals := p.evalArgs(args)
+func (e *evaluator) evalStaticCall(class, method string, args []ast.Vertex) any {
+	vals := e.evalArgs(args)
 
 	if class == "Str" || class == "Illuminate\\Support\\Str" {
 		arg := func(i int, def string) string {
@@ -503,7 +541,7 @@ func (p *Project) evalStaticCall(class, method string, args []ast.Vertex) any {
 		}
 	}
 
-	p.evalLossy = true
+	e.lossy = true
 
 	return nil
 }
@@ -538,16 +576,16 @@ func strSlug(title, sep string) (string, bool) {
 
 // evalArray evaluates an array literal: a map when any item is keyed, else a
 // list.
-func (p *Project) evalArray(arr *ast.ExprArray) any {
+func (e *evaluator) evalArray(arr *ast.ExprArray) any {
 	if arrayHasKey(arr) {
-		return p.evalKeyedArray(arr)
+		return e.evalKeyedArray(arr)
 	}
 
 	out := []any{}
 
 	for _, item := range arr.Items {
 		if elem, isItem := item.(*ast.ExprArrayItem); isItem && elem.Val != nil && elem.EllipsisTkn == nil {
-			out = append(out, p.evalPHP(elem.Val))
+			out = append(out, e.evalPHP(elem.Val))
 		}
 	}
 
@@ -565,7 +603,7 @@ func arrayHasKey(arr *ast.ExprArray) bool {
 	return false
 }
 
-func (p *Project) evalKeyedArray(arr *ast.ExprArray) map[string]any {
+func (e *evaluator) evalKeyedArray(arr *ast.ExprArray) map[string]any {
 	out := map[string]any{}
 	idx := 0
 
@@ -574,7 +612,7 @@ func (p *Project) evalKeyedArray(arr *ast.ExprArray) map[string]any {
 		// Skip spreads (`...$x`): they unpack a runtime value we can't
 		// resolve statically. Mark the eval lossy so callers fall back to PHP.
 		if isItem && elem.EllipsisTkn != nil {
-			p.evalLossy = true
+			e.lossy = true
 
 			continue
 		}
@@ -585,25 +623,25 @@ func (p *Project) evalKeyedArray(arr *ast.ExprArray) map[string]any {
 
 		var key string
 		if elem.Key != nil {
-			key = phpString(p.evalPHP(elem.Key))
+			key = phpString(e.evalPHP(elem.Key))
 		} else {
 			// Mixed array: unkeyed items take the next integer index.
 			key = strconv.Itoa(idx)
 			idx++
 		}
 
-		out[key] = p.evalPHP(elem.Val)
+		out[key] = e.evalPHP(elem.Val)
 	}
 
 	return out
 }
 
 // evalArgs evaluates a call's positional arguments.
-func (p *Project) evalArgs(args []ast.Vertex) []any {
+func (e *evaluator) evalArgs(args []ast.Vertex) []any {
 	vals := make([]any, 0, len(args))
 	for _, node := range args {
 		if arg, isArg := node.(*ast.Argument); isArg {
-			vals = append(vals, p.evalPHP(arg.Expr))
+			vals = append(vals, e.evalPHP(arg.Expr))
 		}
 	}
 
@@ -611,27 +649,27 @@ func (p *Project) evalArgs(args []ast.Vertex) []any {
 }
 
 // evalCall handles the functions Laravel config files use.
-func (p *Project) evalCall(name string, args []ast.Vertex) any {
-	vals := p.evalArgs(args)
+func (e *evaluator) evalCall(name string, args []ast.Vertex) any {
+	vals := e.evalArgs(args)
 
-	if val, ok := p.evalBuiltin(name, vals); ok {
+	if val, ok := e.evalBuiltin(name, vals); ok {
 		return val
 	}
 	// Anything else, or a supported function called in a form not modeled
 	// above.
-	return p.unresolvedCall(name)
+	return e.unresolvedCall(name)
 }
 
 // evalBuiltin dispatches the modeled functions. ok=false means the function,
 // or the form it was called in, isn't modeled.
-func (p *Project) evalBuiltin(name string, vals []any) (any, bool) {
+func (e *evaluator) evalBuiltin(name string, vals []any) (any, bool) {
 	if dir, isPathHelper := pathHelperDir(name); isPathHelper {
-		return p.evalPathHelper(dir, vals), true
+		return e.evalPathHelper(dir, vals), true
 	}
 
 	switch name {
 	case "env":
-		return p.evalEnvCall(vals), true
+		return e.evalEnvCall(vals), true
 	case "explode":
 		return evalExplode(vals)
 	case "trim", "rtrim", "ltrim":
@@ -679,13 +717,13 @@ const phpArgPair = 2
 
 // evalEnvCall is env($key, $default): the .env value cast like Laravel does,
 // else the default (or null).
-func (p *Project) evalEnvCall(vals []any) any {
+func (e *evaluator) evalEnvCall(vals []any) any {
 	if len(vals) == 0 {
 		return nil
 	}
 
 	key := phpString(vals[0])
-	if raw, found := p.envLookup(key); found {
+	if raw, found := e.env[key]; found {
 		return castEnv(raw)
 	}
 
@@ -720,8 +758,8 @@ func pathHelperDir(name string) (string, bool) {
 }
 
 // evalPathHelper is storage_path($sub) and friends: root/dir/sub.
-func (p *Project) evalPathHelper(dir string, vals []any) string {
-	parts := []string{p.Root}
+func (e *evaluator) evalPathHelper(dir string, vals []any) string {
+	parts := []string{e.root}
 	if dir != "" {
 		parts = append(parts, dir)
 	}
@@ -751,8 +789,8 @@ func evalExplode(vals []any) (any, bool) {
 
 // unresolvedCall marks the eval lossy and returns a placeholder for a call we
 // can't evaluate statically.
-func (p *Project) unresolvedCall(name string) any {
-	p.evalLossy = true
+func (e *evaluator) unresolvedCall(name string) any {
+	e.lossy = true
 
 	return fmt.Sprintf("<%s(...)>", name)
 }

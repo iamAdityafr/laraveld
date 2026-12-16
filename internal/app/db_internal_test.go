@@ -2,9 +2,10 @@ package app
 
 import (
 	"database/sql"
-	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/stubbedev/laraveld/internal/laravel/dbconn"
 )
 
 // slowQueryTimeKey is the query entry field isSlowQuery reads the duration from.
@@ -60,21 +61,6 @@ func TestIsReadOnlyQuery(t *testing.T) {
 	}
 }
 
-func TestRebind(t *testing.T) {
-	t.Parallel()
-
-	got := rebind("pgsql", "SELECT id FROM t WHERE a = ? AND b = ?")
-
-	want := "SELECT id FROM t WHERE a = $1 AND b = $2"
-	if got != want {
-		t.Errorf("rebind pgsql: got %q want %q", got, want)
-	}
-
-	if g := rebind("mysql", "a = ?"); g != "a = ?" {
-		t.Errorf("rebind mysql should be unchanged, got %q", g)
-	}
-}
-
 func TestIsSlowQuery(t *testing.T) {
 	t.Parallel()
 
@@ -102,7 +88,7 @@ func TestIsSlowQuery(t *testing.T) {
 func TestQueryReadOnlySQLite(t *testing.T) {
 	t.Parallel()
 
-	sqlDB, err := sql.Open(driverSQLite, filepath.Join(t.TempDir(), "ro.sqlite"))
+	sqlDB, err := sql.Open(string(dbconn.SQLite), filepath.Join(t.TempDir(), "ro.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,12 +103,12 @@ func TestQueryReadOnlySQLite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = queryReadOnly(ctx, sqlDB, driverSQLite, "INSERT INTO t VALUES (1) RETURNING id")
+	_, err = queryReadOnly(ctx, sqlDB, dbconn.SQLite, "INSERT INTO t VALUES (1) RETURNING id")
 	if err == nil {
 		t.Error("write through queryReadOnly succeeded, want an error")
 	}
 
-	res, err := queryReadOnly(ctx, sqlDB, driverSQLite, "SELECT count(*) FROM t")
+	res, err := queryReadOnly(ctx, sqlDB, dbconn.SQLite, "SELECT count(*) FROM t")
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
@@ -134,32 +120,5 @@ func TestQueryReadOnlySQLite(t *testing.T) {
 	_, err = sqlDB.ExecContext(ctx, "INSERT INTO t VALUES (2)")
 	if err != nil {
 		t.Errorf("connection left read-only after queryReadOnly: %v", err)
-	}
-}
-
-// A fresh app with the default sqlite connection has no database file yet;
-// opening it creates one (directory included) instead of failing.
-func TestOpenDBCreatesMissingSQLiteFile(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	mkdir(t, filepath.Join(dir, "config"))
-	write(t, filepath.Join(dir, "config", "database.php"), `<?php return [
-    'default' => 'sqlite',
-    'connections' => ['sqlite' => ['driver' => 'sqlite', 'database' => database_path('database.sqlite')]],
-];`)
-
-	p := newProject(dir)
-
-	sqlDB, err := p.openDBPinged(t.Context(), "")
-	if err != nil {
-		t.Fatalf("openDBPinged: %v", err)
-	}
-
-	_ = sqlDB.Close()
-
-	_, err = os.Stat(filepath.Join(dir, "database", "database.sqlite"))
-	if err != nil {
-		t.Errorf("database/database.sqlite not created: %v", err)
 	}
 }

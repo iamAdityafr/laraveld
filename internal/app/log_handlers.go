@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/stubbedev/laraveld/internal/laravel"
 )
 
 const (
@@ -31,26 +33,21 @@ func isErrorLevel(level string) bool {
 // config/logging.php to honor a custom LOG_CHANNEL / path (including a `stack`
 // that fans out to single/daily channels); if that can't be resolved it falls
 // back to the default storage/logs/laravel*.log glob.
-func (p *Project) appLogPath() string {
-	if globs := p.configuredLogGlobs(); len(globs) > 0 {
+func appLogPath(p *laravel.Project) string {
+	if globs := configuredLogGlobs(p); len(globs) > 0 {
 		if path := newestMatch(globs); path != "" {
 			return path
 		}
 	}
 
-	return newestMatch([]string{p.path("storage", "logs", "laravel*.log")})
+	return newestMatch([]string{p.Path("storage", "logs", "laravel*.log")})
 }
 
 // configuredLogGlobs resolves the default channel from config/logging.php into
 // the glob(s) of files it writes. Returns nil when logging isn't file-based or
 // the config can't be read statically.
-func (p *Project) configuredLogGlobs() []string {
-	cfgv, ok, err := p.config("logging")
-	if err != nil || !ok {
-		return nil
-	}
-
-	logging := asMap(cfgv)
+func configuredLogGlobs(p *laravel.Project) []string {
+	logging := p.ConfigMap("logging")
 	if logging == nil {
 		return nil
 	}
@@ -58,7 +55,7 @@ func (p *Project) configuredLogGlobs() []string {
 	channels := asMap(logging["channels"])
 
 	var globs []string
-	for _, path := range channelLogPaths(channels, asStr(logging["default"]), map[string]bool{}) {
+	for _, path := range channelLogPaths(channels, laravel.ScalarString(logging["default"]), map[string]bool{}) {
 		// single → the exact file; daily → laravel.log rotated to laravel-DATE.log.
 		globs = append(globs, path, dailyGlob(path))
 	}
@@ -80,7 +77,7 @@ func channelLogPaths(channels map[string]any, name string, seen map[string]bool)
 		return nil
 	}
 
-	switch asStr(channel[keyDriver]) {
+	switch laravel.ScalarString(channel[keyDriver]) {
 	case driverSingle, driverDaily:
 		if path, ok := channel[keyPath].(string); ok && path != "" {
 			return []string{path}
@@ -141,7 +138,7 @@ func newestMatch(globs []string) string {
 // laravel*.log; source=error returns the last error-level entry from it;
 // source=browser tails storage/logs/browser.log.
 func logs(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (toolResult, error) {
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, liveEnv)
 	if err != nil {
 		return toolResult{}, err
 	}
@@ -163,8 +160,8 @@ func logs(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (t
 
 // appLog serves source=app (filtered tail) and source=error (last error-level
 // entry) from the newest application log.
-func appLog(ctx context.Context, proj *Project, source string, args map[string]any) (toolResult, error) {
-	path := proj.appLogPath()
+func appLog(ctx context.Context, proj *laravel.Project, source string, args map[string]any) (toolResult, error) {
+	path := appLogPath(proj)
 	if path == "" {
 		return textResult(
 			"No application log file found (checked config/logging.php and storage/logs/laravel*.log).",
@@ -218,8 +215,8 @@ func filterLogLevel(entries []logEntry, level string) []logEntry {
 	return filtered
 }
 
-func browserLog(proj *Project, args map[string]any) (toolResult, error) {
-	path := proj.path("storage", "logs", "browser.log")
+func browserLog(proj *laravel.Project, args map[string]any) (toolResult, error) {
+	path := proj.Path("storage", "logs", "browser.log")
 
 	raw, err := tailBytes(path, maxLogTail)
 	if err != nil {

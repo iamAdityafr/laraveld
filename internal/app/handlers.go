@@ -2,30 +2,14 @@ package app
 
 import (
 	"context"
-	"os/exec"
 	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// phpVersion returns the runtime PHP version (e.g. "8.3.10"), or "" if php is
-// unavailable.
-func phpVersion(ctx context.Context, root string) string {
-	//nolint:gosec // G204: the php binary is the user's own LARAVELD_PHP setting; the script is a constant
-	cmd := exec.CommandContext(ctx, cfg.PHPBin, "-r", "echo PHP_VERSION;")
-	cmd.Dir = root
-
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-
-	return strings.TrimSpace(string(out))
-}
-
 func appInfo(ctx context.Context, req *mcp.CallToolRequest) (toolResult, error) {
-	proj, err := resolveProject(ctx, req)
+	proj, err := resolveProject(ctx, req, liveEnv)
 	if err != nil {
 		return toolResult{}, err
 	}
@@ -45,17 +29,17 @@ func appInfo(ctx context.Context, req *mcp.CallToolRequest) (toolResult, error) 
 		Telescope      bool   `json:"telescope_installed"`
 		Packages       []pkg  `json:"packages"`
 	}{
-		Root:           proj.Root,
-		PHPVersion:     phpVersion(ctx, proj.Root),
+		Root:           proj.Root(),
+		PHPVersion:     proj.PHPVersion(ctx),
 		LaravelVersion: "", // from composer.lock below
 		AppName:        proj.Env("APP_NAME", ""),
 		AppEnv:         proj.Env("APP_ENV", ""),
 		AppDebug:       proj.Env("APP_DEBUG", ""),
-		Telescope:      proj.hasPackage("laravel/telescope"),
+		Telescope:      proj.HasPackage("laravel/telescope"),
 		Packages:       nil,
 	}
 
-	lock, lockErr := proj.composerLock()
+	lock, lockErr := proj.ComposerLock()
 	if lockErr == nil {
 		for _, lockPkg := range lock.Packages {
 			if lockPkg.Name == "laravel/framework" {

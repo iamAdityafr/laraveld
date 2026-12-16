@@ -32,11 +32,6 @@ func logf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "[laraveld] "+format+"\n", args...)
 }
 
-// cfg is the process-wide configuration, set once at startup.
-//
-//nolint:gochecknoglobals // process-wide settings read by every handler; set once in Run before serving
-var cfg Config
-
 // Run starts the MCP server (stdio or HTTP) and returns a process exit code.
 func Run() int {
 	opt, err := parseCLI(os.Args[1:])
@@ -56,7 +51,8 @@ func Run() int {
 		return exitOK
 	}
 
-	cfg = loadConfig()
+	cfg := loadConfig()
+	env := newToolEnv(cfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -64,9 +60,9 @@ func Run() int {
 	if opt.httpOn {
 		// A fresh server per session: the SDK calls this factory only for new
 		// sessions.
-		getServer := func(*http.Request) *mcp.Server { return newServer() }
+		getServer := func(*http.Request) *mcp.Server { return newServer(env) }
 
-		err = serveHTTP(ctx, getServer, opt.httpAddr, opt.httpPath)
+		err = serveHTTP(ctx, getServer, httpOptions{addr: opt.httpAddr, path: opt.httpPath, authToken: cfg.AuthToken})
 		if err != nil {
 			logf("%v", err)
 
@@ -76,7 +72,7 @@ func Run() int {
 		return exitOK
 	}
 
-	err = newServer().Run(ctx, &mcp.StdioTransport{MaxLineLength: 0})
+	err = newServer(env).Run(ctx, &mcp.StdioTransport{MaxLineLength: 0})
 	if err != nil && ctx.Err() == nil {
 		logf("stdio server error: %v", err)
 
@@ -93,7 +89,7 @@ const toolCallTimeout = 60 * time.Second
 var errUnknownTool = errors.New("unknown tool")
 
 // dispatchCall validates, formats, and routes one tools/call.
-func dispatchCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func (env toolEnv) dispatchCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, toolCallTimeout)
 	defer cancel()
 
@@ -112,7 +108,7 @@ func dispatchCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolR
 		}
 	}
 
-	ctx = ctxWithFormat(ctx, pickFormat(rawArgs))
+	ctx = ctxWithToolEnv(ctxWithFormat(ctx, pickFormat(rawArgs)), env)
 
 	result, err := runTool(ctx, req, req.Params.Name, rawArgs)
 	if err != nil {

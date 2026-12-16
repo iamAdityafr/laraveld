@@ -1,11 +1,8 @@
 package app
 
-// Database and backend driver names, as Laravel's config files spell them
-// (after normalizeDriver for databases).
+// Backend driver names, as Laravel's config files spell them. Database
+// drivers are dbconn.Driver values.
 const (
-	driverMySQL    = "mysql"
-	driverPgSQL    = "pgsql"
-	driverSQLite   = "sqlite"
 	driverRedis    = "redis"
 	driverDatabase = "database"
 	driverFile     = "file"
@@ -52,5 +49,4 @@ const (
 	keyConnection = "connection"
 	keyQueue      = "queue"
 	keyTable      = "table"
-	keyPrefix     = "prefix"
 )
