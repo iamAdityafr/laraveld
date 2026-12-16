@@ -16,6 +16,8 @@ import (
 	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/queue"
 	"github.com/stubbedev/laraveld/internal/resp/resptest"
+	"github.com/stubbedev/laraveld/internal/runtime"
+	"github.com/stubbedev/laraveld/internal/stack"
 	"github.com/stubbedev/laraveld/internal/testfs"
 )
 
@@ -38,6 +40,7 @@ type queueEvent struct {
 	Workers *int            `json:"workers"`
 	Pending int64           `json:"pending"`
 	Delayed int64           `json:"delayed"`
+	Name    string          `json:"name"`
 }
 
 func queueApp(t *testing.T, redisPort string) string {
@@ -151,14 +154,7 @@ func TestQueueReportsAProbeErrorOnce(t *testing.T) {
 
 	live := startRun(t, "-C", queueApp(t, port), queueName, adHocGroup, "--"+noWatchFlag, testGrace)
 
-	deadline := time.Now().Add(runTimeout)
-	for !strings.Contains(live.stderr.String(), port) {
-		if time.Now().After(deadline) {
-			t.Fatalf("stderr %q does not report the probe error", live.stderr)
-		}
-
-		time.Sleep(pollEvery)
-	}
+	awaitStderr(t, live, port)
 
 	time.Sleep(5 * testQueuePoll)
 
@@ -371,14 +367,7 @@ func TestQueuePollsWhenRedisRefusesKeyspaceNotifications(t *testing.T) {
 
 	live.untilStatus(func(e queueEvent) bool { return *e.Workers == 0 })
 
-	deadline := time.Now().Add(runTimeout)
-	for !strings.Contains(live.stderr.String(), resptest.NotifyKeyspaceEvents) {
-		if time.Now().After(deadline) {
-			t.Fatalf("stderr %q does not name %s", live.stderr, resptest.NotifyKeyspaceEvents)
-		}
-
-		time.Sleep(pollEvery)
-	}
+	awaitStderr(t, live, resptest.NotifyKeyspaceEvents)
 
 	srv.RPush(testRedisList, "{}")
 
@@ -393,6 +382,39 @@ func TestQueuePollsWhenRedisRefusesKeyspaceNotifications(t *testing.T) {
 
 	if got := strings.Count(live.stderr.String(), resptest.NotifyKeyspaceEvents); got != 1 {
 		t.Fatalf("stderr names %s %d times, want once: %s", resptest.NotifyKeyspaceEvents, got, live.stderr)
+	}
+}
+
+func TestUpRunsEveryQueueGroupOnOneConnection(t *testing.T) {
+	t.Parallel()
+
+	srv := resptest.Start(t)
+	srv.RefuseConfigSet()
+
+	environ := map[string]string{"PATH": os.Getenv("PATH"), runtime.StateHomeEnv: t.TempDir()}
+	live := startRunWith(t, environ, "-C", queueApp(t, srv.Port()), "--json", upName, "--"+onlyFlag, queueName)
+
+	groups := map[string]bool{}
+	for len(groups) < 2 {
+		if event := live.queueEvent(); event.Event == queue.EventStatus {
+			groups[event.Name] = true
+		}
+	}
+
+	if !groups[stack.QueuePartName(adHocGroup)] || !groups[stack.QueuePartName("mail")] {
+		t.Fatalf("status events of %v, want both queue groups", groups)
+	}
+
+	awaitStderr(t, live, resptest.NotifyKeyspaceEvents)
+	time.Sleep(5 * testQueuePoll)
+
+	if exit := live.stop(); exit != exitOK {
+		t.Fatalf("exit = %d, want %d; stderr: %s", exit, exitOK, live.stderr)
+	}
+
+	if got := strings.Count(live.stderr.String(), resptest.NotifyKeyspaceEvents); got != 1 {
+		t.Fatalf("stderr names %s %d times, want once for the one connection: %s",
+			resptest.NotifyKeyspaceEvents, got, live.stderr)
 	}
 }
 
@@ -456,5 +478,5 @@ func runQueueOn(ctx context.Context, env *Env, clock queueClock) error {
 
 	plan.clock = clock
 
-	return plan.run(ctx, env.Output(), nil)
+	return plan.part().run(ctx, env.Output(), nil)
 }

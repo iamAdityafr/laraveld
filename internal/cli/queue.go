@@ -287,21 +287,25 @@ func (r *repeatedError) changed(err error) bool {
 
 func (r *repeatedError) reset() { r.last = "" }
 
+type groupOutputs func(group string) Output
+
 type queueOutput struct {
-	mu    sync.Mutex
-	out   Output
-	err   error
-	probe repeatedError
-	wake  repeatedError
+	mu      sync.Mutex
+	outputs groupOutputs
+	status  Output
+	err     error
+	probe   repeatedError
+	wake    repeatedError
 }
 
-func newQueueOutput(output Output) *queueOutput {
+func newQueueOutput(outputs groupOutputs, status Output) *queueOutput {
 	return &queueOutput{
-		mu:    sync.Mutex{},
-		out:   output,
-		err:   nil,
-		probe: repeatedError{last: ""},
-		wake:  repeatedError{last: ""},
+		mu:      sync.Mutex{},
+		outputs: outputs,
+		status:  status,
+		err:     nil,
+		probe:   repeatedError{last: ""},
+		wake:    repeatedError{last: ""},
 	}
 }
 
@@ -309,7 +313,7 @@ func (o *queueOutput) event(event queue.Event) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	o.err = cmp.Or(o.err, o.out.Event(groupEvent{Event: event, Name: stack.QueuePartName(event.Group)}))
+	o.err = cmp.Or(o.err, o.outputs(event.Group).Event(groupEvent{Event: event, Name: stack.QueuePartName(event.Group)}))
 }
 
 func (o *queueOutput) probeFailed(err error) { o.reportChanged(&o.probe, err) }
@@ -326,7 +330,7 @@ func (o *queueOutput) wakeUnavailable(err error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	o.status(err)
+	o.statusLine(err)
 }
 
 func (o *queueOutput) reportChanged(repeated *repeatedError, err error) {
@@ -334,7 +338,7 @@ func (o *queueOutput) reportChanged(repeated *repeatedError, err error) {
 	defer o.mu.Unlock()
 
 	if repeated.changed(err) {
-		o.status(err)
+		o.statusLine(err)
 	}
 }
 
@@ -345,8 +349,8 @@ func (o *queueOutput) forget(repeated *repeatedError) {
 	repeated.reset()
 }
 
-func (o *queueOutput) status(err error) {
-	o.out.Statusf("%s: %v", queueName, err)
+func (o *queueOutput) statusLine(err error) {
+	o.status.Statusf("%s: %v", queueName, err)
 }
 
 type groupRun struct {
@@ -438,10 +442,15 @@ type poller struct {
 }
 
 func (p queuePlan) part() plannedPart {
-	return plannedPart{listens: nil, run: p.run}
+	return plannedPart{
+		listens: nil,
+		run: func(ctx context.Context, out Output, changes <-chan watch.Batch) error {
+			return p.run(ctx, func(string) Output { return out }, changes)
+		},
+	}
 }
 
-func (p queuePlan) run(ctx context.Context, output Output, changes <-chan watch.Batch) error {
+func (p queuePlan) run(ctx context.Context, outputs groupOutputs, changes <-chan watch.Batch) error {
 	probe, err := queue.NewProbe(ctx, p.project, p.workers.Connection)
 	if err != nil {
 		return err
@@ -450,12 +459,9 @@ func (p queuePlan) run(ctx context.Context, output Output, changes <-chan watch.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	out := newQueueOutput(output)
-	spec := p.spec
-	spec.Stdout = output.ChildStdout()
-	spec.Stderr = output.ChildStderr()
+	out := newQueueOutput(outputs, outputs(p.groups[0].Name()))
 	idled := make(chan struct{}, 1)
-	runs := p.groupRuns(spec, out, idled)
+	runs := p.groupRuns(out, idled)
 	errs := make([]error, len(runs))
 	feeds := pollFeeds{changes: changes, wakes: nil, ended: nil}
 
@@ -484,7 +490,7 @@ func (p queuePlan) run(ctx context.Context, output Output, changes <-chan watch.
 
 	stopErrs := make([]error, len(p.groups))
 	for i, group := range p.groups {
-		stopErrs[i] = output.Event(stoppedEvent(stack.QueuePartName(group.Name())))
+		stopErrs[i] = outputs(group.Name()).Event(stoppedEvent(stack.QueuePartName(group.Name())))
 	}
 
 	return errors.Join(pollErr, errors.Join(errs...), out.err, errors.Join(stopErrs...), probe.Close())
@@ -523,11 +529,14 @@ func (p queuePlan) starter(spec procgroup.Spec) func([]string) (queue.Process, e
 	}
 }
 
-func (p queuePlan) groupRuns(spec procgroup.Spec, out *queueOutput, idled chan<- struct{}) []*groupRun {
-	start := p.starter(spec)
+func (p queuePlan) groupRuns(out *queueOutput, idled chan<- struct{}) []*groupRun {
 	runs := make([]*groupRun, len(p.groups))
 
 	for i, group := range p.groups {
+		spec := p.spec
+		spec.Stdout = out.outputs(group.Name()).ChildStdout()
+		spec.Stderr = out.outputs(group.Name()).ChildStderr()
+
 		run := &groupRun{
 			group:    group,
 			scaler:   nil,
@@ -538,7 +547,7 @@ func (p queuePlan) groupRuns(spec procgroup.Spec, out *queueOutput, idled chan<-
 			nextDue:  time.Time{},
 		}
 		run.scaler = queue.NewScaler(group, p.workers, queue.Deps{
-			Start: start,
+			Start: p.starter(spec),
 			Now:   p.clock.now,
 			Emit:  run.emitTo(out, idled),
 		})

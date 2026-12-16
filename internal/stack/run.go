@@ -3,6 +3,7 @@ package stack
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -13,18 +14,48 @@ import (
 // for a part that does not watch them.
 type Runner func(ctx context.Context, changes <-chan watch.Batch) error
 
-// Unit is a planned part and what runs it.
+// Unit is planned parts that run as one, as Bundle sets them, and what runs
+// them.
 type Unit struct {
-	Part
+	Parts []Part
+	Run   Runner
+}
 
-	Run Runner
+// watches says whether any of the unit's parts reacts to file changes.
+func (u Unit) watches() bool {
+	return slices.ContainsFunc(u.Parts, func(part Part) bool { return part.Watch })
+}
+
+// Bundle splits parts into the sets that run as one unit, in the order of
+// their first parts: every Queue part together, since they share the app's
+// one queue connection and so one probe and one subscription, and every
+// other part alone.
+func Bundle(parts []Part) [][]Part {
+	var (
+		bundles [][]Part
+		queues  = -1
+	)
+
+	for _, part := range parts {
+		switch {
+		case part.Kind != Queue:
+			bundles = append(bundles, []Part{part})
+		case queues < 0:
+			queues = len(bundles)
+			bundles = append(bundles, []Part{part})
+		default:
+			bundles[queues] = append(bundles[queues], part)
+		}
+	}
+
+	return bundles
 }
 
 // EventKind names a lifecycle event of the stack.
 type EventKind string
 
-// Down is emitted when a part's Runner returned while the stack runs: the
-// part stays down until the next change batch.
+// Down is emitted for each part of a unit whose Runner returned while the
+// stack runs: the parts stay down until the next change batch.
 const Down EventKind = "down"
 
 // Event is one lifecycle event of the stack.
@@ -48,7 +79,7 @@ func (e Event) String() string {
 // Run runs every unit at once until ctx ends, and returns once all have
 // stopped. A unit whose Runner returns while ctx lasts is reported as Down
 // and run again on the next batch of changes it watches; the others keep
-// running. changes are the app's file changes, fanned out to the units that
+// running. A unit watches when any of its parts does. changes are the app's file changes, fanned out to the units that
 // watch; it must be closed once ctx ends, and nil runs no unit watching.
 // Run returns the errors of the units' last runs.
 func Run(ctx context.Context, units []Unit, changes <-chan watch.Batch, report func(Event)) error {
@@ -75,7 +106,7 @@ func feedsOf(units []Unit, changes <-chan watch.Batch) []<-chan watch.Batch {
 	watching := 0
 
 	for _, unit := range units {
-		if unit.Watch {
+		if unit.watches() {
 			watching++
 		}
 	}
@@ -83,7 +114,7 @@ func feedsOf(units []Unit, changes <-chan watch.Batch) []<-chan watch.Batch {
 	fanned := watch.Fanout(changes, watching)
 
 	for i, unit := range units {
-		if unit.Watch {
+		if unit.watches() {
 			feeds[i], fanned = fanned[0], fanned[1:]
 		}
 	}
@@ -98,7 +129,10 @@ func keep(ctx context.Context, unit Unit, changes <-chan watch.Batch, report fun
 			return err
 		}
 
-		report(Event{At: time.Now().UTC(), Kind: Down, Name: unit.Name, Error: errorText(err)})
+		at := time.Now().UTC()
+		for _, part := range unit.Parts {
+			report(Event{At: at, Kind: Down, Name: part.Name, Error: errorText(err)})
+		}
 
 		if !nextChange(ctx, changes) {
 			return nil

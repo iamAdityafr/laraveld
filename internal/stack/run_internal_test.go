@@ -3,6 +3,7 @@ package stack
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -46,7 +47,7 @@ func (r *recorder) next(t *testing.T) Event {
 func unit(name string, watching bool, run Runner) Unit {
 	part := Part{Name: name, Kind: Process, Watch: watching, Group: "", Process: devconfig.Process{}}
 
-	return Unit{Part: part, Run: run}
+	return Unit{Parts: []Part{part}, Run: run}
 }
 
 func TestRunRetriesAPartThatWentDownOnTheNextChangeOnly(t *testing.T) {
@@ -114,5 +115,58 @@ func TestRunRetriesAPartThatWentDownOnTheNextChangeOnly(t *testing.T) {
 
 	if counts["flaky"] != 2 || counts["steady"] != 1 {
 		t.Fatalf("runs %v, want flaky twice and steady once", counts)
+	}
+}
+
+func TestBundleRunsEveryQueuePartAsOneUnit(t *testing.T) {
+	t.Parallel()
+
+	part := func(name string, kind Kind) Part {
+		return Part{Name: name, Kind: kind, Watch: true, Group: "", Process: devconfig.Process{}}
+	}
+
+	parts := []Part{
+		part(ServeName, Serve), part(QueuePartName("a"), Queue), part(WSName, WS), part(QueuePartName("b"), Queue),
+	}
+
+	got := Bundle(parts)
+
+	want := [][]string{{ServeName}, {QueuePartName("a"), QueuePartName("b")}, {WSName}}
+	if len(got) != len(want) {
+		t.Fatalf("Bundle = %v, want %v", got, want)
+	}
+
+	for i, bundle := range got {
+		if !slices.Equal(Names(bundle), want[i]) {
+			t.Fatalf("bundle %d = %v, want %v", i, Names(bundle), want[i])
+		}
+	}
+}
+
+func TestRunReportsEveryPartOfAUnitThatWentDown(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	failure := errors.New("crashed")
+	both := unit("first", false, func(context.Context, <-chan watch.Batch) error { return failure })
+	both.Parts = append(both.Parts, unit("second", false, nil).Parts...)
+
+	events := newRecorder()
+	done := make(chan error, 1)
+
+	go func() { done <- Run(ctx, []Unit{both}, nil, events.report) }()
+
+	for _, name := range []string{"first", "second"} {
+		if down := events.next(t); down.Kind != Down || down.Name != name || down.Error != failure.Error() {
+			t.Fatalf("event %+v, want %s down", down, name)
+		}
+	}
+
+	cancel()
+
+	if err := <-done; err != nil {
+		t.Fatalf("Run = %v, want nil once the stack stops", err)
 	}
 }
