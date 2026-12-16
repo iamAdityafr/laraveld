@@ -21,6 +21,12 @@ import (
 // DefaultPHPBin is the php executable used when Options.PHPBin is empty.
 const DefaultPHPBin = "php"
 
+// DotEnv is the app's own environment file.
+const DotEnv = ".env"
+
+// EnvOverlay is the file that overlays DotEnv for the environment envName.
+func EnvOverlay(envName string) string { return DotEnv + "." + envName }
+
 // artisanFile is the entrypoint whose presence marks a Laravel app root.
 const artisanFile = "artisan"
 
@@ -141,13 +147,13 @@ func (p *Project) EnvFile(name string) map[string]string {
 // files are consulted, never the process environment, so resolution stays
 // isolated per root.
 func (p *Project) EnvMap() map[string]string {
-	base := p.EnvFile(".env")
+	base := p.EnvFile(DotEnv)
 	if p.envName == "" {
 		return base
 	}
 
 	merged := maps.Clone(base)
-	maps.Copy(merged, p.EnvFile(".env."+p.envName))
+	maps.Copy(merged, p.EnvFile(EnvOverlay(p.envName)))
 
 	if p.envName == "testing" {
 		maps.Copy(merged, p.phpunitEnv())

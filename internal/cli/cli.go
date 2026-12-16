@@ -1,4 +1,5 @@
 // Package cli is laraveld's command line: one cobra command tree, one output
+// contract and one table of exit codes for every command.
 package cli
 
 import (
@@ -19,6 +20,7 @@ type host struct {
 	stdoutTerminal bool
 	stderrTerminal bool
 	getenv         func(key string) string
+	environ        func() []string
 	serveMCP       func(ctx context.Context, transport app.Transport) error
 }
 
@@ -37,6 +39,7 @@ func Main(args []string, stdin io.ReadCloser, stdout, stderr io.Writer) int {
 		stdoutTerminal: isTerminal(stdout),
 		stderrTerminal: isTerminal(stderr),
 		getenv:         os.Getenv,
+		environ:        os.Environ,
 		serveMCP:       app.RunMCP,
 	})
 }

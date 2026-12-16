@@ -45,7 +45,15 @@ func testHost(stdinTerminal bool, env map[string]string, serveMCP func(context.C
 		stdoutTerminal: false,
 		stderrTerminal: false,
 		getenv:         func(key string) string { return env[key] },
-		serveMCP:       serveMCP,
+		environ: func() []string {
+			out := make([]string, 0, len(env))
+			for key, value := range env {
+				out = append(out, key+"="+value)
+			}
+
+			return out
+		},
+		serveMCP: serveMCP,
 	}
 }
 

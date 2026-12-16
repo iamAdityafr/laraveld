@@ -61,6 +61,22 @@ func (o Output) Event(event fmt.Stringer) error {
 	return nil
 }
 
+// ChildStdout is where a long-running command passes its children's stdout
+// through: stdout, or stderr with --json, where stdout carries the events.
+func (o Output) ChildStdout() io.Writer {
+	if o.mode == modeJSON {
+		return o.stderr
+	}
+
+	return o.stdout
+}
+
+// ChildStderr is where a long-running command passes its children's stderr
+// through.
+func (o Output) ChildStderr() io.Writer {
+	return o.stderr
+}
+
 type errorBody struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
@@ -125,7 +141,7 @@ func renderError(err error, paint painter) string {
 }
 
 func (r *errorRenderer) labelled(indent, label, sgr, text string) {
-	pad := indent + strings.Repeat(" ", len(label)+1)
+	pad := strings.Repeat(" ", len(indent)+len(label)+1)
 
 	for i, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
 		switch {
