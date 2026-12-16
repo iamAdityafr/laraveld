@@ -4,8 +4,8 @@
 default:
     @just --list
 
-# Run every release gate in order: vet, lint, test, build, then keep nix/package.nix's vendorHash in sync.
-check: vet lint test build sync-flake
+# Run every release gate in order: vet, lint, regenerate the config schema, test, build, then keep nix/package.nix's vendorHash in sync.
+check: vet lint sync-schema test build sync-flake
 
 # Static analysis of every package with go vet.
 vet:
@@ -26,6 +26,10 @@ build:
 # Format every Go source in place with the formatters from .golangci.yml (gofumpt, gci).
 fmt:
     golangci-lint fmt
+
+# Regenerate schemas/laraveld.schema.json from the internal/devconfig types; it is written to a temp file and renamed into place.
+sync-schema:
+    go run ./internal/devconfig/cmd/genschema
 
 # Build the flake package and run its checks.
 nix-check:

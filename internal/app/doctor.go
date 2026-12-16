@@ -15,6 +15,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/stubbedev/laraveld/internal/devconfig"
 	"github.com/stubbedev/laraveld/internal/laravel"
 	"github.com/stubbedev/laraveld/internal/laravel/dbconn"
 )
@@ -27,6 +28,7 @@ import (
 
 const (
 	doctorCheckEnvFile     = "env_file"
+	doctorCheckConfigFile  = "config_file"
 	doctorCheckMigrations  = "migrations"
 	doctorCheckAudit       = "composer_audit"
 	doctorCacheTimeLayout  = "2006-01-02 15:04"
@@ -46,6 +48,7 @@ func doctor(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) 
 	}
 
 	checks := doctorEnvChecks(proj)
+	checks = append(checks, configFileCheck(proj))
 	checks = append(checks, doctorCacheChecks(proj)...)
 	checks = append(checks, doctorSlowChecks(ctx, proj, args)...)
 
@@ -109,6 +112,21 @@ func envKeysCheck(proj *laravel.Project) []doctorCheck {
 	return []doctorCheck{
 		{"env_keys", statusWarn, "in .env.example but missing from .env: " + strings.Join(missing, ", ")},
 	}
+}
+
+// configFileCheck validates laraveld.json and laraveld.local.json, the files
+// every laraveld command reads.
+func configFileCheck(proj *laravel.Project) doctorCheck {
+	_, files, err := devconfig.Load(proj.Root(), "")
+	if err != nil {
+		return doctorCheck{doctorCheckConfigFile, statusError, err.Error()}
+	}
+
+	if len(files) == 0 {
+		return doctorCheck{doctorCheckConfigFile, statusOK, "no " + devconfig.FileName + "; detection and defaults apply"}
+	}
+
+	return doctorCheck{doctorCheckConfigFile, statusOK, "valid: " + strings.Join(files, ", ")}
 }
 
 // doctorCacheChecks flags stale caches: a present cache file silently

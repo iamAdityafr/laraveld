@@ -1,0 +1,301 @@
+{
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "The schema of this file."
+    },
+    "php": {
+      "type": [
+        "string",
+        "array"
+      ],
+      "items": {
+        "type": "string"
+      },
+      "description": "The PHP command artisan runs under. LARAVELD_PHP overrides it.",
+      "default": [
+        "php"
+      ],
+      "minItems": 1,
+      "format": "laraveld-command"
+    },
+    "watch": {
+      "type": "object",
+      "properties": {
+        "include": {
+          "type": [
+            "null",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Paths to watch; directories are watched recursively.",
+          "default": [
+            "app",
+            "bootstrap",
+            "config",
+            "database",
+            "lang",
+            "resources/views",
+            "routes",
+            "composer.lock",
+            ".env"
+          ]
+        },
+        "exclude": {
+          "type": [
+            "null",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Path prefixes, and *suffix patterns such as *.log, to ignore.",
+          "default": [
+            "bootstrap/cache",
+            "storage",
+            "vendor",
+            "node_modules",
+            "public",
+            ".git",
+            "*.log",
+            "*.swp",
+            "*~"
+          ]
+        }
+      },
+      "description": "Which paths count as a change, relative to the app root.",
+      "additionalProperties": false
+    },
+    "serve": {
+      "type": "object",
+      "properties": {
+        "server": {
+          "type": "string",
+          "description": "auto detects octane, frankenphp or artisan; command runs serve.run.",
+          "default": "auto",
+          "enum": [
+            "auto",
+            "octane",
+            "artisan",
+            "frankenphp",
+            "command"
+          ]
+        },
+        "workers": {
+          "type": "integer",
+          "description": "Workers for octane and frankenphp.",
+          "default": 2
+        },
+        "on_change": {
+          "type": "string",
+          "description": "Reaction to a code change; auto follows the server.",
+          "default": "auto",
+          "enum": [
+            "auto",
+            "restart",
+            "reload",
+            "none"
+          ]
+        },
+        "run": {
+          "type": [
+            "string",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "A custom server command; {host} and {port} are replaced.",
+          "minItems": 1,
+          "format": "laraveld-command"
+        },
+        "reload": {
+          "type": [
+            "string",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "A command run on change instead of managing a server process.",
+          "minItems": 1,
+          "format": "laraveld-command"
+        }
+      },
+      "description": "The app's web server.",
+      "additionalProperties": false
+    },
+    "queue": {
+      "type": "object",
+      "properties": {
+        "connection": {
+          "type": "string",
+          "description": "The queue connection; empty means the app's queue.default.",
+          "default": ""
+        },
+        "worker": {
+          "type": [
+            "string",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "The command queue:work is run with; unset means php artisan.",
+          "minItems": 1,
+          "format": "laraveld-command"
+        },
+        "wake": {
+          "type": "boolean",
+          "description": "Start the first worker on a Redis keyspace event.",
+          "default": true
+        },
+        "groups": {
+          "type": "object",
+          "description": "Worker groups, each scaled on its own.",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "queues": {
+                "type": [
+                  "null",
+                  "array"
+                ],
+                "items": {
+                  "type": "string"
+                },
+                "description": "Queues in priority order; unset means the connection's default."
+              },
+              "min": {
+                "type": "integer",
+                "description": "Workers kept while idle.",
+                "default": 0
+              },
+              "max": {
+                "type": "integer",
+                "description": "Upper bound on workers.",
+                "default": 1
+              },
+              "jobs_per_worker": {
+                "type": "integer",
+                "description": "Pending jobs that justify one worker.",
+                "default": 10
+              },
+              "poll": {
+                "type": "string",
+                "description": "How often the backlog is read.",
+                "default": "5s",
+                "format": "go-duration"
+              },
+              "cooldown": {
+                "type": "integer",
+                "description": "Consecutive polls below the current size before scaling down.",
+                "default": 3
+              },
+              "memory": {
+                "type": "integer",
+                "description": "queue:work --memory, in megabytes.",
+                "default": 256
+              },
+              "timeout": {
+                "type": "string",
+                "description": "queue:work --timeout.",
+                "default": "1m0s",
+                "format": "go-duration"
+              },
+              "tries": {
+                "type": "integer",
+                "description": "queue:work --tries.",
+                "default": 1
+              },
+              "sleep": {
+                "type": "string",
+                "description": "queue:work --sleep.",
+                "default": "1s",
+                "format": "go-duration"
+              },
+              "max_time": {
+                "type": [
+                  "null",
+                  "string"
+                ],
+                "description": "queue:work --max-time; unset: none, or 60s for database queues.",
+                "format": "go-duration"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "description": "Queue workers, autoscaled per group.",
+      "additionalProperties": false
+    },
+    "ws": {
+      "type": "object",
+      "properties": {
+        "run": {
+          "type": [
+            "string",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "A custom websocket server command; {host} and {port} are replaced.",
+          "minItems": 1,
+          "format": "laraveld-command"
+        }
+      },
+      "description": "The websocket server.",
+      "additionalProperties": false
+    },
+    "processes": {
+      "type": "object",
+      "description": "Extra long-running commands of the stack, by name.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "run": {
+            "type": [
+              "string",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The command to run.",
+            "minItems": 1,
+            "format": "laraveld-command"
+          },
+          "watch": {
+            "type": "boolean",
+            "description": "Restart the process on change."
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Working directory, relative to the app root."
+          },
+          "env": {
+            "type": "object",
+            "description": "Extra environment variables.",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "run"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "$id": "https://raw.githubusercontent.com/stubbedev/laraveld/master/schemas/laraveld.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "laraveld.json",
+  "description": "Optional per-project settings of laraveld; every key has a default.",
+  "additionalProperties": false
+}
