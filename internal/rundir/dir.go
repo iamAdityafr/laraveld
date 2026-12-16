@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/stubbedev/laraveld/internal/truncate"
 	"github.com/stubbedev/laraveld/version"
 )
 
@@ -27,6 +28,7 @@ const (
 	StateHomeEnv = "XDG_STATE_HOME"
 
 	keyHexDigits = 16
+	keyBaseBytes = 24
 	keySeparator = "-"
 	lockPrefix   = "lock."
 	dirMode      = 0o700
@@ -76,8 +78,10 @@ func StateHome(getenv func(string) string) (string, error) {
 }
 
 // Dir is the runtime directory of the app at root below stateHome:
-// laraveld/<base>-<key>, where key is the first 16 hex digits of the SHA-256
-// of root's resolved path, so every path to one app names the same directory.
+// laraveld/<base>-<key>, where base is the app directory's name cut to 24
+// bytes, which keeps the control socket inside within a unix socket path, and
+// key is the first 16 hex digits of the SHA-256 of root's resolved path, so
+// every path to one app names the same directory.
 func Dir(stateHome, root string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(root)
 	if err != nil {
@@ -90,7 +94,10 @@ func Dir(stateHome, root string) (string, error) {
 	}
 
 	sum := sha256.Sum256([]byte(resolved))
-	key := filepath.Base(resolved) + keySeparator + hex.EncodeToString(sum[:])[:keyHexDigits]
+	key := truncate.UTF8(
+		filepath.Base(resolved),
+		keyBaseBytes,
+	) + keySeparator + hex.EncodeToString(sum[:])[:keyHexDigits]
 
 	return filepath.Join(stateHome, version.Name, key), nil
 }

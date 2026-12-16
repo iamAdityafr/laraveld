@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stubbedev/laraveld/version"
 )
@@ -98,5 +99,26 @@ func TestAPartLockedByAnotherCommandIsRefusedWithTheHoldersPID(t *testing.T) {
 	err = again.release()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDirCutsALongAppName(t *testing.T) {
+	t.Parallel()
+
+	root := filepath.Join(t.TempDir(), strings.Repeat("långt-namn-", 8))
+
+	err := os.Mkdir(root, dirMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir, err := Dir(t.TempDir(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base := filepath.Base(dir)
+	if len(base) > keyBaseBytes+len(keySeparator)+keyHexDigits || !utf8.ValidString(base) {
+		t.Fatalf("dir name %q is not cut to %d bytes of valid UTF-8 plus the key", base, keyBaseBytes)
 	}
 }
