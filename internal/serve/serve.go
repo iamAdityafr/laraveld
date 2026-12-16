@@ -1,0 +1,132 @@
+package serve
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/stubbedev/laraveld/internal/procgroup"
+	"github.com/stubbedev/laraveld/internal/supervise"
+	"github.com/stubbedev/laraveld/internal/watch"
+)
+
+// ReloadTimeout bounds one run of a reload command.
+const ReloadTimeout = 30 * time.Second
+
+var (
+	errReloadExit    = errors.New("exited with code")
+	errNoReloadArgv  = errors.New("no reload command")
+	errChangesClosed = errors.New("serve: change stream closed")
+)
+
+// Reloader reloads a running server in place.
+type Reloader struct {
+	// Argv is the reload command; nil when the server has none.
+	Argv []string
+	// Run runs a command to completion and returns an error unless it
+	// succeeded.
+	Run func(ctx context.Context, argv []string) error
+	// Report is told the outcome of every reload: the changed paths that
+	// caused it and its error, nil on success.
+	Report func(paths []string, err error)
+}
+
+// OnChange is the supervise.Process OnChange of a server whose reactions are
+// react: Nothing ignores a batch, Restart restarts the group, and Reload runs
+// the reloader, falling back to a restart when the reload fails.
+func OnChange(
+	react func(watch.Kind) Reaction, reloader Reloader,
+) func(context.Context, watch.Batch, *procgroup.Group) supervise.Action {
+	return func(ctx context.Context, batch watch.Batch, _ *procgroup.Group) supervise.Action {
+		switch react(watch.Classify(batch.Paths)) {
+		case Nothing:
+			return supervise.Ignore
+		case Reload:
+			if reloader.reload(ctx, batch.Paths) != nil {
+				return supervise.Restart
+			}
+
+			return supervise.Ignore
+		case Restart:
+			return supervise.Restart
+		}
+
+		return supervise.Restart
+	}
+}
+
+// WatchReload runs the reloader for every batch on changes that react does
+// not answer with Nothing, for a server serve does not run itself. A failed
+// reload is reported and watching goes on. It returns nil once ctx ends, and
+// an error when watching fails.
+func WatchReload(
+	ctx context.Context, changes <-chan watch.Batch, react func(watch.Kind) Reaction, reloader Reloader,
+) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case batch, ok := <-changes:
+			switch {
+			case !ok && ctx.Err() != nil:
+				return nil
+			case !ok:
+				return errChangesClosed
+			case batch.Err != nil:
+				return fmt.Errorf("serve: watching: %w", batch.Err)
+			case react(watch.Classify(batch.Paths)) != Nothing:
+				_ = reloader.reload(ctx, batch.Paths)
+			}
+		}
+	}
+}
+
+func (r Reloader) reload(ctx context.Context, paths []string) error {
+	err := errNoReloadArgv
+	if r.Argv != nil {
+		ctx, cancel := context.WithTimeout(ctx, ReloadTimeout)
+		defer cancel()
+
+		err = r.Run(ctx, r.Argv)
+		if err != nil {
+			err = fmt.Errorf("reload with a %s limit: %w", ReloadTimeout, err)
+		}
+	}
+
+	r.Report(paths, err)
+
+	return err
+}
+
+// GroupRunner returns a Reloader.Run that runs argv as its own process group
+// with spec's directory, environment and output. When ctx ends first it stops
+// the group, waiting grace after SIGTERM, and returns ctx's error.
+func GroupRunner(spec procgroup.Spec, grace time.Duration) func(context.Context, []string) error {
+	return func(ctx context.Context, argv []string) error {
+		spec.Argv = argv
+
+		group, err := procgroup.Start(spec)
+		if err != nil {
+			return fmt.Errorf("run %q: %w", argv, err)
+		}
+
+		select {
+		case <-group.Done():
+		case <-ctx.Done():
+			return errors.Join(fmt.Errorf("run %q: %w", argv, ctx.Err()),
+				group.Stop(context.WithoutCancel(ctx), grace))
+		}
+
+		err = group.Stop(ctx, 0)
+		if err != nil {
+			return fmt.Errorf("stop what %q left running: %w", argv, err)
+		}
+
+		if code := group.ExitCode(); code != 0 {
+			return fmt.Errorf("%q %w %d", argv, errReloadExit, code)
+		}
+
+		return group.Err()
+	}
+}

@@ -58,6 +58,12 @@ type liveRun struct {
 func startRun(t *testing.T, args ...string) *liveRun {
 	t.Helper()
 
+	return startRunWith(t, map[string]string{"PATH": os.Getenv("PATH")}, args...)
+}
+
+func startRunWith(t *testing.T, environ map[string]string, args ...string) *liveRun {
+	t.Helper()
+
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("pipe: %v", err)
@@ -74,7 +80,7 @@ func startRun(t *testing.T, args ...string) *liveRun {
 	}
 
 	stderr := new(lockedBuffer)
-	process := testHost(false, map[string]string{"PATH": os.Getenv("PATH")}, new(fakeServer).serve)
+	process := testHost(false, environ, new(fakeServer).serve)
 	process.stdout = writer
 	process.stderr = stderr
 

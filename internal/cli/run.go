@@ -27,6 +27,7 @@ const (
 	noWatchFlag  = "no-watch"
 	nameFlag     = "name"
 	graceFlag    = "grace"
+	noWatchUsage = "do not watch files; restart only after a crash"
 )
 
 var (
@@ -43,10 +44,13 @@ type runFlags struct {
 }
 
 type supervisedCommand struct {
-	name  string
-	argv  []string
-	watch []string
-	grace time.Duration
+	name     string
+	argv     []string
+	env      []string
+	watch    []string
+	exclude  []string
+	onChange func(context.Context, watch.Batch, *procgroup.Group) supervise.Action
+	grace    time.Duration
 }
 
 func newRunCmd(env *Env) *cobra.Command {
@@ -76,7 +80,7 @@ func newRunCmd(env *Env) *cobra.Command {
 func (f *runFlags) register(flags *pflag.FlagSet) {
 	flags.StringArrayVar(&f.watch, watchFlag, nil,
 		"watch this path relative to the app root instead of the default set; repeatable")
-	flags.BoolVar(&f.noWatch, noWatchFlag, false, "do not watch files; restart only after a crash")
+	flags.BoolVar(&f.noWatch, noWatchFlag, false, noWatchUsage)
 	flags.StringVar(&f.name, nameFlag, "", "name in status lines and events; default: the command's base name")
 	flags.DurationVar(&f.grace, graceFlag, defaultGrace, "how long a stop waits after SIGTERM before SIGKILL")
 }
@@ -91,10 +95,13 @@ func (f *runFlags) run(cmd *cobra.Command, env *Env, argv []string) error {
 	}
 
 	return superviseCommand(cmd.Context(), env, supervisedCommand{
-		name:  cmp.Or(f.name, filepath.Base(argv[0])),
-		argv:  argv,
-		watch: f.include(env.EnvName()),
-		grace: f.grace,
+		name:     cmp.Or(f.name, filepath.Base(argv[0])),
+		argv:     argv,
+		env:      nil,
+		watch:    f.include(env.EnvName()),
+		exclude:  watch.LaravelDefaults.Exclude,
+		onChange: nil,
+		grace:    f.grace,
 	})
 }
 
@@ -105,7 +112,7 @@ func (f *runFlags) include(envName string) []string {
 	case len(f.watch) > 0:
 		return f.watch
 	default:
-		return laravelWatchSet(envName)
+		return withEnvOverlay(watch.LaravelDefaults.Include, envName)
 	}
 }
 
@@ -117,12 +124,12 @@ func childCommandArgs(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func laravelWatchSet(envName string) []string {
+func withEnvOverlay(include []string, envName string) []string {
 	if envName == "" {
-		return watch.LaravelDefaults.Include
+		return include
 	}
 
-	return append(slices.Clip(watch.LaravelDefaults.Include), laravel.EnvOverlay(envName))
+	return append(slices.Clip(include), laravel.EnvOverlay(envName))
 }
 
 func superviseCommand(ctx context.Context, env *Env, command supervisedCommand) error {
@@ -136,7 +143,7 @@ func superviseCommand(ctx context.Context, env *Env, command supervisedCommand) 
 
 	var changes <-chan watch.Batch
 	if command.watch != nil {
-		changes, err = watchChanges(ctx, root, command.watch)
+		changes, err = watchChanges(ctx, root, command.watch, command.exclude)
 		if err != nil {
 			return err
 		}
@@ -147,17 +154,11 @@ func superviseCommand(ctx context.Context, env *Env, command supervisedCommand) 
 	var eventErr error
 
 	runErr := supervise.Run(ctx, supervise.Process{
-		Name: command.name,
-		Start: startGroup(procgroup.Spec{
-			Argv:   command.argv,
-			Dir:    root,
-			Env:    append(env.process.environ(), childMarker),
-			Stdout: out.ChildStdout(),
-			Stderr: nil,
-		}),
+		Name:     command.name,
+		Start:    startGroup(childSpec(env, root, command.argv, command.env)),
 		Stderr:   out.ChildStderr(),
 		Changes:  changes,
-		OnChange: nil,
+		OnChange: command.onChange,
 		Grace:    command.grace,
 		Events:   func(event supervise.Event) { eventErr = cmp.Or(eventErr, out.Event(event)) },
 	})
@@ -165,11 +166,21 @@ func superviseCommand(ctx context.Context, env *Env, command supervisedCommand) 
 	return errors.Join(runErr, eventErr)
 }
 
-func watchChanges(ctx context.Context, root string, include []string) (<-chan watch.Batch, error) {
+func childSpec(env *Env, root string, argv, extraEnv []string) procgroup.Spec {
+	return procgroup.Spec{
+		Argv:   argv,
+		Dir:    root,
+		Env:    slices.Concat(env.process.environ(), extraEnv, []string{childMarker}),
+		Stdout: env.Output().ChildStdout(),
+		Stderr: nil,
+	}
+}
+
+func watchChanges(ctx context.Context, root string, include, exclude []string) (<-chan watch.Batch, error) {
 	changes, err := watch.Start(ctx, watch.Options{
 		Root:     root,
 		Include:  include,
-		Exclude:  watch.LaravelDefaults.Exclude,
+		Exclude:  exclude,
 		Debounce: watch.LaravelDefaults.Debounce,
 	})
 	if err != nil {

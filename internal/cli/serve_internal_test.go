@@ -1,0 +1,358 @@
+package cli
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stubbedev/laraveld/internal/devconfig"
+	"github.com/stubbedev/laraveld/internal/laravel"
+	"github.com/stubbedev/laraveld/internal/serve"
+	"github.com/stubbedev/laraveld/internal/supervise"
+	"github.com/stubbedev/laraveld/internal/testfs"
+)
+
+const (
+	fakeLogEnv     = "FAKE_PHP_LOG"
+	fakeReloadEnv  = "FAKE_RELOAD_EXIT"
+	fakeStarted    = "start"
+	fakeReloaded   = "reload"
+	changedPath    = "app/Changed.php"
+	octaneLockJSON = `{"packages": [{"name": "laravel/octane", "version": "v2.6.0"}], "packages-dev": []}`
+	octaneConfig   = "<?php\n\nreturn ['server' => env('OCTANE_SERVER', 'roadrunner')];\n"
+	fakePHP        = `#!/bin/sh
+case "$2" in
+octane:start | serve) echo "` + fakeStarted + ` $*" >> "$` + fakeLogEnv + `"; exec sleep 300 ;;
+octane:reload) echo "` + fakeReloaded + ` $*" >> "$` + fakeLogEnv + `"; exit "${` + fakeReloadEnv + `:-0}" ;;
+esac
+exit 64
+`
+)
+
+type fakeApp struct {
+	root    string
+	log     string
+	environ map[string]string
+}
+
+func newFakeApp(t *testing.T, octaneServer string) fakeApp {
+	t.Helper()
+
+	root, _ := laravelApp(t)
+	testfs.Write(t, filepath.Join(root, "composer.lock"), octaneLockJSON)
+	testfs.Mkdir(t, filepath.Join(root, "config"))
+	testfs.Write(t, filepath.Join(root, "config", "octane.php"), octaneConfig)
+	testfs.Write(t, filepath.Join(root, laravel.DotEnv), "OCTANE_SERVER="+octaneServer+"\n")
+
+	bin := t.TempDir()
+	php := filepath.Join(bin, "php")
+
+	err := os.WriteFile(php, []byte(fakePHP), 0o700) //nolint:gosec // G306: the fake php must be executable
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	log := filepath.Join(bin, "php.log")
+
+	return fakeApp{
+		root: root,
+		log:  log,
+		environ: map[string]string{
+			"PATH":     os.Getenv("PATH"),
+			phpEnv:     php,
+			fakeLogEnv: log,
+		},
+	}
+}
+
+func (a fakeApp) start(t *testing.T, args ...string) (*liveRun, int) {
+	t.Helper()
+
+	port := freePort(t)
+	live := startRunWith(t, a.environ,
+		slices.Concat([]string{"-C", a.root, "--json", serveName, "--" + portFlag, strconv.Itoa(port)}, args)...)
+
+	return live, port
+}
+
+func (a fakeApp) logLines(t *testing.T) []string {
+	t.Helper()
+
+	raw, err := os.ReadFile(a.log)
+	if err != nil {
+		t.Fatalf("read the fake php log: %v", err)
+	}
+
+	return strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+}
+
+func (a fakeApp) count(t *testing.T, prefix string) int {
+	t.Helper()
+
+	return len(slices.DeleteFunc(a.logLines(t), func(line string) bool { return !strings.HasPrefix(line, prefix) }))
+}
+
+func (a fakeApp) awaitLog(t *testing.T, prefix string, want int) {
+	t.Helper()
+
+	deadline := time.Now().Add(runTimeout)
+	for {
+		_, err := os.Stat(a.log)
+		if err == nil && a.count(t, prefix) >= want {
+			return
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("the fake php did not log %d %q lines within %v", want, prefix, runTimeout)
+		}
+
+		time.Sleep(pollEvery)
+	}
+}
+
+func (a fakeApp) touch(t *testing.T, rel, content string) {
+	t.Helper()
+
+	testfs.Write(t, filepath.Join(a.root, rel), content)
+}
+
+type eventLine struct {
+	Event supervise.Kind   `json:"event"`
+	Name  string           `json:"name"`
+	Paths []string         `json:"paths"`
+	Why   supervise.Reason `json:"reason"`
+}
+
+func nextEvent(t *testing.T, live *liveRun) eventLine {
+	t.Helper()
+
+	line := live.line()
+
+	var event eventLine
+
+	err := json.Unmarshal([]byte(line), &event)
+	if err != nil {
+		t.Fatalf("stdout line %q is not an event: %v", line, err)
+	}
+
+	return event
+}
+
+func requireRestartFor(t *testing.T, live *liveRun, path string) {
+	t.Helper()
+
+	event := nextEvent(t, live)
+	if event.Event != supervise.Restarted || event.Why != supervise.ReasonChange || !slices.Equal(event.Paths, []string{path}) {
+		t.Fatalf("event %+v, want a restart for %s; stderr: %s", event, path, live.stderr)
+	}
+}
+
+func requireStarted(t *testing.T, live *liveRun) {
+	t.Helper()
+
+	if event := nextEvent(t, live); event.Event != supervise.Started || event.Name != serveName {
+		t.Fatalf("first event %+v, want %s started; stderr: %s", event, serveName, live.stderr)
+	}
+}
+
+func TestServeSwooleReloadsCodeAndRestartsOnEnv(t *testing.T) {
+	t.Parallel()
+
+	app := newFakeApp(t, "swoole")
+	live, port := app.start(t)
+	requireStarted(t, live)
+
+	address := defaultHost + ":" + strconv.Itoa(port)
+	status := statusPrefix + "serving with octane (swoole) on http://" + address +
+		", 2 workers, reload on change (laravel/octane in composer.lock, OCTANE_SERVER=swoole)\n"
+
+	if !strings.HasPrefix(live.stderr.String(), status) {
+		t.Fatalf("stderr %q does not start with the status line %q", live.stderr, status)
+	}
+
+	app.awaitLog(t, fakeStarted, 1)
+
+	wantStart := fakeStarted + " artisan octane:start --server=swoole --host=" + defaultHost +
+		" --port=" + strconv.Itoa(port) + " --workers=2"
+	if got := app.logLines(t)[0]; got != wantStart {
+		t.Fatalf("the server ran %q, want %q", got, wantStart)
+	}
+
+	app.touch(t, changedPath, "<?php\n")
+	app.awaitLog(t, fakeReloaded, 1)
+
+	app.touch(t, laravel.DotEnv, "OCTANE_SERVER=swoole\nAPP_DEBUG=true\n")
+	requireRestartFor(t, live, laravel.DotEnv)
+
+	if exit := live.stop(); exit != exitOK {
+		t.Fatalf("exit = %d, want %d; stderr: %s", exit, exitOK, live.stderr)
+	}
+
+	if got := app.count(t, fakeReloaded); got != 1 {
+		t.Fatalf("%d reloads, want 1", got)
+	}
+
+	if !strings.Contains(live.stderr.String(), statusPrefix+serveName+": reloaded changed=1\n") {
+		t.Fatalf("stderr %q does not report the reload", live.stderr)
+	}
+}
+
+func TestServeOctaneFrankenPHPRestartsOnCodeAndEnv(t *testing.T) {
+	t.Parallel()
+
+	app := newFakeApp(t, "frankenphp")
+	live, _ := app.start(t)
+	requireStarted(t, live)
+
+	app.touch(t, changedPath, "<?php\n")
+	requireRestartFor(t, live, changedPath)
+
+	app.touch(t, laravel.DotEnv, "OCTANE_SERVER=frankenphp\nAPP_DEBUG=true\n")
+	requireRestartFor(t, live, laravel.DotEnv)
+
+	if exit := live.stop(); exit != exitOK {
+		t.Fatalf("exit = %d, want %d; stderr: %s", exit, exitOK, live.stderr)
+	}
+
+	if got := app.count(t, fakeReloaded); got != 0 {
+		t.Fatalf("%d reloads, want none", got)
+	}
+}
+
+func TestServeFailedReloadFallsBackToRestart(t *testing.T) {
+	t.Parallel()
+
+	app := newFakeApp(t, "swoole")
+	app.environ[fakeReloadEnv] = "1"
+	live, _ := app.start(t)
+	requireStarted(t, live)
+
+	app.touch(t, changedPath, "<?php\n")
+	requireRestartFor(t, live, changedPath)
+
+	if exit := live.stop(); exit != exitOK {
+		t.Fatalf("exit = %d, want %d; stderr: %s", exit, exitOK, live.stderr)
+	}
+
+	if got := app.count(t, fakeReloaded); got != 1 {
+		t.Fatalf("%d reloads, want 1", got)
+	}
+
+	if !strings.Contains(live.stderr.String(), statusPrefix+serveName+": reload failed, restarting instead: ") {
+		t.Fatalf("stderr %q does not say the reload failed", live.stderr)
+	}
+}
+
+func TestServeOnChangeRestartOverridesReload(t *testing.T) {
+	t.Parallel()
+
+	app := newFakeApp(t, "swoole")
+	live, _ := app.start(t, "--"+onChangeFlag, string(devconfig.OnChangeRestart))
+	requireStarted(t, live)
+
+	app.touch(t, changedPath, "<?php\n")
+	requireRestartFor(t, live, changedPath)
+
+	if exit := live.stop(); exit != exitOK {
+		t.Fatalf("exit = %d, want %d; stderr: %s", exit, exitOK, live.stderr)
+	}
+}
+
+func TestServeExternalReloadRunsTheReloadCommand(t *testing.T) {
+	t.Parallel()
+
+	app := newFakeApp(t, "swoole")
+	app.touch(t, devconfig.FileName, `{"serve": {"reload": ["`+app.environ[phpEnv]+`", "artisan", "octane:reload"]}}`)
+
+	live := startRunWith(t, app.environ, "-C", app.root, serveName)
+	status := statusPrefix + "watching for changes, reload on change with " + app.environ[phpEnv] +
+		" artisan octane:reload (serve.reload in laraveld.json without serve.run)\n"
+
+	deadline := time.Now().Add(runTimeout)
+	for !strings.HasPrefix(live.stderr.String(), status) {
+		if time.Now().After(deadline) {
+			t.Fatalf("stderr %q does not start with the watching status line %q", live.stderr, status)
+		}
+
+		time.Sleep(pollEvery)
+	}
+
+	app.touch(t, changedPath, "<?php\n")
+	app.awaitLog(t, fakeReloaded, 1)
+
+	if exit := live.stop(); exit != exitOK {
+		t.Fatalf("exit = %d, want %d; stderr: %s", exit, exitOK, live.stderr)
+	}
+
+	if app.count(t, fakeStarted) != 0 {
+		t.Fatal("serve started a server without serve.run")
+	}
+}
+
+func TestServePortInUseFailsBeforeStarting(t *testing.T) {
+	t.Parallel()
+
+	app := newFakeApp(t, "swoole")
+	_, port := listen(t)
+
+	process := testHost(false, app.environ, new(fakeServer).serve)
+	got := runWith(t, process, "-C", app.root, serveName, "--"+portFlag, strconv.Itoa(port))
+
+	if got.exit != exitFailure || !strings.Contains(got.stderr, errPortInUse.Error()) {
+		t.Fatalf("exit = %d, stderr = %q; want %d and the port in use", got.exit, got.stderr, exitFailure)
+	}
+
+	if _, err := os.Stat(app.log); err == nil {
+		t.Fatalf("the server was started: %q", app.logLines(t))
+	}
+}
+
+func TestServePortPrecedence(t *testing.T) {
+	t.Parallel()
+
+	app := newFakeApp(t, "swoole")
+	app.touch(t, laravel.DotEnv, "OCTANE_SERVER=swoole\nOCTANE_PORT=1\n")
+	_, held := listen(t)
+	app.environ[serve.PortVar] = strconv.Itoa(held)
+
+	process := testHost(false, app.environ, new(fakeServer).serve)
+	got := runWith(t, process, "-C", app.root, serveName)
+
+	if got.exit != exitFailure || !strings.Contains(got.stderr, ":"+strconv.Itoa(held)+" "+errPortInUse.Error()) {
+		t.Fatalf("exit = %d, stderr = %q; want $PORT %d chosen over OCTANE_PORT", got.exit, got.stderr, held)
+	}
+
+	process = testHost(false, app.environ, new(fakeServer).serve)
+	got = runWith(t, process, "-C", app.root, serveName, "--"+portFlag, "70000")
+
+	if got.exit != exitUsage || !strings.Contains(got.stderr, "--"+portFlag+"=70000") {
+		t.Fatalf("exit = %d, stderr = %q; want --port chosen over $PORT and rejected", got.exit, got.stderr)
+	}
+}
+
+func TestServeUsageErrors(t *testing.T) {
+	t.Parallel()
+
+	app := newFakeApp(t, "swoole")
+
+	for _, args := range [][]string{
+		{serveName, "--" + serverFlag, "nginx"},
+		{serveName, "--" + onChangeFlag, "sometimes"},
+		{serveName, "--" + workersFlag, "0"},
+		{serveName, "--" + serverFlag, "artisan", "--" + workersFlag, "4"},
+		{serveName, "--" + serverFlag, "artisan", "--" + onChangeFlag, "reload"},
+		{serveName, "extra"},
+	} {
+		process := testHost(false, app.environ, new(fakeServer).serve)
+
+		got := runWith(t, process, append([]string{"-C", app.root}, args...)...)
+		if got.exit != exitUsage {
+			t.Errorf("%v: exit = %d, want %d; stderr = %s", args, got.exit, exitUsage, got.stderr)
+		}
+	}
+}
