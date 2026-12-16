@@ -58,13 +58,15 @@ func (k RedisKeys) List(queue string) string {
 	return k.prefix + redisQueueKeyPrefix + queue
 }
 
-func newRedisProbe(p *laravel.Project, connection string, cut cutoffs) *redisProbe {
+func openRedisProbe(_ context.Context, p *laravel.Project, conn Connection) (Probe, error) {
+	redisConnection := cmp.Or(laravel.ScalarString(conn.config[keyConnection]), defaultRedisConnection)
+
 	return &redisProbe{
-		target: dbconn.RedisTarget(p, cmp.Or(connection, defaultRedisConnection)),
+		target: dbconn.RedisTarget(p, redisConnection),
 		keys:   NewRedisKeys(p),
-		cut:    cut,
+		cut:    conn.cut,
 		conn:   nil,
-	}
+	}, nil
 }
 
 // Depths sends every queue's counts in one MULTI/EXEC transaction, pipelined
@@ -100,7 +102,7 @@ func (r *redisProbe) do(ctx context.Context, cmds [][]string) ([]resp.Reply, err
 	var stale error
 
 	if r.conn != nil {
-		replies, err := r.conn.Do(cmds...)
+		replies, err := r.conn.Do(ctx, cmds...)
 		if err == nil {
 			return replies, nil
 		}
@@ -113,7 +115,7 @@ func (r *redisProbe) do(ctx context.Context, cmds [][]string) ([]resp.Reply, err
 		return nil, errors.Join(stale, err)
 	}
 
-	replies, err := conn.Do(cmds...)
+	replies, err := conn.Do(ctx, cmds...)
 	if err != nil {
 		return nil, errors.Join(stale, err, conn.Close())
 	}

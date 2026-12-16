@@ -3,6 +3,7 @@
 package queue
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -33,16 +34,23 @@ type Probe interface {
 	Close() error
 }
 
-// Queue drivers NewProbe supports, as config/queue.php names them.
+// Driver is a queue driver laraveld supports, as config/queue.php names it.
+type Driver string
+
+// The supported queue drivers.
 const (
-	driverRedis    = "redis"
-	driverDatabase = "database"
+	DriverRedis    Driver = "redis"
+	DriverDatabase Driver = "database"
 )
 
 const (
 	keyDriver     = "driver"
 	keyConnection = "connection"
 	keyRetryAfter = "retry_after"
+	keyQueue      = "queue"
+	// defaultQueue is the queue Laravel pushes to when a connection names
+	// none.
+	defaultQueue = "default"
 	// defaultRetryAfter is what Laravel's RedisQueue and DatabaseQueue use
 	// when the connection sets no retry_after.
 	defaultRetryAfter = 60 * time.Second
@@ -50,6 +58,10 @@ const (
 	// reservation older than that belongs to a worker that was killed, even
 	// while a long retry_after keeps it from being retried.
 	staleAfter = time.Hour
+	// databaseMaxTime recycles database workers, so a worker started with
+	// the queues that had jobs then is replaced by one that sees the queues
+	// that have jobs now.
+	databaseMaxTime Seconds = 60
 )
 
 var (
@@ -57,31 +69,81 @@ var (
 	errRetryAfter        = errors.New("retry_after is not a whole number of seconds")
 )
 
-// NewProbe returns the probe for queue connection's driver, as configured
-// under queue.connections.<connection>. It connects lazily, on the first
-// Depths call.
-func NewProbe(ctx context.Context, p *laravel.Project, connection string) (Probe, error) {
-	cfg := p.ConfigMap("queue.connections." + connection)
-	driver := laravel.ScalarString(cfg[keyDriver])
+// driverSpec is everything that differs between drivers.
+type driverSpec struct {
+	open func(ctx context.Context, p *laravel.Project, conn Connection) (Probe, error)
+	// defaultMaxTime is queue:work --max-time when a group sets none; zero
+	// means no limit.
+	defaultMaxTime Seconds
+	// workerQueues picks the queues a new worker listens on from a group's
+	// queues and their depths.
+	workerQueues func(queues []string, depths []Depth) []string
+}
+
+func specOf(driver Driver) (driverSpec, bool) {
+	switch driver {
+	case DriverRedis:
+		return driverSpec{open: openRedisProbe, defaultMaxTime: 0, workerQueues: allQueues}, true
+	case DriverDatabase:
+		return driverSpec{open: openDatabaseProbe, defaultMaxTime: databaseMaxTime, workerQueues: pendingQueues}, true
+	}
+
+	return driverSpec{}, false
+}
+
+// Connection is a queue connection of the app, as configured under
+// queue.connections.<name>, with a supported driver.
+type Connection struct {
+	name   string
+	driver Driver
+	queue  string
+	config map[string]any
+	cut    cutoffs
+	spec   driverSpec
+}
+
+// LoadConnection reads queue.connections.<name> and checks that laraveld
+// supports its driver.
+func LoadConnection(p *laravel.Project, name string) (Connection, error) {
+	cfg := p.ConfigMap("queue.connections." + name)
+	driver := Driver(laravel.ScalarString(cfg[keyDriver]))
+
+	spec, ok := specOf(driver)
+	if !ok {
+		return Connection{}, fmt.Errorf(
+			"queue connection %q: %w %q (supported: %s, %s)",
+			name, errUnsupportedDriver, driver, DriverRedis, DriverDatabase,
+		)
+	}
 
 	retryAfter, err := parseRetryAfter(cfg[keyRetryAfter])
 	if err != nil {
-		return nil, fmt.Errorf("queue connection %q: %w", connection, err)
+		return Connection{}, fmt.Errorf("queue connection %q: %w", name, err)
 	}
 
-	cut := cutoffs{retryAfter: retryAfter, staleAfter: staleAfter}
+	return Connection{
+		name:   name,
+		driver: driver,
+		queue:  cmp.Or(laravel.ScalarString(cfg[keyQueue]), defaultQueue),
+		config: cfg,
+		cut:    cutoffs{retryAfter: retryAfter, staleAfter: staleAfter},
+		spec:   spec,
+	}, nil
+}
 
-	switch driver {
-	case driverRedis:
-		return newRedisProbe(p, laravel.ScalarString(cfg[keyConnection]), cut), nil
-	case driverDatabase:
-		return openDatabaseProbe(ctx, p, cfg, cut)
-	default:
-		return nil, fmt.Errorf(
-			"queue connection %q: %w %q (supported: %s, %s)",
-			connection, errUnsupportedDriver, driver, driverRedis, driverDatabase,
-		)
-	}
+// Name is the connection's key under queue.connections.
+func (c Connection) Name() string { return c.name }
+
+// Driver is the connection's queue driver.
+func (c Connection) Driver() Driver { return c.driver }
+
+// Queue is the queue the connection pushes to when a job names none.
+func (c Connection) Queue() string { return c.queue }
+
+// NewProbe returns the probe for conn's driver. A redis probe connects lazily,
+// on the first Depths call.
+func NewProbe(ctx context.Context, p *laravel.Project, conn Connection) (Probe, error) {
+	return conn.spec.open(ctx, p, conn)
 }
 
 func parseRetryAfter(value any) (time.Duration, error) {

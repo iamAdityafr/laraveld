@@ -146,12 +146,12 @@ func cacheRedis(
 		"address": target.Addr, "db": target.DB, "key_prefix": prefix,
 	}
 	if key != "" {
-		return jsonResult(ctx, redisCacheLookup(client, out, prefix, key)), nil
+		return jsonResult(ctx, redisCacheLookup(ctx, client, out, prefix, key)), nil
 	}
 
-	out["dbsize"], _ = client.Int("DBSIZE")
+	out["dbsize"], _ = client.Int(ctx, "DBSIZE")
 
-	keys, err := client.Scan(prefix+"*", stateCacheSampleKeys)
+	keys, err := client.Scan(ctx, prefix+"*", stateCacheSampleKeys)
 	if err == nil {
 		out["sample_keys"] = keys
 	}
@@ -161,14 +161,19 @@ func cacheRedis(
 
 // redisCacheLookup fills out with key's value, trying it with and without the
 // cache prefix.
-func redisCacheLookup(client *resp.Conn, out map[string]any, prefix, key string) map[string]any {
+func redisCacheLookup(
+	ctx context.Context,
+	client *resp.Conn,
+	out map[string]any,
+	prefix, key string,
+) map[string]any {
 	for _, candidate := range []string{prefix + key, key} {
-		val, found, err := client.Get(candidate)
+		val, found, err := client.Get(ctx, candidate)
 		if err != nil || !found {
 			continue
 		}
 
-		ttl, _ := client.Int("TTL", candidate)
+		ttl, _ := client.Int(ctx, "TTL", candidate)
 		out["key"], out["value"], out["ttl_seconds"], out["found"] = candidate, decodeMaybe(val), ttl, true
 
 		return out
@@ -315,7 +320,14 @@ func queueNames(arg string, qcfg map[string]any) []string {
 // queueDepths adds the pending, reserved and delayed counts of each queue to
 // out.
 func queueDepths(ctx context.Context, proj *laravel.Project, conn string, names []string, out map[string]any) {
-	probe, err := queue.NewProbe(ctx, proj, conn)
+	connection, err := queue.LoadConnection(proj, conn)
+	if err != nil {
+		out[stateKeyDepthsError] = err.Error()
+
+		return
+	}
+
+	probe, err := queue.NewProbe(ctx, proj, connection)
 	if err != nil {
 		out[stateKeyDepthsError] = err.Error()
 
@@ -387,7 +399,7 @@ func queueSampleRedis(
 	}
 	defer func() { _ = client.Close() }()
 
-	replies, err := client.Do(cmds...)
+	replies, err := client.Do(ctx, cmds...)
 	if err != nil {
 		out[stateKeySampleError] = err.Error()
 

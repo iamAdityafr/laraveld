@@ -2,13 +2,17 @@ package resp
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stubbedev/laraveld/internal/resp/resptest"
 )
+
+const dialContextLife = 50 * time.Millisecond
 
 func decode(t *testing.T, wire string) any {
 	t.Helper()
@@ -77,13 +81,9 @@ func TestDoPipelinesInOrder(t *testing.T) {
 
 	srv := resptest.Start(t)
 
-	conn, err := Dial(t.Context(), Target{Addr: srv.Addr(), Username: "", Password: "", DB: 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = conn.Close() }()
+	conn := dialTest(t, srv)
 
-	replies, err := conn.Do([]string{"SET", "a", "1"}, []string{"LLEN", "a"}, []string{"DBSIZE"})
+	replies, err := conn.Do(t.Context(), []string{"SET", "a", "1"}, []string{"LLEN", "a"}, []string{"DBSIZE"})
 	if err != nil {
 		t.Fatalf("Do: %v", err)
 	}
@@ -107,5 +107,64 @@ func TestDoPipelinesInOrder(t *testing.T) {
 
 	if got := srv.RoundTrips(); got != 1 {
 		t.Errorf("round trips = %d, want 1", got)
+	}
+}
+
+func testTarget(srv *resptest.Server) Target {
+	return Target{Addr: srv.Addr(), Username: "", Password: "", DB: 0}
+}
+
+func dialTest(t *testing.T, srv *resptest.Server) *Conn {
+	t.Helper()
+
+	conn, err := Dial(t.Context(), testTarget(srv))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = conn.Close() })
+
+	return conn
+}
+
+func TestConnOutlivesTheDialContext(t *testing.T) {
+	t.Parallel()
+
+	srv := resptest.Start(t)
+
+	dialCtx, cancel := context.WithTimeout(t.Context(), dialContextLife)
+	defer cancel()
+
+	conn, err := Dial(dialCtx, testTarget(srv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	<-dialCtx.Done()
+
+	got, err := conn.Cmd(t.Context(), "PING")
+	if err != nil || got != "PONG" {
+		t.Fatalf("PING after the dial context ended = %v, %v; want PONG", got, err)
+	}
+}
+
+func TestCancelledCallLeavesTheConnUsable(t *testing.T) {
+	t.Parallel()
+
+	srv := resptest.Start(t)
+	conn := dialTest(t, srv)
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := conn.Cmd(cancelled, "PING")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("PING with a cancelled context = %v, want context.Canceled", err)
+	}
+
+	got, err := conn.Cmd(t.Context(), "PING")
+	if err != nil || got != "PONG" {
+		t.Fatalf("PING after a cancelled call = %v, %v; want PONG", got, err)
 	}
 }

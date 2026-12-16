@@ -139,6 +139,16 @@ func (s *Server) RPush(key string, values ...string) {
 	s.lists[key] = append(s.lists[key], values...)
 }
 
+// Del removes key, whatever it holds.
+func (s *Server) Del(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delete(s.strs, key)
+	delete(s.lists, key)
+	delete(s.zsets, key)
+}
+
 // ZAdd adds member to a sorted set with score.
 func (s *Server) ZAdd(key string, score float64, member string) {
 	s.mu.Lock()

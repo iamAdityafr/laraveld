@@ -65,7 +65,12 @@ func redisProject(t *testing.T, srv *resptest.Server, retryAfter string) *larave
 func newTestProbe(t *testing.T, p *laravel.Project, connection string) Probe {
 	t.Helper()
 
-	probe, err := NewProbe(t.Context(), p, connection)
+	conn, err := LoadConnection(p, connection)
+	if err != nil {
+		t.Fatalf("LoadConnection(%s): %v", connection, err)
+	}
+
+	probe, err := NewProbe(t.Context(), p, conn)
 	if err != nil {
 		t.Fatalf("NewProbe(%s): %v", connection, err)
 	}
@@ -153,17 +158,17 @@ func TestRedisProbeKeepsItsConnectionAndReconnectsOnce(t *testing.T) {
 	}
 }
 
-func TestNewProbeRejectsUnsupportedDriver(t *testing.T) {
+func TestLoadConnectionRejectsUnsupportedDriver(t *testing.T) {
 	t.Parallel()
 
 	p := newProject(t, `['connections' => ['sqs' => ['driver' => 'sqs']]]`, `[]`)
 
-	_, err := NewProbe(t.Context(), p, "sqs")
+	_, err := LoadConnection(p, "sqs")
 	if !errors.Is(err, errUnsupportedDriver) {
-		t.Fatalf("NewProbe(sqs) = %v, want errUnsupportedDriver", err)
+		t.Fatalf("LoadConnection(sqs) = %v, want errUnsupportedDriver", err)
 	}
 
-	for _, name := range []string{`"sqs"`, driverRedis, driverDatabase} {
+	for _, name := range []string{`"sqs"`, string(DriverRedis), string(DriverDatabase)} {
 		if !strings.Contains(err.Error(), name) {
 			t.Errorf("error %q does not name %s", err, name)
 		}

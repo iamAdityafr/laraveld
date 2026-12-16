@@ -34,15 +34,15 @@ type databaseProbe struct {
 	cut    cutoffs
 }
 
-func openDatabaseProbe(ctx context.Context, p *laravel.Project, cfg map[string]any, cut cutoffs) (*databaseProbe, error) {
-	db, err := dbconn.Open(ctx, p, laravel.ScalarString(cfg[keyConnection]))
+func openDatabaseProbe(ctx context.Context, p *laravel.Project, conn Connection) (Probe, error) {
+	db, err := dbconn.Open(ctx, p, laravel.ScalarString(conn.config[keyConnection]))
 	if err != nil {
 		return nil, fmt.Errorf("open queue database: %w", err)
 	}
 
-	table := db.Prefix + cmp.Or(laravel.ScalarString(cfg[keyTable]), DefaultJobsTable)
+	table := db.Prefix + cmp.Or(laravel.ScalarString(conn.config[keyTable]), DefaultJobsTable)
 
-	return &databaseProbe{db: db, driver: db.Driver, table: table, cut: cut}, nil
+	return &databaseProbe{db: db, driver: db.Driver, table: table, cut: conn.cut}, nil
 }
 
 // Depths counts every queue in one statement, served by Laravel's

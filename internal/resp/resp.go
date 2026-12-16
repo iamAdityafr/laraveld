@@ -15,7 +15,9 @@ import (
 	"time"
 )
 
-// Conn is one connection to a Redis server. It is not safe for concurrent use.
+// Conn is one connection to a Redis server. Each call bounds its own I/O by
+// the context it is given, so a connection can be kept open between calls. It
+// is not safe for concurrent use.
 type Conn struct {
 	conn net.Conn
 	r    *bufio.Reader
@@ -46,8 +48,8 @@ type ReplyError struct {
 func (e *ReplyError) Error() string { return "redis: " + e.Message }
 
 const (
-	// ioTimeout bounds a connection's reads and writes when the context
-	// carries no deadline of its own.
+	// ioTimeout bounds one call's reads and writes when its context carries
+	// no deadline of its own.
 	ioTimeout = 30 * time.Second
 	// dialTimeout bounds connecting, so a firewalled port fails fast.
 	dialTimeout = 5 * time.Second
@@ -75,23 +77,10 @@ func Dial(ctx context.Context, target Target) (*Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("redis connect (%s): %w", target.Addr, err)
 	}
-	// The dial honors ctx, but reads on the open socket don't; a deadline
-	// keeps an unresponsive server from hanging the caller.
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(ioTimeout)
-	}
-
-	err = netConn.SetDeadline(deadline)
-	if err != nil {
-		_ = netConn.Close()
-
-		return nil, fmt.Errorf("redis connect (%s): %w", target.Addr, err)
-	}
 
 	client := &Conn{conn: netConn, r: bufio.NewReader(netConn)}
 
-	err = client.handshake(target)
+	err = client.handshake(ctx, target)
 	if err != nil {
 		_ = client.Close()
 
@@ -112,21 +101,21 @@ func (c *Conn) Close() error {
 }
 
 // handshake authenticates and selects the target database, as needed.
-func (c *Conn) handshake(target Target) error {
+func (c *Conn) handshake(ctx context.Context, target Target) error {
 	if target.Password != "" {
 		auth := []string{"AUTH", target.Password}
 		if target.Username != "" {
 			auth = []string{"AUTH", target.Username, target.Password}
 		}
 
-		_, err := c.Cmd(auth...)
+		_, err := c.Cmd(ctx, auth...)
 		if err != nil {
 			return err
 		}
 	}
 
 	if target.DB != 0 {
-		_, err := c.Cmd("SELECT", strconv.Itoa(target.DB))
+		_, err := c.Cmd(ctx, "SELECT", strconv.Itoa(target.DB))
 		if err != nil {
 			return err
 		}
@@ -137,8 +126,8 @@ func (c *Conn) handshake(target Target) error {
 
 // Cmd sends one command and returns the decoded reply (string, int64, nil, or
 // []any for arrays). An error reply is returned as a *ReplyError.
-func (c *Conn) Cmd(args ...string) (any, error) {
-	replies, err := c.Do(args)
+func (c *Conn) Cmd(ctx context.Context, args ...string) (any, error) {
+	replies, err := c.Do(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -149,14 +138,22 @@ func (c *Conn) Cmd(args ...string) (any, error) {
 // Do pipelines cmds: it writes them all, then reads one reply per command, in
 // order. An error reply lands in its command's Reply and leaves the others
 // intact; the returned error is for a failure that breaks the connection.
-func (c *Conn) Do(cmds ...[]string) ([]Reply, error) {
+// The round trip ends at ctx's deadline, or ioTimeout from now without one,
+// and as soon as ctx is cancelled.
+func (c *Conn) Do(ctx context.Context, cmds ...[]string) ([]Reply, error) {
+	release, err := c.bind(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	var wire strings.Builder
 
 	for _, args := range cmds {
 		writeCommand(&wire, args)
 	}
 
-	_, err := io.WriteString(c.conn, wire.String())
+	_, err = io.WriteString(c.conn, wire.String())
 	if err != nil {
 		return nil, fmt.Errorf("send redis commands: %w", err)
 	}
@@ -174,6 +171,27 @@ func (c *Conn) Do(cmds ...[]string) ([]Reply, error) {
 	}
 
 	return replies, nil
+}
+
+// bind sets the socket deadline for one call from ctx and interrupts blocked
+// I/O when ctx is cancelled. The returned func undoes the interruption hook.
+func (c *Conn) bind(ctx context.Context) (func() bool, error) {
+	err := ctx.Err()
+	if err != nil {
+		return nil, fmt.Errorf("redis call: %w", err)
+	}
+
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(ioTimeout)
+	}
+
+	err = c.conn.SetDeadline(deadline)
+	if err != nil {
+		return nil, fmt.Errorf("set redis deadline: %w", err)
+	}
+
+	return context.AfterFunc(ctx, func() { _ = c.conn.SetDeadline(time.Unix(1, 0)) }), nil
 }
 
 // writeCommand appends one command to wire as a RESP array of bulk strings.
@@ -283,8 +301,8 @@ func readArray(reader *bufio.Reader, header string) (any, error) {
 // ── typed helpers ────────────────────────────────────────────────────────────
 
 // Get returns a string key's value and whether the key exists.
-func (c *Conn) Get(key string) (string, bool, error) {
-	reply, err := c.Cmd("GET", key)
+func (c *Conn) Get(ctx context.Context, key string) (string, bool, error) {
+	reply, err := c.Cmd(ctx, "GET", key)
 	if err != nil {
 		return "", false, err
 	}
@@ -298,8 +316,8 @@ func (c *Conn) Get(key string) (string, bool, error) {
 
 // Int sends a command whose reply is an integer; a reply of any other type
 // reads as 0.
-func (c *Conn) Int(args ...string) (int64, error) {
-	v, err := c.Cmd(args...)
+func (c *Conn) Int(ctx context.Context, args ...string) (int64, error) {
+	v, err := c.Cmd(ctx, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -313,13 +331,13 @@ func (c *Conn) Int(args ...string) (int64, error) {
 }
 
 // Scan returns up to limit keys matching pattern via a bounded SCAN walk.
-func (c *Conn) Scan(pattern string, limit int) ([]string, error) {
+func (c *Conn) Scan(ctx context.Context, pattern string, limit int) ([]string, error) {
 	cursor := "0"
 
 	var keys []string
 
 	for {
-		reply, err := c.Cmd("SCAN", cursor, "MATCH", pattern, "COUNT", scanBatch)
+		reply, err := c.Cmd(ctx, "SCAN", cursor, "MATCH", pattern, "COUNT", scanBatch)
 		if err != nil {
 			return nil, err
 		}
@@ -346,8 +364,8 @@ func (c *Conn) Scan(pattern string, limit int) ([]string, error) {
 }
 
 // LRange returns up to limit elements from the head of a list.
-func (c *Conn) LRange(key string, limit int) ([]string, error) {
-	reply, err := c.Cmd("LRANGE", key, "0", strconv.Itoa(limit-1))
+func (c *Conn) LRange(ctx context.Context, key string, limit int) ([]string, error) {
+	reply, err := c.Cmd(ctx, "LRANGE", key, "0", strconv.Itoa(limit-1))
 	if err != nil {
 		return nil, err
 	}
