@@ -7,9 +7,9 @@
     ...
   }: {
     packages = {
-      default = self'.packages.laravel-dev-mcp;
-      laravel-dev-mcp = (pkgs.buildGoModule.override {go = inputs'.devtools.packages.go;}) rec {
-        pname = "laravel-dev-mcp";
+      default = self'.packages.laraveld;
+      laraveld = (pkgs.buildGoModule.override {go = inputs'.devtools.packages.go;}) rec {
+        pname = "laraveld";
         # Release-managed: `just sync-flake <version>` rewrites this on a tag bump.
         version = "0.0.18";
 
@@ -39,29 +39,29 @@
         ldflags = [
           "-s"
           "-w"
-          "-X github.com/stubbedev/laravel-dev-mcp/version.Version=${version}"
+          "-X github.com/stubbedev/laraveld/version.Version=${version}"
         ];
 
         doCheck = true;
 
         meta = {
           description = "MCP server for local Laravel development (DB, logs, routes, config, models, Telescope)";
-          homepage = "https://github.com/stubbedev/laravel-dev-mcp";
+          homepage = "https://github.com/stubbedev/laraveld";
           license = lib.licenses.mit;
-          mainProgram = "laravel-dev-mcp";
+          mainProgram = "laraveld";
           platforms = lib.platforms.unix;
         };
       };
     };
 
     apps = {
-      default = self'.apps.laravel-dev-mcp;
-      laravel-dev-mcp = {
+      default = self'.apps.laraveld;
+      laraveld = {
         type = "app";
-        program = lib.getExe self'.packages.laravel-dev-mcp;
+        program = lib.getExe self'.packages.laraveld;
       };
     };
 
-    checks.build = self'.packages.laravel-dev-mcp;
+    checks.build = self'.packages.laraveld;
   };
 }

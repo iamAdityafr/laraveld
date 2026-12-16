@@ -8,7 +8,7 @@ import (
 )
 
 // cliOptions is the resolved command line. Flags win; the HTTP settings fall
-// back to env vars (LARAVEL_MCP_HTTP / _HTTP_ADDR / _HTTP_PATH).
+// back to env vars (LARAVELD_HTTP / _HTTP_ADDR / _HTTP_PATH).
 type cliOptions struct {
 	version  bool
 	httpOn   bool
@@ -39,7 +39,7 @@ func (o *optHTTP) Set(s string) error {
 // parseCLI parses args (os.Args[1:]) and layers env-var defaults underneath.
 // Errors are ready to print as-is; flag.ErrHelp stays matchable with errors.Is.
 func parseCLI(args []string) (cliOptions, error) {
-	flags := flag.NewFlagSet("laravel-dev-mcp", flag.ContinueOnError)
+	flags := flag.NewFlagSet("laraveld", flag.ContinueOnError)
 	flags.SetOutput(io.Discard) // we format our own errors via the caller
 
 	var (
@@ -68,9 +68,9 @@ func parseCLI(args []string) (cliOptions, error) {
 
 	// HTTP can also be switched on by env when no --http flag was given.
 	if !opt.httpOn {
-		if v := os.Getenv("LARAVEL_MCP_HTTP_ADDR"); v != "" {
+		if v := os.Getenv("LARAVELD_HTTP_ADDR"); v != "" {
 			opt.httpOn, opt.httpAddr = true, v
-		} else if truthy(os.Getenv("LARAVEL_MCP_HTTP")) {
+		} else if truthy(os.Getenv("LARAVELD_HTTP")) {
 			opt.httpOn = true
 		}
 	}
@@ -80,7 +80,7 @@ func parseCLI(args []string) (cliOptions, error) {
 	}
 
 	if opt.httpPath == "" {
-		opt.httpPath = envOr("LARAVEL_MCP_HTTP_PATH", defaultHTTPPath)
+		opt.httpPath = envOr("LARAVELD_HTTP_PATH", defaultHTTPPath)
 	}
 
 	opt.httpPath = ensureLeadingSlash(opt.httpPath)

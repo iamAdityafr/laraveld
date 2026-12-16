@@ -24,7 +24,7 @@ const (
 	shutdownTimeout   = 5 * time.Second
 )
 
-// authMiddleware enforces the bearer token (LARAVEL_MCP_TOKEN) when configured.
+// authMiddleware enforces the bearer token (LARAVELD_TOKEN) when configured.
 // When no token is set it is a no-op, preserving the zero-config local flow.
 func authMiddleware(next http.Handler) http.Handler {
 	want := cfg.AuthToken

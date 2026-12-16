@@ -95,7 +95,7 @@ jobs:
           SENTINEL="sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
           sed -i -E 's|^(\s*vendorHash = )"sha256-[^"]*";|\1"'"$SENTINEL"'";|' nix/package.nix
           set +e
-          OUT=$(nix build .#laravel-dev-mcp --no-link 2>&1)
+          OUT=$(nix build .#laraveld --no-link 2>&1)
           BUILD_STATUS=$?
           set -e
           NEW_HASH=$(printf '%s\n' "$OUT" | awk '/got:[[:space:]]*sha256-/ {print $2; exit}')
@@ -141,6 +141,6 @@ jobs:
 
       - run: nix flake check --print-build-logs
 
-      - name: Build .#laravel-dev-mcp for the cache
+      - name: Build .#laraveld for the cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-        run: nix build .#laravel-dev-mcp --no-link
+        run: nix build .#laraveld --no-link

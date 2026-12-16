@@ -285,7 +285,7 @@ func (p *Project) resolveLossyConfig(ctx context.Context, key string, val any, f
 	return val, found, fmt.Sprintf(
 		"Read statically: config/%s.php uses dynamic constructs or PHP syntax newer than 8.1, "+
 			"so parts of this value may be missing. PHP could not resolve it (%v); "+
-			"make sure `php` runs in the app (LARAVEL_MCP_PHP) for the exact value.",
+			"make sure `php` runs in the app (LARAVELD_PHP) for the exact value.",
 		configFileOf(key),
 		phpErr,
 	)

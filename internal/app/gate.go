@@ -7,7 +7,7 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/stubbedev/laravel-dev-mcp/version"
+	"github.com/stubbedev/laraveld/version"
 )
 
 type toolDef struct {
@@ -82,7 +82,7 @@ func newServer() *mcp.Server {
 
 	srv := mcp.NewServer(
 		&mcp.Implementation{
-			Name:        "laravel-dev-mcp",
+			Name:        "laraveld",
 			Title:       "",
 			Description: "",
 			Version:     version.Version,

@@ -1,8 +1,8 @@
-/laravel-dev-mcp
+/laraveld
 /dist/
-/bin/laravel-dev-mcp-native*
-/bin/laravel-dev-mcp
-/bin/laravel-dev-mcp.download
+/bin/laraveld-native*
+/bin/laraveld
+/bin/laraveld.download
 /node_modules/
 .direnv/
 .envrc.local

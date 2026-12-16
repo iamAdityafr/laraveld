@@ -4,9 +4,9 @@ import "testing"
 
 func TestParseCLI(t *testing.T) {
 	// Keep env from leaking into the flag-precedence cases.
-	t.Setenv("LARAVEL_MCP_HTTP", "")
-	t.Setenv("LARAVEL_MCP_HTTP_ADDR", "")
-	t.Setenv("LARAVEL_MCP_HTTP_PATH", "")
+	t.Setenv("LARAVELD_HTTP", "")
+	t.Setenv("LARAVELD_HTTP_ADDR", "")
+	t.Setenv("LARAVELD_HTTP_PATH", "")
 
 	check := func(name string, args []string, want cliOptions) {
 		t.Helper()
@@ -47,9 +47,9 @@ func TestParseCLI(t *testing.T) {
 }
 
 func TestParseCLIEnvFallback(t *testing.T) {
-	t.Setenv("LARAVEL_MCP_HTTP", "1")
-	t.Setenv("LARAVEL_MCP_HTTP_ADDR", "")
-	t.Setenv("LARAVEL_MCP_HTTP_PATH", "/custom")
+	t.Setenv("LARAVELD_HTTP", "1")
+	t.Setenv("LARAVELD_HTTP_ADDR", "")
+	t.Setenv("LARAVELD_HTTP_PATH", "/custom")
 
 	got, err := parseCLI(nil)
 	if err != nil {

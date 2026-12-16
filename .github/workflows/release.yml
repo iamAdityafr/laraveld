@@ -36,15 +36,15 @@ jobs:
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          STAGE="laravel-dev-mcp-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}"
+          STAGE="laraveld-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}"
           mkdir -p "dist/$STAGE"
           export CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }}
           go build -trimpath \
-            -ldflags="-s -w -X github.com/stubbedev/laravel-dev-mcp/version.Version=${VERSION}" \
-            -o "dist/$STAGE/laravel-dev-mcp" .
+            -ldflags="-s -w -X github.com/stubbedev/laraveld/version.Version=${VERSION}" \
+            -o "dist/$STAGE/laraveld" .
           cp README.md LICENSE "dist/$STAGE/" 2>/dev/null || true
           # Flat, unversioned binary consumed by the npm wrapper (scripts/download.mjs).
-          cp "dist/$STAGE/laravel-dev-mcp" "dist/laravel-dev-mcp_${{ matrix.goos }}_${{ matrix.goarch }}"
+          cp "dist/$STAGE/laraveld" "dist/laraveld_${{ matrix.goos }}_${{ matrix.goarch }}"
           cd dist
           tar -czf "${STAGE}.tar.gz" "$STAGE"
           shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
@@ -53,8 +53,8 @@ jobs:
         with:
           name: ${{ matrix.goos }}-${{ matrix.goarch }}
           path: |
-            dist/laravel-dev-mcp-*.tar.gz*
-            dist/laravel-dev-mcp_*
+            dist/laraveld-*.tar.gz*
+            dist/laraveld_*
           retention-days: 7
 
   cache:
@@ -84,7 +84,7 @@ jobs:
           token: ${{ secrets.XILO_TOKEN }}
 
       - name: Build package
-        run: nix build .#laravel-dev-mcp -L
+        run: nix build .#laraveld -L
 
   release:
     name: publish github release
@@ -134,7 +134,7 @@ jobs:
       - name: Publish to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          LARAVEL_MCP_SKIP_DOWNLOAD: '1'
+          LARAVELD_SKIP_DOWNLOAD: '1'
         run: npm publish --provenance --access public
 
   bump-tap:
@@ -163,7 +163,7 @@ jobs:
             --pattern '*.sha256' \
             --dir sha
           extract() {
-            awk '{print $1}' "sha/laravel-dev-mcp-${VERSION}-$1.tar.gz.sha256"
+            awk '{print $1}' "sha/laraveld-${VERSION}-$1.tar.gz.sha256"
           }
           {
             echo "VERSION=${VERSION}"
@@ -183,37 +183,37 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p tap/Formula
-          cat > tap/Formula/laravel-dev-mcp.rb <<EOF
-          class LaravelDevMcp < Formula
+          cat > tap/Formula/laraveld.rb <<EOF
+          class Laraveld < Formula
             desc "MCP server for local Laravel development (DB, logs, routes, Telescope)"
-            homepage "https://github.com/stubbedev/laravel-dev-mcp"
+            homepage "https://github.com/stubbedev/laraveld"
             version "${VERSION}"
             license "MIT"
 
             on_macos do
               on_arm do
-                url "https://github.com/stubbedev/laravel-dev-mcp/releases/download/v#{version}/laravel-dev-mcp-#{version}-darwin-arm64.tar.gz"
+                url "https://github.com/stubbedev/laraveld/releases/download/v#{version}/laraveld-#{version}-darwin-arm64.tar.gz"
                 sha256 "${SHA_DARWIN_ARM64}"
               end
             end
 
             on_linux do
               on_arm do
-                url "https://github.com/stubbedev/laravel-dev-mcp/releases/download/v#{version}/laravel-dev-mcp-#{version}-linux-arm64.tar.gz"
+                url "https://github.com/stubbedev/laraveld/releases/download/v#{version}/laraveld-#{version}-linux-arm64.tar.gz"
                 sha256 "${SHA_LINUX_ARM64}"
               end
               on_intel do
-                url "https://github.com/stubbedev/laravel-dev-mcp/releases/download/v#{version}/laravel-dev-mcp-#{version}-linux-amd64.tar.gz"
+                url "https://github.com/stubbedev/laraveld/releases/download/v#{version}/laraveld-#{version}-linux-amd64.tar.gz"
                 sha256 "${SHA_LINUX_AMD64}"
               end
             end
 
             def install
-              bin.install "laravel-dev-mcp"
+              bin.install "laraveld"
             end
 
             test do
-              assert_match version.to_s, shell_output("#{bin}/laravel-dev-mcp --version")
+              assert_match version.to_s, shell_output("#{bin}/laraveld --version")
             end
           end
           EOF
@@ -224,12 +224,12 @@ jobs:
           set -euo pipefail
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/laravel-dev-mcp.rb
+          git add Formula/laraveld.rb
           # --cached detects new (untracked) AND modified, unlike `git diff` which
           # ignores untracked files (so the first-ever formula would be skipped).
           if git diff --cached --quiet; then
             echo "Formula already up to date for ${VERSION}; nothing to do."
             exit 0
           fi
-          git commit -m "laravel-dev-mcp ${VERSION}"
+          git commit -m "laraveld ${VERSION}"
           git push

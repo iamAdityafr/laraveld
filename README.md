@@ -1,4 +1,4 @@
-# laravel-dev-mcp
+# laraveld
 
 A fast, low-footprint [MCP](https://modelcontextprotocol.io) server for local
 Laravel development, written in Go. It consolidates and replaces
@@ -15,7 +15,7 @@ into one binary — no PHP package to install in your app.
   only where the live app is unavoidable: `routes`, `artisan`, `tinker`,
   named-route `absolute_url`, and `config`/`db_connections` when a config uses
   array spreads or other dynamic code. `php` must be on `PATH` (or set
-  `LARAVEL_MCP_PHP`) for those. `doctor` additionally shells to `composer audit`
+  `LARAVELD_PHP`) for those. `doctor` additionally shells to `composer audit`
   when `composer` is present (skips cleanly otherwise). Everything else —
   including `telescope_prune` (a direct `DELETE`) — is pure Go.
 - **Works without Telescope** — Telescope-backed tools degrade with a clear
@@ -26,7 +26,7 @@ into one binary — no PHP package to install in your app.
 npm (auto-updating — `@latest` always fetches the newest release binary):
 
 ```sh
-npx -y @stubbedev/laravel-dev-mcp@latest
+npx -y @stubbedev/laraveld@latest
 ```
 
 Or pin it in an MCP client config:
@@ -34,9 +34,9 @@ Or pin it in an MCP client config:
 ```json
 {
   "mcpServers": {
-    "laravel-dev": {
+    "laraveld": {
       "command": "npx",
-      "args": ["-y", "@stubbedev/laravel-dev-mcp@latest"]
+      "args": ["-y", "@stubbedev/laraveld@latest"]
     }
   }
 }
@@ -44,12 +44,12 @@ Or pin it in an MCP client config:
 
 The npm package is a thin launcher that downloads the prebuilt Go binary for
 your platform (linux x64/arm64, macOS arm64) on install — or on first run if the
-install-time download is skipped. Set `LARAVEL_MCP_SKIP_DOWNLOAD=1` to skip it.
+install-time download is skipped. Set `LARAVELD_SKIP_DOWNLOAD=1` to skip it.
 
 Composer (no Node at runtime — handy when the host already has PHP):
 
 ```sh
-composer require --dev stubbedev/laravel-dev-mcp
+composer require --dev stubbedev/laraveld
 ```
 
 This package is a Composer plugin. On install/update it downloads the prebuilt
@@ -59,8 +59,8 @@ project's `.mcp.json`:
 ```json
 {
   "mcpServers": {
-    "laravel-dev": {
-      "command": "vendor/stubbedev/laravel-dev-mcp/bin/laravel-dev-mcp"
+    "laraveld": {
+      "command": "vendor/stubbedev/laraveld/bin/laraveld"
     }
   }
 }
@@ -71,17 +71,17 @@ installer, never in the request path. Composer prompts once to trust the plugin
 (or pre-approve it):
 
 ```sh
-composer config allow-plugins.stubbedev/laravel-dev-mcp true
+composer config allow-plugins.stubbedev/laraveld true
 ```
 
 The download matches the installed version, so pinning a tag pins the binary;
 the relative path keeps the committed `.mcp.json` working for every teammate who
-runs `composer install`. Set `LARAVEL_MCP_SKIP_DOWNLOAD=1` to skip the fetch and
+runs `composer install`. Set `LARAVELD_SKIP_DOWNLOAD=1` to skip the fetch and
 the `.mcp.json` write.
 
 npm and Composer download each release's binary once per user, verify it against
 the release's `checksums.txt`, and keep it in
-`$XDG_CACHE_HOME/laravel-dev-mcp/<version>/` (by default `~/.cache` on Linux,
+`$XDG_CACHE_HOME/laraveld/<version>/` (by default `~/.cache` on Linux,
 `~/Library/Caches` on macOS), and hardlink it into every install, or copy it
 where the install is on another filesystem. Further projects and git worktrees
 on the same version install without downloading anything. Delete old version
@@ -91,19 +91,19 @@ Homebrew:
 
 ```sh
 brew tap stubbedev/tap
-brew install stubbedev/tap/laravel-dev-mcp
+brew install stubbedev/tap/laraveld
 ```
 
 Nix (binary cache at `xilos.dev`):
 
 ```sh
-nix run github:stubbedev/laravel-dev-mcp
+nix run github:stubbedev/laraveld
 ```
 
 Go:
 
 ```sh
-go install github.com/stubbedev/laravel-dev-mcp@latest
+go install github.com/stubbedev/laraveld@latest
 ```
 
 ## Usage
@@ -111,13 +111,13 @@ go install github.com/stubbedev/laravel-dev-mcp@latest
 stdio (run from the Laravel app directory, or set the MCP root):
 
 ```sh
-laravel-dev-mcp
+laraveld
 ```
 
 HTTP (multi-repo; pass the project per request via header):
 
 ```sh
-laravel-dev-mcp --http            # 127.0.0.1:8765/mcp
+laraveld --http            # 127.0.0.1:8765/mcp
 # then call /mcp with header:  X-Mcp-Root: /path/to/laravel-app
 ```
 
@@ -126,8 +126,8 @@ Example MCP client config (stdio):
 ```json
 {
   "mcpServers": {
-    "laravel-dev": {
-      "command": "laravel-dev-mcp"
+    "laraveld": {
+      "command": "laraveld"
     }
   }
 }
@@ -137,12 +137,12 @@ Example MCP client config (stdio):
 
 | Env var | Default | Purpose |
 |---|---|---|
-| `LARAVEL_MCP_PHP` | `php` | PHP binary used for artisan shell-outs. |
-| `LARAVEL_MCP_HTTP_ADDR` | — | Enable HTTP on this address (or use `--http`). |
-| `LARAVEL_MCP_HTTP` | — | Truthy (`1`/`true`) enables HTTP on the default `127.0.0.1:8765`. |
-| `LARAVEL_MCP_HTTP_PATH` | `/mcp` | HTTP endpoint path (`--http-path`). |
-| `LARAVEL_MCP_TOKEN` | — | If set, HTTP clients must send it as `Authorization: Bearer <token>` (or `X-Mcp-Token`). Ignored for stdio. |
-| `LARAVEL_MCP_DOCS_URL` | `https://boost.laravel.com` | Docs search backend. |
+| `LARAVELD_PHP` | `php` | PHP binary used for artisan shell-outs. |
+| `LARAVELD_HTTP_ADDR` | — | Enable HTTP on this address (or use `--http`). |
+| `LARAVELD_HTTP` | — | Truthy (`1`/`true`) enables HTTP on the default `127.0.0.1:8765`. |
+| `LARAVELD_HTTP_PATH` | `/mcp` | HTTP endpoint path (`--http-path`). |
+| `LARAVELD_TOKEN` | — | If set, HTTP clients must send it as `Authorization: Bearer <token>` (or `X-Mcp-Token`). Ignored for stdio. |
+| `LARAVELD_DOCS_URL` | `https://boost.laravel.com` | Docs search backend. |
 
 ## Tools
 

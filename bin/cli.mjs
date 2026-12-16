@@ -12,7 +12,7 @@ let bin;
 try {
   bin = await ensureBinary();
 } catch (err) {
-  console.error(`[laravel-dev-mcp] ${err.message}`);
+  console.error(`[laraveld] ${err.message}`);
   process.exit(1);
 }
 
@@ -30,6 +30,6 @@ child.on('exit', (code, signal) => {
   else process.exit(code ?? 0);
 });
 child.on('error', (err) => {
-  console.error(`[laravel-dev-mcp] failed to start binary: ${err.message}`);
+  console.error(`[laraveld] failed to start binary: ${err.message}`);
   process.exit(1);
 });

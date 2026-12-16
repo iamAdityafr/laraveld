@@ -2,11 +2,11 @@
 
 declare(strict_types=1);
 
-namespace Stubbedev\LaravelDevMcp;
+namespace Stubbedev\Laraveld;
 
 final class Binary
 {
-    private const NAME = 'laravel-dev-mcp';
+    private const NAME = 'laraveld';
     private const REPO = 'stubbedev/' . self::NAME;
     private const SOURCE_HINT = 'go install github.com/' . self::REPO . '@latest';
 

@@ -1,4 +1,4 @@
-module github.com/stubbedev/laravel-dev-mcp
+module github.com/stubbedev/laraveld
 
 go 1.27.5
 

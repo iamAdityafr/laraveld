@@ -1,5 +1,5 @@
 {
-  description = "laravel-dev-mcp - MCP server for local Laravel development (Go)";
+  description = "laraveld - MCP server for local Laravel development (Go)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

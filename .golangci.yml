@@ -23,7 +23,7 @@ linters:
           list-mode: strict
           allow:
             - $gostd
-            - github.com/stubbedev/laravel-dev-mcp
+            - github.com/stubbedev/laraveld
             - github.com/VKCOM/php-parser
             - github.com/go-sql-driver/mysql
             - github.com/google/jsonschema-go
@@ -124,7 +124,7 @@ formatters:
       sections:
         - standard
         - default
-        - prefix(github.com/stubbedev/laravel-dev-mcp)
+        - prefix(github.com/stubbedev/laraveld)
     golines:
       max-len: 120
   exclusions:

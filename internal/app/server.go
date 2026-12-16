@@ -1,4 +1,4 @@
-// Package app implements laravel-dev-mcp: an MCP server exposing a local
+// Package app implements laraveld: an MCP server exposing a local
 // Laravel app's packages, database, routes, config, logs, and Telescope
 // telemetry as tools.
 package app
@@ -18,7 +18,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/stubbedev/laravel-dev-mcp/version"
+	"github.com/stubbedev/laraveld/version"
 )
 
 // Process exit codes returned by Run.
@@ -29,7 +29,7 @@ const (
 )
 
 func logf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "[laravel-dev-mcp] "+format+"\n", args...)
+	fmt.Fprintf(os.Stderr, "[laraveld] "+format+"\n", args...)
 }
 
 // cfg is the process-wide configuration, set once at startup.
@@ -51,7 +51,7 @@ func Run() int {
 	}
 
 	if opt.version {
-		_, _ = fmt.Fprintln(os.Stdout, "laravel-dev-mcp "+version.Version)
+		_, _ = fmt.Fprintln(os.Stdout, "laraveld "+version.Version)
 
 		return exitOK
 	}
@@ -202,7 +202,7 @@ func runTool(ctx context.Context, req *mcp.CallToolRequest, name string, args ma
 
 // serverInstructions is the MCP initialize instructions text: one line per
 // entry, each newline-terminated.
-const serverInstructions = "# laravel-dev-mcp\n" +
+const serverInstructions = "# laraveld\n" +
 	"\n" +
 	"Local Laravel development tooling. Inspect a Laravel app's packages, database, routes, config, logs, " +
 	"and (when installed) Telescope telemetry. Prefer these tools over shelling out to `php artisan`, " +

@@ -1,6 +1,6 @@
 <?php
 
-namespace Stubbedev\LaravelDevMcp;
+namespace Stubbedev\Laraveld;
 
 use Composer\Composer;
 use Composer\EventDispatcher\EventSubscriberInterface;
@@ -37,14 +37,14 @@ final class ComposerPlugin implements PluginInterface, EventSubscriberInterface
 
     public function onComposerEvent(Event $event): void
     {
-        if (getenv('LARAVEL_MCP_SKIP_DOWNLOAD') === '1') {
+        if (getenv('LARAVELD_SKIP_DOWNLOAD') === '1') {
             return;
         }
         try {
             $bin = Binary::ensure();
         } catch (\Throwable $e) {
-            $this->io->writeError("<warning>[laravel-dev-mcp] {$e->getMessage()}</warning>");
-            $this->io->writeError("<warning>[laravel-dev-mcp] Re-run 'composer install' once online to fetch the binary.</warning>");
+            $this->io->writeError("<warning>[laraveld] {$e->getMessage()}</warning>");
+            $this->io->writeError("<warning>[laraveld] Re-run 'composer install' once online to fetch the binary.</warning>");
             return;
         }
         $this->writeMcpConfig($bin);
@@ -64,21 +64,21 @@ final class ComposerPlugin implements PluginInterface, EventSubscriberInterface
         if (is_file($configPath)) {
             $decoded = json_decode((string) file_get_contents($configPath), true);
             if (!is_array($decoded)) {
-                $this->io->writeError("<warning>[laravel-dev-mcp] {$configPath} is not a JSON object; add {\"mcpServers\": {\"laravel-dev\": {\"command\": \"{$command}\"}}} yourself.</warning>");
+                $this->io->writeError("<warning>[laraveld] {$configPath} is not a JSON object; add {\"mcpServers\": {\"laraveld\": {\"command\": \"{$command}\"}}} yourself.</warning>");
                 return;
             }
             $data = $decoded;
         }
-        if (($data['mcpServers']['laravel-dev']['command'] ?? null) === $command) {
+        if (($data['mcpServers']['laraveld']['command'] ?? null) === $command) {
             return; // already configured — avoid rewriting the file
         }
-        $data['mcpServers']['laravel-dev'] = ['command' => $command];
+        $data['mcpServers']['laraveld'] = ['command' => $command];
 
         file_put_contents(
             $configPath,
             json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n"
         );
-        $this->io->write("<info>[laravel-dev-mcp] Registered 'laravel-dev' in .mcp.json ({$command})</info>");
+        $this->io->write("<info>[laraveld] Registered 'laraveld' in .mcp.json ({$command})</info>");
     }
 
     private function relativePath(string $base, string $path): string

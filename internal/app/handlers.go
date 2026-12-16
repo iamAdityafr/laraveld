@@ -12,7 +12,7 @@ import (
 // phpVersion returns the runtime PHP version (e.g. "8.3.10"), or "" if php is
 // unavailable.
 func phpVersion(ctx context.Context, root string) string {
-	//nolint:gosec // G204: the php binary is the user's own LARAVEL_MCP_PHP setting; the script is a constant
+	//nolint:gosec // G204: the php binary is the user's own LARAVELD_PHP setting; the script is a constant
 	cmd := exec.CommandContext(ctx, cfg.PHPBin, "-r", "echo PHP_VERSION;")
 	cmd.Dir = root
 

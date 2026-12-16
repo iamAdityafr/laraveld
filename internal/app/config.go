@@ -23,9 +23,9 @@ const literalTrue = "true"
 
 func loadConfig() Config {
 	return Config{
-		PHPBin:    envOr("LARAVEL_MCP_PHP", "php"),
-		DocsURL:   envOr("LARAVEL_MCP_DOCS_URL", "https://boost.laravel.com"),
-		AuthToken: os.Getenv("LARAVEL_MCP_TOKEN"),
+		PHPBin:    envOr("LARAVELD_PHP", "php"),
+		DocsURL:   envOr("LARAVELD_DOCS_URL", "https://boost.laravel.com"),
+		AuthToken: os.Getenv("LARAVELD_TOKEN"),
 	}
 }
 

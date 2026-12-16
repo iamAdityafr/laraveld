@@ -1,4 +1,4 @@
-# laravel-dev-mcp dev tasks.
+# laraveld dev tasks.
 
 # List all recipes with their descriptions.
 default:
@@ -66,7 +66,7 @@ sync-flake version="":
         SENTINEL="sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         sed -i -E 's|^(\s*vendorHash = )"sha256-[^"]*";|\1"'"$SENTINEL"'";|' nix/package.nix
         set +e
-        OUT=$(nix build .#laravel-dev-mcp --no-link 2>&1)
+        OUT=$(nix build .#laraveld --no-link 2>&1)
         BUILD_STATUS=$?
         set -e
         NEW_HASH=$(printf '%s\n' "$OUT" | awk '/got:[[:space:]]*sha256-/ {print $2; exit}')
@@ -99,7 +99,7 @@ sync-flake version="":
         echo "sync-flake: version=$VERSION"
     fi
 
-    nix build .#laravel-dev-mcp --no-link
+    nix build .#laraveld --no-link
 
 # ─────────────────────────── Release ───────────────────────────
 
@@ -160,7 +160,7 @@ _release bump:
     git push origin HEAD
     git push origin "v${NEW}"
     echo
-    echo "Tagged v${NEW}. Watch: gh run watch || open https://github.com/stubbedev/laravel-dev-mcp/actions"
+    echo "Tagged v${NEW}. Watch: gh run watch || open https://github.com/stubbedev/laraveld/actions"
 
 # Tag and push the next patch release.
 release-patch: (_release "patch")

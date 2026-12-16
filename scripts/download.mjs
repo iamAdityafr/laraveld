@@ -4,7 +4,7 @@ import { chmod, copyFile, link, mkdir, rename, rm, stat, writeFile } from 'node:
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const NAME = 'laravel-dev-mcp';
+const NAME = 'laraveld';
 const REPO = `stubbedev/${NAME}`;
 const SOURCE_HINT = `go install github.com/${REPO}@latest`;
 
