@@ -4,6 +4,7 @@ go 1.27.5
 
 require (
 	github.com/VKCOM/php-parser v0.8.2
+	github.com/fsnotify/fsnotify v1.10.1
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/google/jsonschema-go v0.4.3
 	github.com/jackc/pgx/v5 v5.13.0
