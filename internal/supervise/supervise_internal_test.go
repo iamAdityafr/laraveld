@@ -559,3 +559,58 @@ func kill(t *testing.T, pid int) {
 		t.Fatalf("kill %d: %v", pid, err)
 	}
 }
+
+func TestSignalDuringRestartStillGetsGracePeriod(t *testing.T) {
+	t.Parallel()
+
+	reader, writer := lineReader(t)
+	changes := make(chan watch.Batch, 1)
+
+	script := "trap 'echo term; sleep 0.3; exit 0' TERM; echo ready; while :; do sleep 0.05; done"
+	inner := shStart(
+		script,
+		writer,
+	)
+
+	var (
+		counter int
+		first   *procgroup.Group
+	)
+	start := func(ctx context.Context, stderr io.Writer) (*procgroup.Group, error) {
+		counter++
+
+		group, err := inner(ctx, stderr)
+		if first == nil {
+			first = group
+		}
+
+		return group, err
+	}
+
+	sup := supervise(t, start, changes, nil)
+	sup.next(Started)
+
+	if got := readLine(t, reader); got != "ready" {
+		t.Fatalf("child printed %q, want ready", got)
+	}
+
+	changes <- watchtest.Batch("app/a.php")
+	if got := readLine(t, reader); got != "term" {
+		t.Fatalf("child printed %q, want term", got)
+	}
+
+	sup.cancel()
+	sup.next(Stopped)
+	err := sup.result()
+	if err != nil {
+		t.Fatalf("run after cancel: %v", err)
+	}
+
+	if counter != 1 {
+		t.Fatalf("Start called %d times, want 1", counter)
+	}
+	code := ExitOf(first, 0).Code
+	if code != 0 && code != 128+int(syscall.SIGTERM) {
+		t.Fatalf("child exit code %d, want 0 or 143", code)
+	}
+}

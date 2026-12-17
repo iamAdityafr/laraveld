@@ -200,11 +200,13 @@ func (s *supervisor) decide(ctx context.Context, batch watch.Batch) state {
 
 func (s *supervisor) stopping(next state) state {
 	return func(ctx context.Context) state {
-		err := s.stopGroup(ctx)
+		err := s.stopGroup(context.WithoutCancel(ctx))
 		if err != nil {
 			return s.fail(err)
 		}
-
+		if ctx.Err() != nil {
+			return nil
+		}
 		return next
 	}
 }
